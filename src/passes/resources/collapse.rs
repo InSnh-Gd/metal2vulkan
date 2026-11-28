@@ -45,6 +45,8 @@ pub(in crate::passes) fn apply_bindings(
     let mut zero_pointer_vars: Vec<Word> = vec![];
     // Threadgroup memory params are true Workgroup variables, not resource descriptors.
     let mut workgroup_vars: Vec<Word> = vec![];
+    // Object->Mesh payload params live in `TaskPayloadWorkgroupEXT`.
+    let mut task_payload_vars: Vec<Word> = vec![];
 
     for (pid, b) in bindings {
         match b {
@@ -93,6 +95,28 @@ pub(in crate::passes) fn apply_bindings(
                 let cid = ctx.module.fresh_id();
                 loads.push(Instruction::new(
                     Op::UConvert,
+                    Some(param_ty),
+                    Some(cid),
+                    vec![Operand::IdRef(lid)],
+                ));
+                splices.push((pid, cid));
+            }
+            ParamBinding::LoadVarFConvert {
+                var,
+                load_ty,
+                param_ty,
+            } => {
+                // load the widened 32-bit float varying, then FConvert down to the body's half type.
+                let lid = ctx.module.fresh_id();
+                loads.push(Instruction::new(
+                    Op::Load,
+                    Some(load_ty),
+                    Some(lid),
+                    vec![Operand::IdRef(var)],
+                ));
+                let cid = ctx.module.fresh_id();
+                loads.push(Instruction::new(
+                    Op::FConvert,
                     Some(param_ty),
                     Some(cid),
                     vec![Operand::IdRef(lid)],
@@ -643,6 +667,7 @@ pub(in crate::passes) fn apply_bindings(
             ParamBinding::Sampler {
                 var,
                 specialized_state,
+                coordinate_word,
             } => {
                 let sty = ctx.ty_sampler();
                 let lid = ctx.module.fresh_id();
@@ -656,8 +681,18 @@ pub(in crate::passes) fn apply_bindings(
                     ctx.sampler_states.insert(lid, state);
                     ctx.specialized_runtime_sampler_values.insert(lid);
                 }
+                if let Some(word) = coordinate_word {
+                    ctx.sampler_coordinate_sources.insert(
+                        lid,
+                        crate::passes::SamplerCoordinateSource::RuntimeWord(word),
+                    );
+                }
                 resource_values.insert(lid);
                 splices.push((pid, lid));
+            }
+            ParamBinding::SamplerArray { var } => {
+                resource_values.insert(var);
+                splices.push((pid, var));
             }
             ParamBinding::Image {
                 var,
@@ -860,6 +895,22 @@ pub(in crate::passes) fn apply_bindings(
                 splices.push((pid, var));
                 workgroup_vars.push(var);
             }
+            ParamBinding::TaskPayload { var } => {
+                splices.push((pid, var));
+                task_payload_vars.push(var);
+            }
+            ParamBinding::AccelerationStructure { var } => {
+                let accel_ty = crate::passes::ray_query::ty_acceleration_structure(ctx);
+                let lid = ctx.module.fresh_id();
+                loads.push(Instruction::new(
+                    Op::Load,
+                    Some(accel_ty),
+                    Some(lid),
+                    vec![Operand::IdRef(var)],
+                ));
+                resource_values.insert(lid);
+                splices.push((pid, lid));
+            }
             ParamBinding::Value { val } => {
                 splices.push((pid, val));
             }
@@ -872,9 +923,6 @@ pub(in crate::passes) fn apply_bindings(
             }
         }
     }
-
-    // Remove parameters.
-    ctx.module.functions[entry_idx].parameters.clear();
 
     // Inject loads at the top of the first block, but AFTER any leading function-local OpVariables:
     // SPIR-V requires every OpVariable in a function to be among the first instructions of the entry
@@ -907,6 +955,7 @@ pub(in crate::passes) fn apply_bindings(
             replace_id_in_function(func, from, to);
         }
     }
+    materialize_sampler_array_loads(ctx, entry_idx);
     let _ = collapse_resource_wrappers(ctx, entry_idx, &resource_values);
     ctx.emit_sidecar
         .remap_ids(&buffer_root_splices.iter().copied().collect());
@@ -930,6 +979,8 @@ pub(in crate::passes) fn apply_bindings(
             ctx, entry_idx, pid, var, block_ty, elem_ty, defs,
         ));
     }
+    // Remove parameters.
+    ctx.module.functions[entry_idx].parameters.clear();
     if !nested_air_ordinal_roots.is_empty() {
         remap_nested_air_struct_accesses(ctx, entry_idx, &nested_air_ordinal_roots, defs);
     }
@@ -973,6 +1024,20 @@ pub(in crate::passes) fn apply_bindings(
             defs,
         )?;
         rewrite_flattened_workgroup_leaf_accesses(ctx, entry_idx, &workgroup_vars, defs);
+    }
+    if !task_payload_vars.is_empty() {
+        for var in &task_payload_vars {
+            rewrite_workgroup_root_access(ctx, entry_idx, *var, defs);
+        }
+        let payload_sc = if ctx.emulated_mesh_payload {
+            StorageClass::Workgroup
+        } else {
+            StorageClass::TaskPayloadWorkgroupEXT
+        };
+        rewrite_pointer_storage(ctx, entry_idx, &task_payload_vars, payload_sc, defs)?;
+        if ctx.emulated_mesh_payload {
+            rewrite_flattened_workgroup_leaf_accesses(ctx, entry_idx, &task_payload_vars, defs);
+        }
     }
     rewrite_structural_result_types(ctx, entry_idx, defs);
     rewrite_ulong_uint2_memory_reinterprets(ctx, entry_idx, defs);
@@ -1405,7 +1470,20 @@ pub(in crate::passes) fn collapse_resource_wrappers(
                     if resource_values.contains(object) {
                         direct_resource_inserts.push((result, *base, *object));
                     }
-                    let mut result_paths = paths.get(base).cloned().unwrap_or_default();
+                    // Start from the entry the emitter's sidecar facts already seeded for this
+                    // result (it records every resource pointer the aggregate carries), then
+                    // layer the base's and the inserted object's paths on top. Rebuilding from
+                    // the base alone would overwrite the seeded entry and lose resources the
+                    // base chain does not carry (e.g. a texture at [0,0] when the sampler is
+                    // inserted at [1,0]).
+                    let mut result_paths = paths.get(&result).cloned().unwrap_or_default();
+                    if let Some(base_paths) = paths.get(base) {
+                        for (existing, resource) in base_paths {
+                            if path_suffix(existing, &path).is_none() {
+                                result_paths.entry(existing.clone()).or_insert(*resource);
+                            }
+                        }
+                    }
                     insert_resource_path(
                         &mut result_paths,
                         &path,
@@ -1866,6 +1944,117 @@ pub(in crate::passes) fn collect_operand_id_refs(operand: &Operand, used: &mut H
 mod tests {
     use super::*;
     use crate::spirv_module::ModuleHeader;
+
+    /// Builds `base -> insert A at path_a -> insert B at path_b -> insert plain at [3]`, where each
+    /// resource insert carries an opaque placeholder object (as the emitter does, with the real
+    /// resource only in the aggregate-pointer sidecar facts), then extracts both resource fields
+    /// through the nested `[i]` / `[0]` extract chain and stores them. Returns the stored ids.
+    fn two_resource_struct_stored_ids(sampler_first: bool) -> (Vec<Word>, Word, Word) {
+        let (texture, sampler) = (20, 21);
+        let (placeholder, plain) = (30, 31);
+        let (base, ins_a, ins_b, ins_plain) = (10, 11, 12, 13);
+        let (ext_t, ext_t_leaf, ext_s, ext_s_leaf) = (40, 41, 42, 43);
+        let (path_tex, path_smp) = (vec![0, 0], vec![1, 0]);
+        let (first_path, second_path) = if sampler_first {
+            (path_smp.clone(), path_tex.clone())
+        } else {
+            (path_tex.clone(), path_smp.clone())
+        };
+        let lits = |path: &[u32]| {
+            path.iter()
+                .copied()
+                .map(Operand::LiteralBit32)
+                .collect::<Vec<_>>()
+        };
+        let insert = |result: Word, object: Word, composite: Word, path: &[u32]| {
+            let mut operands = vec![Operand::IdRef(object), Operand::IdRef(composite)];
+            operands.extend(lits(path));
+            Instruction::new(Op::CompositeInsert, Some(1), Some(result), operands)
+        };
+        let extract = |result: Word, composite: Word, path: &[u32]| {
+            let mut operands = vec![Operand::IdRef(composite)];
+            operands.extend(lits(path));
+            Instruction::new(Op::CompositeExtract, Some(2), Some(result), operands)
+        };
+        let mut module = Module::new();
+        module.header = Some(ModuleHeader::new(100));
+        module.functions.push(Function {
+            def: None,
+            parameters: vec![],
+            blocks: vec![Block {
+                label: Some(Instruction::new(Op::Label, None, Some(50), vec![])),
+                instructions: vec![
+                    insert(ins_a, placeholder, base, &first_path),
+                    insert(ins_b, placeholder, ins_a, &second_path),
+                    insert(ins_plain, plain, ins_b, &[3]),
+                    extract(ext_t, ins_plain, &[0]),
+                    extract(ext_t_leaf, ext_t, &[0]),
+                    extract(ext_s, ins_plain, &[1]),
+                    extract(ext_s_leaf, ext_s, &[0]),
+                    Instruction::new(
+                        Op::Store,
+                        None,
+                        None,
+                        vec![Operand::IdRef(60), Operand::IdRef(ext_t_leaf)],
+                    ),
+                    Instruction::new(
+                        Op::Store,
+                        None,
+                        None,
+                        vec![Operand::IdRef(61), Operand::IdRef(ext_s_leaf)],
+                    ),
+                ],
+            }],
+            end: None,
+        });
+        let mut ctx = Ctx::new(module);
+        // Sidecar facts exactly as `emit_insertvalue_typed` records them: every insert result lists
+        // every resource pointer its aggregate carries so far.
+        let (first_res, second_res) = if sampler_first {
+            (sampler, texture)
+        } else {
+            (texture, sampler)
+        };
+        let fact = |aggregate: Word, source: Word, indices: &[u32]| {
+            crate::emit_sidecar::AggregatePointerValue {
+                aggregate,
+                source,
+                indices: indices.to_vec(),
+            }
+        };
+        ctx.emit_sidecar.aggregate_pointer_values.extend([
+            fact(ins_a, first_res, &first_path),
+            fact(ins_b, first_res, &first_path),
+            fact(ins_b, second_res, &second_path),
+            fact(ins_plain, first_res, &first_path),
+            fact(ins_plain, second_res, &second_path),
+        ]);
+
+        let _ = collapse_resource_wrappers(&mut ctx, 0, &HashSet::from([texture, sampler]));
+
+        let stores = ctx.module.functions[0].blocks[0]
+            .instructions
+            .iter()
+            .filter(|inst| inst.class.opcode == Op::Store)
+            .map(|inst| match inst.operands[1] {
+                Operand::IdRef(id) => id,
+                ref other => panic!("unexpected store operand {other:?}"),
+            })
+            .collect();
+        (stores, texture, sampler)
+    }
+
+    #[test]
+    fn resource_wrapper_collapse_keeps_both_resources_in_a_mixed_struct_texture_first() {
+        let (stored, texture, sampler) = two_resource_struct_stored_ids(false);
+        assert_eq!(stored, [texture, sampler]);
+    }
+
+    #[test]
+    fn resource_wrapper_collapse_keeps_both_resources_in_a_mixed_struct_sampler_first() {
+        let (stored, texture, sampler) = two_resource_struct_stored_ids(true);
+        assert_eq!(stored, [texture, sampler]);
+    }
 
     #[test]
     fn resource_wrapper_collapse_remaps_dynamic_field_fact_root() {

@@ -1079,6 +1079,57 @@ declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
     }
 }
 
+#[test]
+fn native_zero_memset_via_leading_i8_struct_field_gep_clears_whole_struct() {
+    // Clang canonicalizes `memset(&result, 0, sizeof(result))` through a GEP to field 0 when
+    // field 0 is `i8` (`bool`), as in Cycles' `VolumeIntegrateResult { i8, <3 x float>, float, ... }`.
+    // The emitter must clear the owning struct with typed null stores instead of byte-striding
+    // past field 0 into sibling fields with an `i8*` `OpInBoundsAccessChain`.
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v96:128:128-v128:128:128"
+target triple = "spirv-unknown-vulkan1.2"
+%Sub = type { <3 x float>, float }
+%Result = type { i8, <3 x float>, float, %Sub, i8, <3 x float> }
+
+define void @main() {
+entry:
+  %whole = alloca %Result, align 16
+  %f0 = getelementptr inbounds %Result, ptr %whole, i64 0, i32 0
+  call void @llvm.memset.p0.i64(ptr noundef nonnull align 16 dereferenceable(112) %f0, i8 0, i64 112, i1 false)
+  %tail = alloca %Result, align 16
+  %f4 = getelementptr inbounds %Result, ptr %tail, i64 0, i32 4
+  call void @llvm.memset.p0.i64(ptr noundef nonnull align 16 dereferenceable(32) %f4, i8 0, i64 32, i1 false)
+  ret void
+}
+
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_leading_i8_struct_memset_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
+    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
+        .expect("interface transform")
+        .assemble()
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect::<Vec<_>>();
+    let asm = disassemble(&out).expect("disassemble transformed");
+    // 1 whole-struct store for `%whole` + 2 field stores (`i8` at offset 80, `<3 x float>` at 96) for `%tail`.
+    assert_eq!(asm.matches("OpStore").count(), 3, "{asm}");
+    assert!(!asm.contains("OpFunctionCall"), "{asm}");
+    assert!(!asm.contains("llvm.memset"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
+    }
+}
+
 /// A shader that encodes into an indirect command buffer must not translate to one that does not.
 ///
 /// These helpers were lowered to nothing, on the reasoning that the conformance runner reads only
@@ -1094,19 +1145,18 @@ target triple = "spirv-unknown-vulkan1.2"
 define void @main() {
 entry:
   tail call void @air.set_object_buffer_render_command.p1i8(ptr addrspace(1) null, i32 0, ptr addrspace(1) null, i32 2)
-  tail call void @air.draw_primitives_render_command(ptr addrspace(1) null, i32 0, i32 1, i32 2, i32 3, i32 4, i32 5)
+  tail call void @air.concurrent_dispatch_threadgroups_compute_command(ptr addrspace(1) null, i32 0, <3 x i32> zeroinitializer, <3 x i32> zeroinitializer)
   ret void
 }
-
 declare void @air.set_object_buffer_render_command.p1i8(ptr addrspace(1), i32, ptr addrspace(1), i32)
-declare void @air.draw_primitives_render_command(ptr addrspace(1), i32, i32, i32, i32, i32, i32)
+declare void @air.concurrent_dispatch_threadgroups_compute_command(ptr addrspace(1), i32, <3 x i32>, <3 x i32>)
 "#;
     let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
     let error = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
-        .expect_err("an indirect-command-buffer encoder has no Vulkan lowering");
+        .expect_err("a compute/object indirect-command-buffer encoder has no Vulkan lowering");
     assert!(
         error.contains("air.set_object_buffer_render_command")
-            || error.contains("air.draw_primitives_render_command"),
+            || error.contains("air.concurrent_dispatch_threadgroups_compute_command"),
         "the refusal must name the family it could not lower: {error}"
     );
     assert!(
@@ -1114,20 +1164,42 @@ declare void @air.draw_primitives_render_command(ptr addrspace(1), i32, i32, i32
         "the refusal must say the family is recognised, not unknown: {error}"
     );
 }
-
-/// The refusal is not the generic unknown-symbol path: the family is modelled, and says so.
+/// Object command-encoder families stay refused; render and compute ICB intrinsics are lowered.
 #[test]
 fn a_command_encoder_family_is_recognised_rather_than_unknown() {
     use crate::air_intrinsics::{air_intrinsic_disposition, AirIntrinsicDisposition};
-    for name in [
-        "air.set_object_buffer_render_command.p1i8",
-        "air.draw_primitives_render_command",
-        "air.set_kernel_buffer_compute_command.p2i8",
-        "air.set_threadgroup_memory_length_compute_command",
-    ] {
+    for name in ["air.set_object_buffer_render_command.p1i8"] {
         assert_eq!(
             air_intrinsic_disposition(name),
             Some(AirIntrinsicDisposition::NoVulkanEquivalent),
+            "{name}"
+        );
+    }
+    for name in [
+        "air.reset_render_command",
+        "air.set_pipeline_state_render_command",
+        "air.set_vertex_buffer_render_command.p1i8",
+        "air.set_fragment_buffer_render_command.p2i8",
+        "air.draw_primitives_render_command",
+        "air.draw_indexed_primitives_render_command.p1i16",
+        "air.draw_patches_render_command.p1i32.p1i8",
+        "air.draw_indexed_patches_render_command.p1i32.p1i8.p1i8",
+        "air.copy_render_command",
+        "air.reset_compute_command",
+        "air.copy_compute_command",
+        "air.set_pipeline_state_compute_command",
+        "air.set_kernel_buffer_compute_command.p1i8",
+        "air.set_kernel_buffer_compute_command.p2i8",
+        "air.set_barrier_compute_command",
+        "air.clear_barrier_compute_command",
+        "air.set_threadgroup_memory_length_compute_command",
+        "air.set_stage_in_region_compute_command",
+        "air.concurrent_dispatch_threadgroups_compute_command",
+        "air.concurrent_dispatch_threads_compute_command",
+    ] {
+        assert_eq!(
+            air_intrinsic_disposition(name),
+            Some(AirIntrinsicDisposition::Lowered),
             "{name}"
         );
     }
@@ -1135,6 +1207,124 @@ fn a_command_encoder_family_is_recognised_rather_than_unknown() {
     assert_eq!(air_intrinsic_disposition("air.future_command"), None);
 }
 
+#[test]
+fn native_metal3_compute_icb_encoding_lowers_cleanly() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%struct.ArgBuf = type { ptr addrspace(1), ptr addrspace(1), ptr addrspace(1) }
+define void @encode_compute_icb(ptr addrspace(1) %args, i32 %tid) {
+entry:
+  %icb_ptr = getelementptr inbounds %struct.ArgBuf, ptr addrspace(1) %args, i64 0, i32 0
+  %icb = load ptr addrspace(1), ptr addrspace(1) %icb_ptr, align 8
+  %pso_ptr = getelementptr inbounds %struct.ArgBuf, ptr addrspace(1) %args, i64 0, i32 1
+  %pso = load ptr addrspace(1), ptr addrspace(1) %pso_ptr, align 8
+  %buf_ptr = getelementptr inbounds %struct.ArgBuf, ptr addrspace(1) %args, i64 0, i32 2
+  %buf = load ptr addrspace(1), ptr addrspace(1) %buf_ptr, align 8
+  call void @air.reset_compute_command(ptr addrspace(1) %icb, i32 %tid)
+  call void @air.set_pipeline_state_compute_command(ptr addrspace(1) %icb, i32 %tid, ptr addrspace(1) %pso)
+  call void @air.set_kernel_buffer_compute_command.p1i8(ptr addrspace(1) %icb, i32 %tid, ptr addrspace(1) %buf, i32 0)
+  call void @air.set_threadgroup_memory_length_compute_command(ptr addrspace(1) %icb, i32 %tid, i32 256, i32 1)
+  call void @air.set_barrier_compute_command(ptr addrspace(1) %icb, i32 %tid)
+  call void @air.concurrent_dispatch_threadgroups_compute_command(ptr addrspace(1) %icb, i32 %tid, <3 x i32> <i32 4, i32 1, i32 1>, <3 x i32> <i32 64, i32 1, i32 1>)
+  %next = add i32 %tid, 1
+  call void @air.copy_compute_command(ptr addrspace(1) %icb, i32 %next, ptr addrspace(1) %icb, i32 %tid)
+  call void @air.clear_barrier_compute_command(ptr addrspace(1) %icb, i32 %next)
+  call void @air.concurrent_dispatch_threads_compute_command(ptr addrspace(1) %icb, i32 %next, i32 256, i32 1, i32 1, i32 64, i32 1, i32 1)
+  ret void
+}
+declare void @air.reset_compute_command(ptr addrspace(1), i32)
+declare void @air.copy_compute_command(ptr addrspace(1), i32, ptr addrspace(1), i32)
+declare void @air.set_pipeline_state_compute_command(ptr addrspace(1), i32, ptr addrspace(1))
+declare void @air.set_kernel_buffer_compute_command.p1i8(ptr addrspace(1), i32, ptr addrspace(1), i32)
+declare void @air.set_threadgroup_memory_length_compute_command(ptr addrspace(1), i32, i32, i32)
+declare void @air.set_barrier_compute_command(ptr addrspace(1), i32)
+declare void @air.clear_barrier_compute_command(ptr addrspace(1), i32)
+declare void @air.concurrent_dispatch_threadgroups_compute_command(ptr addrspace(1), i32, <3 x i32>, <3 x i32>)
+declare void @air.concurrent_dispatch_threads_compute_command(ptr addrspace(1), i32, i32, i32, i32, i32, i32, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @encode_compute_icb, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 24, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ArgBuf", !"air.arg_name", !"args"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("compute ICB GPU encoder should translate cleanly");
+    let asm = disassemble(&spv).expect("disassemble compute icb");
+    assert!(asm.contains("PhysicalStorageBuffer64"), "{asm}");
+    assert!(asm.contains("OpConvertUToPtr"), "{asm}");
+    assert!(!asm.contains("_compute_command"), "{asm}");
+}
+#[test]
+fn native_render_icb_intrinsics_lower_and_validate() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "spirv-unknown-vulkan1.2"
+%struct.ICBArgs = type { %"struct.metal::command_buffer", %"struct.metal::render_pipeline_state", ptr addrspace(1), ptr addrspace(2), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), ptr addrspace(1) }
+%"struct.metal::command_buffer" = type { ptr addrspace(1) }
+%"struct.metal::render_pipeline_state" = type { ptr addrspace(1) }
+define void @k_icb(ptr addrspace(2) readonly align 8 %a, i32 %gid) {
+entry:
+  %cb_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 0, i32 0
+  %cb = load ptr addrspace(1), ptr addrspace(2) %cb_ptr, align 8
+  %pso_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 1, i32 0
+  %pso = load ptr addrspace(1), ptr addrspace(2) %pso_ptr, align 8
+  %v_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 2
+  %v = load ptr addrspace(1), ptr addrspace(2) %v_ptr, align 8
+  %c_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 3
+  %c = load ptr addrspace(2), ptr addrspace(2) %c_ptr, align 8
+  %ib_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 4
+  %ib = load ptr addrspace(1), ptr addrspace(2) %ib_ptr, align 8
+  %pib_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 5
+  %pib = load ptr addrspace(1), ptr addrspace(2) %pib_ptr, align 8
+  %cpib_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 6
+  %cpib = load ptr addrspace(1), ptr addrspace(2) %cpib_ptr, align 8
+  %tf_ptr = getelementptr inbounds %struct.ICBArgs, ptr addrspace(2) %a, i64 0, i32 7
+  %tf = load ptr addrspace(1), ptr addrspace(2) %tf_ptr, align 8
+  tail call void @air.reset_render_command(ptr addrspace(1) %cb, i32 %gid)
+  tail call void @air.set_pipeline_state_render_command(ptr addrspace(1) %cb, i32 %gid, ptr addrspace(1) %pso)
+  tail call void @air.set_vertex_buffer_render_command.p1i8(ptr addrspace(1) %cb, i32 %gid, ptr addrspace(1) %v, i64 -1, i32 0)
+  tail call void @air.set_fragment_buffer_render_command.p2i8(ptr addrspace(1) %cb, i32 %gid, ptr addrspace(2) %c, i32 0)
+  tail call void @air.draw_primitives_render_command(ptr addrspace(1) %cb, i32 %gid, i32 3, i32 0, i32 3, i32 1, i32 0)
+  tail call void @air.draw_indexed_primitives_render_command.p1i16(ptr addrspace(1) %cb, i32 %gid, i32 3, i32 6, ptr addrspace(1) %ib, i32 1, i32 0, i32 0)
+  tail call void @air.draw_patches_render_command.p1i32.p1i8(ptr addrspace(1) %cb, i32 %gid, i32 3, i32 0, i32 1, ptr addrspace(1) %pib, i32 1, i32 0, ptr addrspace(1) %tf, i32 16, float 1.000000e+00)
+  tail call void @air.draw_indexed_patches_render_command.p1i32.p1i8.p1i8(ptr addrspace(1) %cb, i32 %gid, i32 4, i32 0, i32 1, ptr addrspace(1) %pib, ptr addrspace(1) %cpib, i32 2, i32 1, ptr addrspace(1) %tf, i32 32, float 2.000000e+00)
+  tail call void @air.copy_render_command(ptr addrspace(1) %cb, i32 %gid, ptr addrspace(1) %cb, i32 0)
+  ret void
+}
+declare void @air.reset_render_command(ptr addrspace(1), i32)
+declare void @air.set_pipeline_state_render_command(ptr addrspace(1), i32, ptr addrspace(1))
+declare void @air.set_vertex_buffer_render_command.p1i8(ptr addrspace(1), i32, ptr addrspace(1), i64, i32)
+declare void @air.set_fragment_buffer_render_command.p2i8(ptr addrspace(1), i32, ptr addrspace(2), i32)
+declare void @air.draw_primitives_render_command(ptr addrspace(1), i32, i32, i32, i32, i32, i32)
+declare void @air.draw_indexed_primitives_render_command.p1i16(ptr addrspace(1), i32, i32, i32, ptr addrspace(1), i32, i32, i32)
+declare void @air.draw_patches_render_command.p1i32.p1i8(ptr addrspace(1), i32, i32, i32, i32, ptr addrspace(1), i32, i32, ptr addrspace(1), i32, float)
+declare void @air.draw_indexed_patches_render_command.p1i32.p1i8.p1i8(ptr addrspace(1), i32, i32, i32, i32, ptr addrspace(1), ptr addrspace(1), i32, i32, ptr addrspace(1), i32, float)
+declare void @air.copy_render_command(ptr addrspace(1), i32, ptr addrspace(1), i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k_icb, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 64, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"ICBArgs", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_icb_render_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate render ICB");
+    let asm = load_bytes(spv.clone()).expect("load spv").disassemble();
+    assert!(asm.contains("PhysicalStorageBuffer64"), "{asm}");
+    assert!(asm.contains("OpConvertUToPtr"), "{asm}");
+    if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
 #[test]
 fn native_read_depth_2d_array_combines_layer_into_fetch_coord() {
     // Arrayed depth read: AIR inserts a scalar `layer` operand after the coord

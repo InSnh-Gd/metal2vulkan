@@ -88,7 +88,10 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
                 && matches!(
                     inst.operands.first(),
                     Some(Operand::StorageClass(
-                        StorageClass::Workgroup | StorageClass::Function | StorageClass::Private
+                        StorageClass::Workgroup
+                            | StorageClass::TaskPayloadWorkgroupEXT
+                            | StorageClass::Function
+                            | StorageClass::Private
                     ))
                 )
         })
@@ -136,7 +139,10 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
                 && matches!(
                     inst.operands.first(),
                     Some(Operand::StorageClass(
-                        StorageClass::Workgroup | StorageClass::Function | StorageClass::Private
+                        StorageClass::Workgroup
+                            | StorageClass::TaskPayloadWorkgroupEXT
+                            | StorageClass::Function
+                            | StorageClass::Private
                     ))
                 )
                 && matches!(
@@ -414,7 +420,10 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
         let storage = *storage;
         if !matches!(
             storage,
-            StorageClass::Workgroup | StorageClass::Function | StorageClass::Private
+            StorageClass::Workgroup
+                | StorageClass::TaskPayloadWorkgroupEXT
+                | StorageClass::Function
+                | StorageClass::Private
         ) {
             continue;
         }

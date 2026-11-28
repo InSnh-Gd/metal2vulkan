@@ -6,6 +6,7 @@ use super::*;
 
 mod images;
 use images::*;
+pub(in crate::passes) use images::{intrinsic_texture_shape, normalize_sampler_coordinate};
 
 mod dispatch_texture;
 pub(in crate::passes) use dispatch_texture::*;

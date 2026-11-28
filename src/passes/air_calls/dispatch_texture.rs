@@ -1416,7 +1416,8 @@ pub(in crate::passes) fn lower_image_size_query(
         _ => 2,
     };
     let ncomp = spatial + if arrayed { 1 } else { 0 };
-    let is_array_size_query = name.starts_with("air.get_array_size_texture");
+    let is_array_size_query = name.starts_with("air.get_array_size_texture")
+        || name.starts_with("air.get_array_size_depth");
     if is_array_size_query && !arrayed {
         return Err(format!(
             "{name} used on non-array texture id {img} ({})",
@@ -1433,6 +1434,9 @@ pub(in crate::passes) fn lower_image_size_query(
         0
     };
     let lod = args.get(1).copied();
+    if dim == Dim::Dim1D && lod.is_some_and(|lod| !integer_operand_is_constant_zero(ctx, lod)) {
+        return Err("1D texture requires zero LOD".into());
+    }
     let uint = ctx.ty_uint();
     let size_ty = if ncomp == 1 {
         uint
@@ -1484,14 +1488,45 @@ pub(in crate::passes) fn lower_is_null_texture(
         .first()
         .copied()
         .ok_or_else(|| format!("{name} missing texture"))?;
-    let is_null = ctx.null_image_values.contains(&img);
-    let c = ctx.const_bool_of(rty, is_null);
-    Ok(vec![Instruction::new(
-        Op::CopyObject,
-        Some(rty),
-        Some(res),
-        vec![Operand::IdRef(c)],
-    )])
+    let fact = ctx
+        .image_facts
+        .get(&img)
+        .cloned()
+        .ok_or_else(|| format!("{name} operand {img} has no typed image shape/null fact"))?;
+    if let (Some(expected), Some(actual), false) = (
+        intrinsic_texture_shape(name),
+        fact.shape,
+        matches!(fact.nullness, ImageNullPredicate::KnownIsNull(false)),
+    ) {
+        if (actual.dim, actual.arrayed) != expected {
+            return Err(format!(
+                "{name} names {:?}, but operand {img} has shape {:?}",
+                expected, actual
+            ));
+        }
+    }
+    let predicate = if let Some(value) = ctx.materialized_null_predicates.get(&img).copied() {
+        value
+    } else {
+        match fact.nullness {
+            ImageNullPredicate::KnownIsNull(is_null) => {
+                let bool_ty = ctx.ty_bool();
+                ctx.const_bool_of(bool_ty, is_null)
+            }
+            ImageNullPredicate::Unknown => {
+                return Err(format!(
+                    "{name} operand {img} has no closed nullness predicate"
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "{name} operand {img} has an unmaterialized predicate {other:?}"
+                ))
+            }
+        }
+    };
+    let bool_ty = ctx.ty_bool();
+    Ok(vec![copy_or_bitcast_result(rty, res, bool_ty, predicate)])
 }
 
 /// `air.get_num_mip_levels_texture_<dim>(texture)` -> `OpImageQueryLevels` for sampled images.
@@ -1521,6 +1556,11 @@ pub(in crate::passes) fn lower_get_num_mip_levels(
             let one = ctx.const_uint(1);
             return Ok(vec![copy_or_bitcast_result(rty, res, uint, one)]);
         }
+    }
+    if image_shape_or_recorded(ctx, img).0 == Dim::Dim1D {
+        let uint = ctx.ty_uint();
+        let zero = ctx.const_uint(0);
+        return Ok(vec![copy_or_bitcast_result(rty, res, uint, zero)]);
     }
     if image_is_storage(ctx, img) {
         let uint = ctx.ty_uint();
@@ -1735,20 +1775,53 @@ pub(in crate::passes) fn lower_get_null_texture(
     res: Option<Word>,
 ) -> Result<Vec<Instruction>, String> {
     let res = res.ok_or_else(|| format!("{name} has no result"))?;
-    // `air.get_null_texture_<shape>` names its shape the same way every other texture intrinsic
-    // does; read it with the same parser so a family added to one is not missing from the other.
-    let (dim, arrayed) = intrinsic_texture_shape(name).unwrap_or((Dim::Dim2D, false));
-    let var = ctx.default_null_image_of(dim, arrayed)?;
-    let img_ty = ctx.ty_image(dim, arrayed, crate::passes::ImageComp::Float);
-    ctx.image_dims.insert(res, (dim, arrayed));
-    ctx.image_comp.insert(res, crate::passes::ImageComp::Float);
-    ctx.null_image_values.insert(res);
-    Ok(vec![Instruction::new(
+    let (dim, arrayed) = intrinsic_texture_shape(name)
+        .ok_or_else(|| format!("unknown null image shape in {name}"))?;
+    let shape = ctx
+        .image_facts
+        .get(&res)
+        .and_then(|facts| facts.shape)
+        .unwrap_or(ImageShape::sampled(
+            dim,
+            arrayed,
+            ImageComp::Float,
+            false,
+            false,
+        ));
+    let array = ctx.null_descriptor_array(shape)?;
+    let ty = ctx.ty_image_shape(shape);
+    let table = ctx.module.annotations.iter().find_map(|inst| match inst.operands.as_slice() {
+        [Operand::IdRef(var), Operand::Decoration(spirv::Decoration::Binding), Operand::LiteralBit32(672)] => Some(*var), _ => None });
+    let mut out = Vec::new();
+    let index = ctx.null_descriptor_index(shape, table, &mut out)?;
+    let pointer_ty = ctx.ty_ptr(StorageClass::UniformConstant, ty);
+    let pointer = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::AccessChain,
+        Some(pointer_ty),
+        Some(pointer),
+        vec![Operand::IdRef(array), Operand::IdRef(index)],
+    ));
+    out.push(Instruction::new(
         Op::Load,
-        Some(img_ty),
+        Some(ty),
         Some(res),
-        vec![Operand::IdRef(var)],
-    )])
+        vec![Operand::IdRef(pointer)],
+    ));
+    ctx.image_dims.insert(res, (shape.dim, shape.arrayed));
+    ctx.image_comp.insert(res, shape.comp);
+    if shape.multisampled {
+        ctx.image_multisampled.insert(res);
+    }
+    if matches!(
+        shape.access,
+        ImageAccess::Storage | ImageAccess::StorageTexel
+    ) {
+        ctx.image_storage.insert(res);
+    }
+    ctx.null_image_values.insert(res);
+    ctx.image_facts.insert(res, ImageFacts::known(shape, true));
+    Ok(out)
 }
 
 /// `air.map_screen_to_physical_coordinates.*`: with a rasterization-rate map whose rate is a uniform

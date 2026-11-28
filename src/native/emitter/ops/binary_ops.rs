@@ -133,6 +133,9 @@ impl Emitter {
             // result itself is emitted exactly as before.
             self.extend_symbolic_buffer_address(&name, &lhs, &rhs);
         }
+        if matches!(op, Op::IAdd | Op::ISub) {
+            self.extend_bda_integer_bounds(&name, op, &lhs, &rhs)?;
+        }
         let int_alignment = match op {
             Op::IAdd | Op::ISub => add_int_alignment(
                 self.int_value_alignment(&lhs.value),

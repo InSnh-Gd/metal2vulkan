@@ -742,20 +742,11 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     }
 }
 
-/// A sampler argument AIR states occupies more than one descriptor.
-///
-/// `air.location_index` carries two operands, the Metal slot and the descriptor count, and Metal
-/// spells `array<sampler, 8>` with a count of 8. There is no sampler descriptor-array lowering:
-/// the element loads resolve to nothing, so the sample falls back to the synthesized default
-/// sampler and the state the shader selected is dropped -- in a module that validates, binds and
-/// reflects as though one sampler at that slot were the whole story. Two of 14579 local corpus
-/// sources declare one.
-///
-/// Pinned from both sides over one template, so the boundary is what is fixed: the ordinary
-/// single-sampler spelling of the same kernel -- one declared descriptor, sampled straight off the
-/// entry parameter -- must keep translating.
+/// A direct sampler array argument (`array<sampler, N>`) occupies consecutive sampler slots.
+/// Constant-indexed element loads must bind the chosen element's descriptor, while mismatched
+/// descriptor counts between metadata and the LLVM pointee array must still be refused.
 #[test]
-fn a_sampler_descriptor_array_fallbacks() {
+fn a_sampler_descriptor_array_lowers_fixed_slot_and_rejects_mismatched_count() {
     const KERNEL: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 
 define void @k(ptr addrspace(1) %tex, SAMPLER_PARAM, ptr addrspace(1) %out) {
@@ -787,7 +778,13 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
             "SAMPLER_ELEMENT",
             "  %slot = getelementptr inbounds [8 x ptr addrspace(2)], ptr %samps, i32 0, i32 5\n               %s = load ptr addrspace(2), ptr %slot, align 8",
         );
-    match translate_sanitized_native(&array, Stage::Kernel, &tmp()) {
+    let bytes = translate_sanitized_native(&array, Stage::Kernel, &tmp())
+        .expect("constant-indexed sampler array element must translate");
+    let assembly = metal2vulkan::disassemble(&bytes).unwrap();
+    assert!(assembly.contains("Binding 165"), "{assembly}");
+    assert!(assembly.contains("OpImageSampleExplicitLod"), "{assembly}");
+    let mismatched = array.replace("byval([8 x", "byval([7 x");
+    match translate_sanitized_native(&mismatched, Stage::Kernel, &tmp()) {
         Ok(spv) => panic!(
             "expected a clean FALLBACK but translate succeeded ({} bytes); a sample through a \
              default sampler the shader never asked for is a silently wrong module",
@@ -795,7 +792,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         ),
         Err(e) => {
             assert!(
-                e.contains("array of 8 samplers"),
+                e.contains("declares 8 sampler descriptors"),
                 "the diagnostic should name the declared count; got: {e}"
             );
             assert!(

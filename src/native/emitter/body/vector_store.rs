@@ -1112,7 +1112,17 @@ impl Emitter {
                 &access_path,
                 instructions,
             )?;
-            self.emit_bda_address_from_field(result_name, field_ptr, instructions)?;
+            let key = LocalPointerField {
+                root: ptr,
+                indices: access_path.clone(),
+            };
+            self.emit_bda_address_from_field(
+                result_name,
+                result_ty,
+                field_ptr,
+                &key,
+                instructions,
+            )?;
             return Ok(true);
         }
         let key = LocalPointerField {
@@ -1178,7 +1188,28 @@ impl Emitter {
                     if bitcast_width(&vector_ty).is_some()
                         && bitcast_width(&vector_ty) == bitcast_width(result_ty)
             );
-        if !direct && !bitcast {
+        // Narrowing case: the result reads only the LOW bytes of the leading vector (e.g. a
+        // `<4 x half>` read at offset 0 of a `{ <4 x float>, ... }` union whose second arm is not in
+        // the type). Little-endian, so those bytes are the first `k` whole lanes: load the leading
+        // vector, keep lanes `0..k`, and bitcast them to the result. Only when the result covers a
+        // whole number of leading lanes and is strictly narrower; anything else stays refused.
+        let narrow_lanes = match (&vector_ty, result_ty) {
+            (LlType::Vector(elem, lanes), LlType::Vector(..)) if !direct && !bitcast => {
+                match (bitcast_width(elem), bitcast_width(result_ty)) {
+                    (Some(elem_bits), Some(result_bits))
+                        if bitcast_width(&vector_ty).is_some()
+                            && result_bits > 0
+                            && result_bits < elem_bits * *lanes
+                            && result_bits % elem_bits == 0 =>
+                    {
+                        Some((elem.as_ref().clone(), result_bits / elem_bits))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if !direct && !bitcast && narrow_lanes.is_none() {
             return Ok(false);
         }
 
@@ -1210,6 +1241,42 @@ impl Emitter {
                 Some(result_type),
                 Some(result),
                 vec![Operand::IdRef(vector_ptr)],
+            ));
+        } else if let Some((elem_ty, keep)) = narrow_lanes {
+            let vector_type = self.type_id(&vector_ty)?;
+            let loaded = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(vector_type),
+                Some(loaded),
+                vec![Operand::IdRef(vector_ptr)],
+            ));
+            let low = self.fresh();
+            if keep == 1 {
+                let elem_type = self.type_id(&elem_ty)?;
+                instructions.push(Self::inst(
+                    Op::CompositeExtract,
+                    Some(elem_type),
+                    Some(low),
+                    vec![Operand::IdRef(loaded), Operand::LiteralBit32(0)],
+                ));
+            } else {
+                let low_ty = LlType::Vector(Box::new(elem_ty), keep);
+                let low_type = self.type_id(&low_ty)?;
+                let mut shuffle = vec![Operand::IdRef(loaded), Operand::IdRef(loaded)];
+                shuffle.extend((0..keep).map(Operand::LiteralBit32));
+                instructions.push(Self::inst(
+                    Op::VectorShuffle,
+                    Some(low_type),
+                    Some(low),
+                    shuffle,
+                ));
+            }
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(result_type),
+                Some(result),
+                vec![Operand::IdRef(low)],
             ));
         } else {
             // Load the leading vector in its own type, then bitcast lane-for-lane to the result.

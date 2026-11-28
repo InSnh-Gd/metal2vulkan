@@ -58,6 +58,7 @@ pub(in crate::passes) fn allocate_static_sampler_binding(
 
 /// Allocate one translator-owned null-image descriptor inside the texture ABI band. It must never
 /// use a sampler/color-input binding merely because those bands contain the global high-water mark.
+#[cfg(test)]
 pub(in crate::passes) fn allocate_default_texture_binding(
     module: &Module,
     layout: DescriptorLayout,
@@ -200,6 +201,10 @@ pub(in crate::passes) fn validate_descriptor_binding_classes(
         }
     }
 
+    let coordinate_metadata = bindings
+        .iter()
+        .any(|(id, binding)| *binding == 674 && sets.get(id) == Some(&0));
+
     fn classify(
         definitions: &HashMap<Word, &Instruction>,
         ty: Word,
@@ -248,6 +253,19 @@ pub(in crate::passes) fn validate_descriptor_binding_classes(
         }
     }
 
+    let query_table = bindings
+        .iter()
+        .any(|(id, binding)| *binding == 673 && sets.get(id) == Some(&0));
+    let graph = (query_table
+        || module.capabilities.iter().any(|capability| {
+            capability.operands.first()
+                == Some(&Operand::Capability(
+                    spirv::Capability::RuntimeDescriptorArray,
+                ))
+        }))
+        && bindings
+            .iter()
+            .any(|(id, binding)| *binding == 672 && sets.get(id) == Some(&0));
     let mut occupied = std::collections::BTreeMap::<(u32, u32), (Word, DescriptorClass)>::new();
     for variable in module
         .types_global_values
@@ -279,7 +297,12 @@ pub(in crate::passes) fn validate_descriptor_binding_classes(
             | DescriptorClass::AccelerationStructure => {
                 layout.buffers.contains(binding) || layout.synthetic.contains(binding)
             }
-            DescriptorClass::Sampler => layout.samplers.contains(binding),
+            DescriptorClass::Sampler => {
+                layout.samplers.contains(binding)
+                    || binding
+                        .checked_sub(crate::reflect::COMPARISON_SAMPLER_BINDING_OFFSET)
+                        .is_some_and(|ordinary| layout.samplers.contains(ordinary))
+            }
             DescriptorClass::SampledImage
             | DescriptorClass::UniformTexelBuffer
             | DescriptorClass::CombinedImageSampler => layout.sampled_textures.contains(binding),
@@ -290,7 +313,70 @@ pub(in crate::passes) fn validate_descriptor_binding_classes(
             }
             DescriptorClass::InputAttachment => layout.color_inputs.contains(binding),
         };
-        if set != layout.set || !allowed {
+        let runtime = variable
+            .result_type
+            .and_then(|ty| definitions.get(&ty))
+            .and_then(|ty| match ty.operands.get(1) {
+                Some(Operand::IdRef(id)) => definitions.get(id),
+                _ => None,
+            })
+            .is_some_and(|ty| ty.class.opcode == Op::TypeRuntimeArray);
+        let graph_binding = graph
+            && ((set == 0
+                && (binding == 672 || (query_table && binding == 673))
+                && class == DescriptorClass::StorageBuffer)
+                || (runtime
+                    && binding == 0
+                    && matches!(
+                        (set, class),
+                        (2, DescriptorClass::SampledImage)
+                            | (3, DescriptorClass::StorageImage)
+                            | (4, DescriptorClass::Sampler)
+                    )));
+        // Binding 674 is the translator-owned ABI 8 sampler-coordinate flag SSBO. It deliberately
+        // lives outside the Metal resource bands, so admit exactly this reserved storage buffer.
+        let coordinate_flags = set == layout.set
+            && binding == crate::reflect::SAMPLER_COORDINATE_FLAGS_BINDING
+            && class == DescriptorClass::StorageBuffer;
+        // Emulated GFX-ring Object (`GLCompute`) and Mesh (`MeshEXT`) stages use set-0
+        // StorageBuffer bindings 673 (grid params), 674 (payload), and 675 (indirect dims).
+        let is_compute_or_mesh_stage = module.entry_points.iter().any(|ep| {
+            matches!(
+                ep.operands.first(),
+                Some(Operand::ExecutionModel(
+                    spirv::ExecutionModel::GLCompute | spirv::ExecutionModel::MeshEXT
+                ))
+            )
+        });
+        let emulated_mesh_binding = is_compute_or_mesh_stage
+            && set == layout.set
+            && matches!(
+                binding,
+                crate::reflect::MESH_EMULATED_GRID_PARAMS_BINDING
+                    | crate::reflect::MESH_EMULATED_PAYLOAD_BINDING
+                    | crate::reflect::MESH_EMULATED_INDIRECT_BINDING
+            )
+            && class == DescriptorClass::StorageBuffer;
+        // Binding 676 is the translator-owned RT primitive-data lookup table header SSBO (`[33 x u64]`).
+        let rt_prim_data_binding = set == layout.set
+            && binding == crate::reflect::RT_PRIM_DATA_BINDING
+            && class == DescriptorClass::StorageBuffer;
+        let null_array = coordinate_metadata
+            && runtime
+            && matches!(
+                (set, binding, class),
+                (2, 0, DescriptorClass::SampledImage)
+                    | (3, 0, DescriptorClass::StorageImage)
+                    | (2, 1, DescriptorClass::UniformTexelBuffer)
+                    | (3, 1, DescriptorClass::StorageTexelBuffer)
+            );
+        if !graph_binding
+            && !null_array
+            && !coordinate_flags
+            && !emulated_mesh_binding
+            && !rt_prim_data_binding
+            && (set != layout.set || !allowed)
+        {
             return Err(format!(
                 "descriptor variable {} has class {class:?} at set {set} binding {binding}, outside its ABI band",
                 label(id)

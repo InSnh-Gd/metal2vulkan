@@ -79,6 +79,7 @@ impl LlModule {
                 roots
             };
 
+            let mut load_store_seeded: HashSet<(String, String)> = HashSet::new();
             for inst in f.carrier_insts() {
                 if let Some(gep) = &inst.gep() {
                     if let LlValue::Local(name) = &gep.base.value {
@@ -89,9 +90,15 @@ impl LlModule {
                         if let Some(arms) = pointer_select_arms.get(name) {
                             voters.extend(merge_arm_params(arms));
                         }
+                        let gep_is_composite = matches!(
+                            self.resolve_known_type(&gep.source_ty),
+                            LlType::Struct(_) | LlType::Array(_, _)
+                        );
                         for voter in voters {
                             let key = (f.name.clone(), voter);
-                            if self.gep_source_should_override(&key, &gep.source_ty) {
+                            if self.gep_source_should_override(&key, &gep.source_ty)
+                                || (gep_is_composite && load_store_seeded.remove(&key))
+                            {
                                 self.metadata_pointee_params.remove(&key);
                                 self.ptr_pointees.insert(key, gep.source_ty.clone());
                             } else {
@@ -106,9 +113,11 @@ impl LlModule {
                 if let Some(load) = &inst.load() {
                     if let LlValue::Local(name) = &load.ptr.value {
                         if params.contains(name) {
-                            self.ptr_pointees
-                                .entry((f.name.clone(), name.clone()))
-                                .or_insert_with(|| load.result_ty.clone());
+                            let key = (f.name.clone(), name.clone());
+                            if !self.ptr_pointees.contains_key(&key) {
+                                self.ptr_pointees.insert(key.clone(), load.result_ty.clone());
+                                load_store_seeded.insert(key);
+                            }
                         }
                     }
                     continue;
@@ -116,9 +125,11 @@ impl LlModule {
                 if let Some((object, pointer)) = inst.store().as_deref() {
                     if let LlValue::Local(name) = &pointer.value {
                         if params.contains(name) {
-                            self.ptr_pointees
-                                .entry((f.name.clone(), name.clone()))
-                                .or_insert_with(|| object.ty.clone());
+                            let key = (f.name.clone(), name.clone());
+                            if !self.ptr_pointees.contains_key(&key) {
+                                self.ptr_pointees.insert(key.clone(), object.ty.clone());
+                                load_store_seeded.insert(key);
+                            }
                         }
                     }
                 }

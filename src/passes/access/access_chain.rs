@@ -94,6 +94,28 @@ pub(in crate::passes) fn narrow_access_chain_indices(ctx: &mut Ctx, entry_idx: u
 }
 
 pub(in crate::passes) fn lower_scalar_i64_arithmetic_to_u32_halves(ctx: &mut Ctx) {
+    // The large-buffer device-address representation is selected precisely because an ordinary buffer
+    // GEP has a runtime 64-bit address term. Rebuilding that term from two u32 words loses the
+    // address-domain form the BDA contract requires, even though the modular result is equivalent.
+    // Keep i64 arithmetic native only for that new representation; every existing logical and
+    // pointer-load BDA module keeps the established u32-half lowering byte-for-byte.
+    if ctx.emit_sidecar.large_buffer_addressing {
+        return;
+    }
+    if ctx.native_int64 {
+        let has_int64 = ctx
+            .new_globals
+            .iter()
+            .chain(ctx.module.types_global_values.iter())
+            .any(|inst| {
+                inst.class.opcode == Op::TypeInt
+                    && matches!(inst.operands.first(), Some(Operand::LiteralBit32(64)))
+            });
+        if has_int64 {
+            ctx.add_capability(spirv::Capability::Int64);
+        }
+        return;
+    }
     ctx.module.sync_id_bound_from_instructions();
     if let Some(staged_bound) = ctx
         .new_globals

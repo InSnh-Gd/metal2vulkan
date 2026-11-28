@@ -81,17 +81,17 @@ fn source(ctor: &str) -> String {
     ll
 }
 
-/// How many of the module's stores go through a StorageBuffer pointer, which is the only kind of
-/// store a dispatch's caller can observe. Read structurally out of the disassembly: pointer types
-/// name their storage class, and every id that carries one is a pointer of that class.
-fn storage_buffer_stores(asm: &str) -> usize {
+/// Count caller-visible stores through descriptor or physical buffer pointers.
+fn device_buffer_stores(asm: &str) -> usize {
     let mut storage_buffer_types = Vec::new();
     for line in asm.lines() {
         let line = line.trim();
         let Some((result, rest)) = line.split_once(" = ") else {
             continue;
         };
-        if rest.starts_with("OpTypePointer StorageBuffer ") {
+        if rest.starts_with("OpTypePointer StorageBuffer ")
+            || rest.starts_with("OpTypePointer PhysicalStorageBuffer ")
+        {
             storage_buffer_types.push(result.to_string());
         }
     }
@@ -152,7 +152,7 @@ fn a_gate_the_module_drives_on_binds_the_buffer_and_keeps_its_store() {
     let ll = source(&constructor("1"));
     let asm = asm_for(&ll);
     assert_eq!(
-        storage_buffer_stores(&asm),
+        device_buffer_stores(&asm),
         2,
         "a buffer this module's own initializers switch on must carry its store beside the \
          ungated one:\n{asm}"
@@ -165,7 +165,7 @@ fn a_gate_the_module_drives_off_leaves_the_buffer_absent() {
     let ll = source(&constructor("0"));
     let asm = asm_for(&ll);
     assert_eq!(
-        storage_buffer_stores(&asm),
+        device_buffer_stores(&asm),
         1,
         "only the ungated store may survive a gate driven off:\n{asm}"
     );
@@ -179,7 +179,7 @@ fn a_gate_the_module_cannot_resolve_keeps_the_possibly_absent_placeholder() {
     let ll = source("");
     let asm = asm_for(&ll);
     assert_eq!(
-        storage_buffer_stores(&asm),
+        device_buffer_stores(&asm),
         1,
         "an unresolved gate must keep the conservative placeholder:\n{asm}"
     );

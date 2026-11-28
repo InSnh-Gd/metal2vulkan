@@ -35,6 +35,27 @@ pub enum Stage {
     /// Metal compute kernel (`!air.kernel`). GLCompute entry, LocalSize (64,1,1) default, compute
     /// thread/grid builtins -> Vulkan builtins or local-size constants, `air.buffer` -> SSBO.
     Kernel,
+    /// Metal 3 object shader (`!air.object`). TaskEXT entry (`SPV_EXT_mesh_shader`),
+    /// `TaskPayloadWorkgroupEXT` payload, `OpEmitMeshTasksEXT`.
+    Object,
+    /// Metal 3 mesh shader (`!air.mesh`). MeshEXT entry (`SPV_EXT_mesh_shader`),
+    /// `OpSetMeshOutputsEXT`, vertex + `PerPrimitiveEXT` outputs and primitive indices.
+    Mesh,
+}
+
+/// Backend strategy for an existing fragment LOD-query extension whose runtime image/sampler
+/// selection can diverge within a quad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueryLodReplay {
+    /// Preserve the one-pair query only when its operands and control flow are provably uniform.
+    #[default]
+    UniformOnly,
+    /// Replay four quad-broadcast descriptor-index tuples. Requires the backend to expose
+    /// `VK_SUBGROUP_FEATURE_QUAD_BIT` for fragment execution with subgroup size at least four.
+    QuadBroadcast,
+    /// Replay a uniform bounded descriptor-tuple enumeration. This is the fallback for a backend
+    /// without fragment quad subgroup operations.
+    DescriptorEnumeration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +80,15 @@ pub struct TransformOptions {
     /// sampler state, but pixel-coordinate samplers require operation-aware shader specialization
     /// to remain legal in Vulkan. Unspecified slots retain ordinary runtime sampling.
     pub runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
+    /// Select the ABI 8 normalized sampler-coordinate contract.
+    ///
+    /// Dynamic direct samplers read one runtime flag word from the translator-owned SSBO at
+    /// [`crate::reflect::SAMPLER_COORDINATE_FLAGS_BINDING`]. Static pixel-coordinate samplers are
+    /// converted to normalized coordinates at compile time. GPU argument tables advance to ABI 8.
+    /// The default keeps the legacy unnormalized-coordinate lowering so existing library users
+    /// preserve their prior SPIR-V.
+    pub normalized_sampler_coordinates: bool,
+    pub query_lod_replay: QueryLodReplay,
     /// Runtime surface format and host features by top-level Metal `[[texture(n)]]` index or
     /// reflected synthetic embedded-texture index. Only storage-image bindings consume these
     /// entries; sampled textures retain their AIR-derived image type.
@@ -83,6 +113,28 @@ pub struct TransformOptions {
     /// module was built with -- the fixed-size array the stage-input pass builds, or native
     /// emission's 2048-word raw array -- which silently truncates a longer binding.
     pub threadgroup_memory_lengths: [Option<u32>; THREADGROUP_BUFFER_ARGUMENT_COUNT_USIZE],
+    /// Lower Metal `air.intersect.*` calls and acceleration structures to hardware
+    /// `SPV_KHR_ray_query` (`OpTypeAccelerationStructureKHR`, `OpTypeRayQueryKHR`,
+    /// `OpRayQuery*KHR`) instead of the legacy software StorageBuffer shadow.
+    pub hardware_ray_query: bool,
+    /// Lower Metal 3 Object+Mesh pipelines for GFX-ring emulation when the Vulkan device exposes
+    /// `meshShader=true && taskShader=false`:
+    /// - `Stage::Object` emits `GLCompute` reading grid params (set 0, binding 673), writing
+    ///   payload words to SSBO (set 0, binding 674), and writing `VkDrawMeshTasksIndirectCommandEXT`
+    ///   to SSBO (set 0, binding 675).
+    /// - `Stage::Mesh` with a payload emits `MeshEXT` with `DrawParameters` + `BuiltIn DrawIndex`
+    ///   reading its payload from set 0 bindings 673/674 instead of `TaskPayloadWorkgroupEXT`.
+    pub emulated_mesh_payload: bool,
+    /// Enable GPU lookup of per-primitive `primitiveDataBuffer` pointers for hardware ray queries
+    /// (`intersector`, `intersection_query`, and `[[intersection]]` callbacks) via set-0 binding 676.
+    pub rt_primitive_data: bool,
+    /// Enable Metal 3.1 curve geometry analytic solver & `curve_parameter` lowering (`GARNETX_CAP_RT_CURVES`).
+    pub rt_curves: bool,
+    /// Enable Metal 3 primitive/instance motion blur lowering (`GARNETX_CAP_RT_MOTION_BLUR`).
+    pub rt_motion: bool,
+    /// Preserve native 64-bit integer arithmetic (`OpIAdd`/`OpISub`/`OpIMul` on `OpTypeInt 64`)
+    /// instead of expanding scalar 64-bit ops into 32-bit/16-bit halves (`GARNETX_CAP_NATIVE_INT64`).
+    pub native_int64: bool,
 }
 
 impl Default for TransformOptions {
@@ -95,13 +147,69 @@ impl Default for TransformOptions {
             raster_sample_count: None,
             vertex_amplification_count: 1,
             runtime_sampler_states: [None; SAMPLER_ARGUMENT_COUNT_USIZE],
+            normalized_sampler_coordinates: false,
+            query_lod_replay: QueryLodReplay::UniformOnly,
             runtime_storage_image_states: [None; TEXTURE_ARGUMENT_COUNT_USIZE],
             threadgroup_memory_lengths: [None; THREADGROUP_BUFFER_ARGUMENT_COUNT_USIZE],
+            hardware_ray_query: false,
+            emulated_mesh_payload: false,
+            rt_primitive_data: false,
+            rt_curves: false,
+            rt_motion: false,
+            native_int64: false,
         }
     }
 }
 
 impl TransformOptions {
+    /// Enable hardware `SPV_KHR_ray_query` lowering for `air.intersect.*` and acceleration structures.
+    pub fn with_hardware_ray_query(mut self) -> Self {
+        self.hardware_ray_query = true;
+        self
+    }
+
+    /// Enable GFX-ring emulated Object+Mesh payload mode (bindings 673/674/675).
+    pub fn with_emulated_mesh_payload(mut self) -> Self {
+        self.emulated_mesh_payload = true;
+        self
+    }
+
+    /// Enable RT `primitiveDataBuffer` GPU lookup via binding 676 (`GARNETX_CAP_RT_PRIMITIVE_DATA`).
+    pub fn with_rt_primitive_data(mut self) -> Self {
+        self.rt_primitive_data = true;
+        self
+    }
+
+    /// Enable Metal 3.1 curve geometry lowering (`GARNETX_CAP_RT_CURVES`).
+    pub fn with_rt_curves(mut self) -> Self {
+        self.rt_curves = true;
+        self
+    }
+
+    /// Enable Metal 3 primitive/instance motion blur lowering (`GARNETX_CAP_RT_MOTION_BLUR`).
+    pub fn with_rt_motion(mut self) -> Self {
+        self.rt_motion = true;
+        self
+    }
+
+    /// Preserve native 64-bit integer arithmetic (`GARNETX_CAP_NATIVE_INT64`).
+    pub fn with_native_int64(mut self) -> Self {
+        self.native_int64 = true;
+        self
+    }
+
+    /// Select the ABI 8 normalized sampler-coordinate contract described on the field.
+    pub fn with_normalized_sampler_coordinates(mut self) -> Self {
+        self.normalized_sampler_coordinates = true;
+        self
+    }
+
+    /// Select how an indirect fragment LOD query handles a dynamically selected descriptor pair.
+    pub fn with_query_lod_replay(mut self, replay: QueryLodReplay) -> Self {
+        self.query_lod_replay = replay;
+        self
+    }
+
     /// Select the complete kernel dispatch/grid contract. Push-constant offsets are validated before
     /// translation mutates the module.
     pub fn with_kernel_dispatch(
@@ -226,7 +334,7 @@ pub(crate) fn validate_kernel_dispatch_options(
     stage: Stage,
     options: TransformOptions,
 ) -> Result<(), String> {
-    if !matches!(stage, Stage::Kernel) {
+    if !matches!(stage, Stage::Kernel | Stage::Object | Stage::Mesh) {
         return Ok(());
     }
     if options.kernel_local_size.contains(&0) {
@@ -239,11 +347,44 @@ pub(crate) fn validate_kernel_dispatch_options(
 /// textures (`air.read_texture_2d.u.v4i32` / `.s.v4i32`) must produce an int-typed image so the
 /// OpImageFetch result is `v4uint`/`v4int` and matches the AIR result struct member — a float image
 /// (the common case) would emit `v4float` and fail spirv-val on the struct construct.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ImageComp {
     Float,
     Uint,
     Sint,
+}
+
+/// Coordinate domain attached to one sampler SSA value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::passes) enum SamplerCoordinateSource {
+    Normalized,
+    Pixel,
+    /// Load word `n` from the stage-local ABI 8 flag SSBO.
+    RuntimeWord(u32),
+    /// A precomputed boolean where true selects pixel coordinates.
+    RuntimeFlag(Word),
+}
+
+/// Image type facts attached to a runtime descriptor selected from a GPU argument table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::passes) struct SampledDescriptorShape {
+    pub dim: Dim,
+    pub arrayed: bool,
+    pub depth: bool,
+    pub comp: ImageComp,
+    pub storage: bool,
+    pub multisampled: bool,
+}
+
+/// The table coordinate and image type attached to a loaded image or sampler value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::passes) struct SampledDescriptorAccess {
+    pub category: u32,
+    /// Index in the category's ordinary token list.
+    pub token_index: Word,
+    /// Index used to load the descriptor; comparison samplers add the token count.
+    pub physical_index: Word,
+    pub shape: Option<SampledDescriptorShape>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,12 +431,58 @@ pub(in crate::passes) enum SingletonType {
     Int16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How an image descriptor is consumed. `UniformTexel` and `StorageTexel` are kept distinct from
+/// sampled/storage images because `Dim::Buffer` has no multisample or depth form and Vulkan gives
+/// buffer views a different descriptor compatibility class.
+///
+/// The bit values are the ABI-9 wire encoding; do not renumber them independently of the native
+/// decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub(in crate::passes) enum ImageAccess {
+    Sampled = 0,
+    Storage = 1,
+    UniformTexel = 2,
+    StorageTexel = 3,
+}
+
+impl ImageAccess {
+    const fn from_bits(bits: u32) -> Option<Self> {
+        match bits {
+            0 => Some(Self::Sampled),
+            1 => Some(Self::Storage),
+            2 => Some(Self::UniformTexel),
+            3 => Some(Self::StorageTexel),
+            _ => None,
+        }
+    }
+
+    const fn is_texel(self) -> bool {
+        matches!(self, Self::UniformTexel | Self::StorageTexel)
+    }
+
+    const fn spirv_sampled(self) -> u32 {
+        match self {
+            Self::Sampled | Self::UniformTexel => 1,
+            Self::Storage | Self::StorageTexel => 2,
+        }
+    }
+}
+
+/// The complete structural identity of an image as far as null placeholders and descriptor
+/// compatibility are concerned.
+///
+/// `access` is not derivable from `dim`: a 2D image may be sampled or storage, and a buffer image
+/// may be uniform-texel or storage-texel. `Dim::Buffer` therefore still needs its access bit in the
+/// canonical ABI-9 shape word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::passes) struct ImageShape {
     pub(in crate::passes) dim: Dim,
     pub(in crate::passes) arrayed: bool,
+    pub(in crate::passes) depth: bool,
     pub(in crate::passes) comp: ImageComp,
     pub(in crate::passes) multisampled: bool,
+    pub(in crate::passes) access: ImageAccess,
 }
 
 /// Typed cache key for the synthesized array type + numeric constants the lowering passes memoize
@@ -390,12 +577,32 @@ struct Ctx {
     /// `materialize_texture_array_loads` reads it to turn each `OpLoad` of a handle from a
     /// dynamically-indexed array element into `OpAccessChain %arrayvar %idx` + `OpLoad %image`.
     image_array_vars: HashMap<Word, (Word, (Dim, bool), ImageComp, bool)>,
+    /// Direct sampler-array root variable -> (base Metal sampler index, per-slot sampler variables).
+    sampler_array_vars: HashMap<Word, (u32, Vec<Word>)>,
     /// StorageBuffer descriptor variables introduced for AIR buffer parameters. Retained until the
     /// memory phase has consumed every source-shaped access so resource construction can omit only
     /// dead pointer projections rooted at an exact bound buffer.
     bound_buffer_vars: HashSet<Word>,
     /// loaded-image ids synthesized by `air.get_null_texture_*()`.
     null_image_values: HashSet<Word>,
+    /// Typed shape and nullness facts carried through copies, memory aliases, aggregates,
+    /// selects, and phis. The legacy image_* maps above remain mirrored for existing lowerings.
+    image_facts: HashMap<Word, ImageFacts>,
+    /// Field-wise evidence gathered from stable AIR intrinsic families. It is merged before
+    /// `image_facts` is finalized so a `get_null_texture_2d` does not permanently claim Float /
+    /// Sampled before a later integer or storage use supplies the stronger fact.
+    image_shape_evidence: HashMap<Word, ImageShapeEvidence>,
+    /// Facts for an image stored at a path inside a non-image aggregate value.
+    image_field_facts: HashMap<(Word, Vec<u32>), ImageFacts>,
+    /// Shape evidence at an aggregate field path. Kept separate until all field-wise AIR evidence
+    /// has been joined and can be materialized into a complete `ImageShape`.
+    image_field_shape_evidence: HashMap<(Word, Vec<u32>), ImageShapeEvidence>,
+    /// Materialized `bool` value for an image's null predicate. A phi-select expression must be
+    /// materialized where its SSA inputs are available; a consumer in a later block cannot rebuild it
+    /// by scanning backwards.
+    materialized_null_predicates: HashMap<Word, Word>,
+    /// Sorted stage-local ABI9 registry; native metadata supplies merged per-access ordinals.
+    null_shape_registry: NullShapeRegistry,
     /// composite type ids already given explicit Offset/ArrayStride layout (dedup; a type decorated
     /// twice is a validation error).
     laid_out: HashSet<Word>,
@@ -418,6 +625,10 @@ struct Ctx {
     /// [`TransformOptions::vertex_amplification_count`]).
     vertex_amplification_count: u32,
     runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
+    /// Select the ABI 8 normalized-coordinate backend.
+    normalized_sampler_coordinates: bool,
+    query_lod_replay: QueryLodReplay,
+    argument_table_version: u32,
     runtime_storage_image_states: [Option<RuntimeStorageImageState>; TEXTURE_ARGUMENT_COUNT_USIZE],
     /// Byte length the pipeline allocates per `[[threadgroup(n)]]` buffer, sizing its `Workgroup`
     /// array (see [`TransformOptions::threadgroup_memory_lengths`]).
@@ -466,15 +677,22 @@ struct Ctx {
     placeholder_descriptor_vars: HashMap<Word, u32>,
     /// Loaded sampler value ids with an exact static or pipeline-provided state.
     sampler_states: HashMap<Word, StaticSamplerState>,
+    /// Sampler values whose coordinate domain is known independently of the complete sampler state.
+    sampler_coordinate_sources: HashMap<Word, SamplerCoordinateSource>,
+    /// Loaded image/sampler values whose descriptor was selected from a GPU argument table.
+    sampled_descriptor_accesses: HashMap<Word, SampledDescriptorAccess>,
+    /// Lazily-created ABI 8 stage-local sampler coordinate-flag SSBO.
+    sampler_coordinate_flags_var: Option<Word>,
     /// Direct loads of runtime sampler bindings that were given pipeline state.
     specialized_runtime_sampler_values: HashSet<Word>,
     /// Sampler-typed aliases whose incoming values do not share one exact state. A sampling
     /// operation cannot soundly specialize one of these values without cloning the operation per
     /// incoming state, so it must fail visibly instead of falling back to native sampling.
     ambiguous_sampler_states: HashSet<Word>,
-    /// lazily-created default (null) float image variables for `air.get_null_texture_*()`, keyed by
-    /// (Dim, arrayed) so a 2D and a 3D null texture get distinct bindings/types.
-    default_null_image_vars: HashMap<(Dim, bool), Word>,
+    /// Descriptor variables keyed by the complete null-image shape.
+    null_arrays: HashMap<ImageShape, Word>,
+    /// Unique constant ids relocated to final global registry positions after liveness.
+    null_index_fixups: HashMap<Word, ImageShape>,
     /// `(render-target attachment, AIR imageblock data rate)` -> storage-image variable/type/format.
     /// The image is 2D-arrayed; the AIR color/sample index selects its array layer.
     implicit_imageblock_vars: HashMap<(u32, u32), (Word, Word, ImageFormat)>,
@@ -483,9 +701,25 @@ struct Ctx {
     fragment_imageblock_vars: HashMap<u32, (Word, Word)>,
     /// The custom fragment imageblock contract requires ordered per-pixel access.
     uses_fragment_imageblock: bool,
+    /// Fragment resource `[[raster_order_group(n)]]` also requires ordered per-pixel access.
+    uses_raster_order_groups: bool,
     fragment_imageblock_coord_var: Option<Word>,
     /// Fragment output rewrite created a `BuiltIn FragDepth` Output variable.
     writes_frag_depth: bool,
+    /// Undecorated `{ u32, texel_ty }` struct types cached for `OpImageSparse*` instructions.
+    sparse_result_types: HashMap<Word, Word>,
+    /// `TaskPayloadWorkgroupEXT` (or `Workgroup` when `emulated_mesh_payload`) variable for `Stage::Object` / `Stage::Mesh`.
+    pub(in crate::passes) task_payload_var: Option<Word>,
+    /// Declared/inferred byte size of `task_payload_var`, when present.
+    pub(in crate::passes) task_payload_byte_size: Option<u32>,
+    /// Workgroup `[3 x uint]` variable holding `set_threadgroups_per_grid` in `Stage::Object`.
+    pub(in crate::passes) task_mesh_grid_var: Option<Word>,
+    /// Whether hardware `SPV_KHR_ray_query` lowering is enabled.
+    pub(in crate::passes) hardware_ray_query: bool,
+    /// Whether GFX-ring emulated Object+Mesh payload mode (bindings 673/674/675) is enabled.
+    pub(in crate::passes) emulated_mesh_payload: bool,
+    /// Whether native 64-bit integer arithmetic is preserved (`GARNETX_CAP_NATIVE_INT64`).
+    pub(in crate::passes) native_int64: bool,
 }
 
 impl Ctx {
@@ -531,8 +765,15 @@ impl Ctx {
             image_multisampled: HashSet::new(),
             image_storage: HashSet::new(),
             image_array_vars: HashMap::new(),
+            sampler_array_vars: HashMap::new(),
             bound_buffer_vars: HashSet::new(),
             null_image_values: HashSet::new(),
+            image_facts: HashMap::new(),
+            image_shape_evidence: HashMap::new(),
+            image_field_facts: HashMap::new(),
+            image_field_shape_evidence: HashMap::new(),
+            materialized_null_predicates: HashMap::new(),
+            null_shape_registry: NullShapeRegistry::default(),
             laid_out: HashSet::new(),
             air_struct_offsets,
             air_data_layout,
@@ -540,12 +781,19 @@ impl Ctx {
             kernel_local_size: options.kernel_local_size,
             kernel_local_size_ids: None,
             kernel_workgroup_size_id: None,
-            kernel_dispatch: options
-                .kernel_dispatch
-                .unwrap_or_else(crate::reflect::KernelDispatch::safe_default),
+            kernel_dispatch: if matches!(stage, Stage::Object | Stage::Mesh) {
+                crate::reflect::KernelDispatch::Workgroups
+            } else {
+                options
+                    .kernel_dispatch
+                    .unwrap_or_else(crate::reflect::KernelDispatch::safe_default)
+            },
             raster_sample_count: options.raster_sample_count,
             vertex_amplification_count: options.vertex_amplification_count,
             runtime_sampler_states: options.runtime_sampler_states,
+            normalized_sampler_coordinates: options.normalized_sampler_coordinates,
+            query_lod_replay: options.query_lod_replay,
+            argument_table_version: 9,
             runtime_storage_image_states: options.runtime_storage_image_states,
             threadgroup_memory_lengths: options.threadgroup_memory_lengths,
             runtime_storage_image_values: HashMap::new(),
@@ -557,19 +805,79 @@ impl Ctx {
             unsurfaced_embedded_resources: Vec::new(),
             variant_absent_texture_values: HashSet::new(),
             sampler_states: HashMap::new(),
+            sampler_coordinate_sources: HashMap::new(),
+            sampled_descriptor_accesses: HashMap::new(),
+            sampler_coordinate_flags_var: None,
             specialized_runtime_sampler_values: HashSet::new(),
             ambiguous_sampler_states: HashSet::new(),
-            default_null_image_vars: HashMap::new(),
+            null_arrays: HashMap::new(),
+            null_index_fixups: HashMap::new(),
             placeholder_descriptor_vars: HashMap::new(),
             implicit_imageblock_vars: HashMap::new(),
             fragment_imageblock_vars: HashMap::new(),
             uses_fragment_imageblock: false,
+            uses_raster_order_groups: false,
             fragment_imageblock_coord_var: None,
             writes_frag_depth: false,
+            sparse_result_types: HashMap::new(),
+            task_payload_var: None,
+            task_payload_byte_size: None,
+            task_mesh_grid_var: None,
+            hardware_ray_query: options.hardware_ray_query,
+            emulated_mesh_payload: options.emulated_mesh_payload,
+            native_int64: options.native_int64,
         }
     }
 
+    /// Return a dedicated undecorated `OpTypeStruct %uint %texel_ty` for `OpImageSparse*`.
+    pub(in crate::passes) fn ty_sparse_result(&mut self, texel_ty: Word) -> Word {
+        if let Some(&id) = self.sparse_result_types.get(&texel_ty) {
+            return id;
+        }
+        let uint_ty = self.ty_uint();
+        let id = self.module.fresh_id();
+        self.new_globals.push(Instruction::new(
+            Op::TypeStruct,
+            None,
+            Some(id),
+            vec![Operand::IdRef(uint_ty), Operand::IdRef(texel_ty)],
+        ));
+        self.sparse_result_types.insert(texel_ty, id);
+        id
+    }
+
+    pub(in crate::passes) fn needs_pixel_interlock(&self) -> bool {
+        self.uses_fragment_imageblock || self.uses_raster_order_groups
+    }
+
     fn add_capability(&mut self, capability: spirv::Capability) {
+        if matches!(
+            capability,
+            spirv::Capability::ShaderNonUniform
+                | spirv::Capability::RuntimeDescriptorArray
+                | spirv::Capability::InputAttachmentArrayDynamicIndexing
+                | spirv::Capability::UniformTexelBufferArrayDynamicIndexing
+                | spirv::Capability::StorageTexelBufferArrayDynamicIndexing
+                | spirv::Capability::UniformBufferArrayNonUniformIndexing
+                | spirv::Capability::SampledImageArrayNonUniformIndexing
+                | spirv::Capability::StorageBufferArrayNonUniformIndexing
+                | spirv::Capability::StorageImageArrayNonUniformIndexing
+                | spirv::Capability::InputAttachmentArrayNonUniformIndexing
+                | spirv::Capability::UniformTexelBufferArrayNonUniformIndexing
+                | spirv::Capability::StorageTexelBufferArrayNonUniformIndexing
+        ) {
+            let ext = Operand::LiteralString("SPV_EXT_descriptor_indexing".into());
+            if !self
+                .module
+                .extensions
+                .iter()
+                .any(|inst| inst.operands.first() == Some(&ext))
+            {
+                self.module
+                    .extensions
+                    .push(Instruction::new(Op::Extension, None, None, vec![ext]));
+            }
+        }
         if self.module.capabilities.iter().any(|instruction| {
             instruction.operands.first() == Some(&Operand::Capability(capability))
         }) {
@@ -943,6 +1251,54 @@ fn propagate_sampler_state_aliases(ctx: &mut Ctx, entry_idx: usize) {
             }
         }
     }
+
+    // Coordinate provenance is independent of the complete sampler state: an unspecialized
+    // `[[sampler(n)]]` has no filter/address facts but still has one ABI 8 flag word. Propagate that
+    // fact through copies and joins only when every incoming value names the same source.
+    for _ in 0..aliases.len() {
+        let mut changed = false;
+        for (result, sources) in &aliases {
+            if ctx.sampler_coordinate_sources.contains_key(result) {
+                continue;
+            }
+            let mut exact = None;
+            let mut complete = true;
+            let mut conflict = false;
+            for source in sources {
+                let coordinate =
+                    ctx.sampler_coordinate_sources
+                        .get(source)
+                        .copied()
+                        .or_else(|| {
+                            ctx.sampler_states.get(source).map(|state| {
+                                if state.uses_pixel_coordinates() {
+                                    SamplerCoordinateSource::Pixel
+                                } else {
+                                    SamplerCoordinateSource::Normalized
+                                }
+                            })
+                        });
+                let Some(coordinate) = coordinate else {
+                    complete = false;
+                    continue;
+                };
+                if exact.is_some_and(|existing| existing != coordinate) {
+                    conflict = true;
+                } else {
+                    exact = Some(coordinate);
+                }
+            }
+            if complete && !conflict {
+                if let Some(coordinate) = exact {
+                    ctx.sampler_coordinate_sources.insert(*result, coordinate);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1291,7 +1647,7 @@ impl Ctx {
 
     /// Get or create OpTypeImage with the given sampled component type, 2D/1D, sampled.
     fn ty_image(&mut self, dim: Dim, arrayed: bool, comp: ImageComp) -> Word {
-        self.ty_image_ms(dim, arrayed, comp, false)
+        self.ty_image_ms(dim, arrayed, comp, false, false)
     }
 
     fn ty_image_ms(
@@ -1300,6 +1656,7 @@ impl Ctx {
         arrayed: bool,
         comp: ImageComp,
         multisampled: bool,
+        depth: bool,
     ) -> Word {
         let f = match comp {
             ImageComp::Float => self.ty_float(),
@@ -1312,11 +1669,43 @@ impl Ctx {
             vec![
                 Operand::IdRef(f),
                 Operand::Dim(dim),
-                Operand::LiteralBit32(0), // Depth: not a depth image
+                Operand::LiteralBit32(depth as u32),   // Depth
                 Operand::LiteralBit32(arrayed as u32), // Arrayed
                 Operand::LiteralBit32(multisampled as u32), // MS
-                Operand::LiteralBit32(1), // Sampled: 1 = used with sampler
+                Operand::LiteralBit32(1),              // Sampled: 1 = used with sampler
                 Operand::ImageFormat(ImageFormat::Unknown),
+            ],
+        )
+    }
+
+    fn ty_image_shape(&mut self, shape: ImageShape) -> Word {
+        shape
+            .validate()
+            .expect("callers validate image shapes before creating their SPIR-V type");
+        let f = match shape.comp {
+            ImageComp::Float => self.ty_float(),
+            ImageComp::Uint => self.ty_uint(),
+            ImageComp::Sint => self.ty_sint(),
+        };
+        let format = match shape.access {
+            ImageAccess::StorageTexel => match shape.comp {
+                ImageComp::Float => ImageFormat::R32f,
+                ImageComp::Uint => ImageFormat::R32ui,
+                ImageComp::Sint => ImageFormat::R32i,
+            },
+            _ => ImageFormat::Unknown,
+        };
+        self.get_or_create(
+            Op::TypeImage,
+            None,
+            vec![
+                Operand::IdRef(f),
+                Operand::Dim(shape.dim),
+                Operand::LiteralBit32(shape.depth as u32), // Depth
+                Operand::LiteralBit32(shape.arrayed as u32), // Arrayed
+                Operand::LiteralBit32(shape.multisampled as u32), // MS
+                Operand::LiteralBit32(shape.spirv_sampled()), // Sampled
+                Operand::ImageFormat(format),
             ],
         )
     }
@@ -1348,10 +1737,20 @@ impl Ctx {
         fmt: ImageFormat,
         comp: ImageComp,
     ) -> Word {
-        let sampled = match comp {
-            ImageComp::Float => self.ty_float(),
-            ImageComp::Uint => self.ty_uint(),
-            ImageComp::Sint => self.ty_sint(),
+        let sampled = match (fmt, comp) {
+            (ImageFormat::R64ui, _) => self.get_or_create(
+                Op::TypeInt,
+                None,
+                vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)],
+            ),
+            (ImageFormat::R64i, _) => self.get_or_create(
+                Op::TypeInt,
+                None,
+                vec![Operand::LiteralBit32(64), Operand::LiteralBit32(1)],
+            ),
+            (_, ImageComp::Float) => self.ty_float(),
+            (_, ImageComp::Uint) => self.ty_uint(),
+            (_, ImageComp::Sint) => self.ty_sint(),
         };
         self.get_or_create(
             Op::TypeImage,
@@ -1658,6 +2057,13 @@ mod air_calls;
 mod aliased_imageblock;
 mod emitted_inline;
 mod finalize;
+pub mod icb_stage;
+mod image_facts;
+mod mesh_stage;
+mod ray_query;
+mod null_shapes;
+pub(crate) use image_facts::validate_canonical_null_shape_word;
+use image_facts::*;
 pub(crate) mod loop_budget;
 #[cfg(test)]
 mod lowering_regression_tests;
@@ -1669,6 +2075,14 @@ pub(crate) use module_cleanup::{
 };
 mod prune;
 mod resources;
+pub use resources::{
+    lower_argument_resource_tables, lower_argument_resource_tables_versioned,
+    lower_argument_resource_tables_versioned_with_query_lod_replay,
+    lower_argument_resource_tables_with_table_version,
+    lower_argument_resource_tables_with_table_version_and_uniform_control_proof,
+    validate_argument_resource_tables, ArgumentResourceField, ARGUMENT_RESOURCE_FIRST_SET,
+    ARGUMENT_RESOURCE_ROOT_BINDING, ARGUMENT_RESOURCE_TABLE_BINDING,
+};
 mod spirv_cfg;
 mod stage_input;
 mod stage_output;
@@ -2967,6 +3381,7 @@ pub(crate) struct Transformed {
     /// Bindings of descriptors the passes synthesized with no Metal argument behind them, still
     /// present at this boundary. Reflection reports these; nothing else describes them.
     pub(crate) placeholder_descriptor_bindings: Vec<u32>,
+    pub(crate) null_shapes: Vec<u32>,
 }
 
 pub(crate) fn transform_with_options_and_sidecar(
@@ -2984,15 +3399,16 @@ pub(crate) fn transform_with_options_and_sidecar(
     // is outside the body's own contract -- Metal sizes its threadgroup allocations and simdgroup
     // reasoning against the declared ceiling -- so emitting the requested LocalSize anyway would
     // produce a module that validates and runs a shape the source ruled out.
-    if let (Stage::Kernel, Some(ceiling)) = (stage, kern.and_then(|meta| meta.max_work_group_size))
-    {
-        let [x, y, z] = options.kernel_local_size;
-        let requested = x.saturating_mul(y).saturating_mul(z);
-        if requested > ceiling {
-            return Err(format!(
-                "kernel LocalSize {x}x{y}x{z} is {requested} threads, past the \
-                 `air.max_work_group_size` ceiling of {ceiling} this entry was compiled for"
-            ));
+    if matches!(stage, Stage::Kernel | Stage::Object | Stage::Mesh) {
+        if let Some(ceiling) = kern.and_then(|meta| meta.max_work_group_size) {
+            let [x, y, z] = options.kernel_local_size;
+            let requested = x.saturating_mul(y).saturating_mul(z);
+            if requested > ceiling {
+                return Err(format!(
+                    "kernel LocalSize {x}x{y}x{z} is {requested} threads, past the \
+                     `air.max_work_group_size` ceiling of {ceiling} this entry was compiled for"
+                ));
+            }
         }
     }
     if let Some(dispatch) = options.kernel_dispatch {
@@ -3005,7 +3421,9 @@ pub(crate) fn transform_with_options_and_sidecar(
     ctx.unsurfaced_embedded_resources = match stage {
         Stage::Fragment => frag.map(|m| m.unsurfaced_embedded_resources.clone()),
         Stage::Vertex => vert.map(|m| m.unsurfaced_embedded_resources.clone()),
-        Stage::Kernel => kern.map(|m| m.unsurfaced_embedded_resources.clone()),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            kern.map(|m| m.unsurfaced_embedded_resources.clone())
+        }
     }
     .unwrap_or_default();
     let retry_debug = crate::env_vars::retry_debug();
@@ -3033,6 +3451,8 @@ pub(crate) fn transform_with_options_and_sidecar(
     }
     let mut entry_idx = find_entry_index(&ctx.module, entry_name)
         .ok_or_else(|| "no entry function with a body found".to_string())?;
+    debug_phase!("fragment control preparation");
+    resources::fragment_control::prepare_fragment_control(&mut ctx, entry_idx)?;
     debug_phase!("cleanup start");
     // Producer-side closure already made the entry self-contained. Preserve the former residual
     // inliner's two post-splice cleanup operations at this phase.
@@ -3058,6 +3478,7 @@ pub(crate) fn transform_with_options_and_sidecar(
     // BEFORE `recover_inlined_local_pointer_fields`, which otherwise rewrites the per-element handle
     // load into a local-pointer-field marker and severs the access chain this pass keys on.
     resources::materialize_texture_array_loads(&mut ctx, entry_idx);
+    resources::materialize_sampler_array_loads(&mut ctx, entry_idx);
     hoist_function_variables(&mut ctx, entry_idx);
     // Entry texture parameters become loaded image ids only after interface binding. Replay any
     // helper-field markers that still reference those parameters before image calls lower.
@@ -3066,11 +3487,20 @@ pub(crate) fn transform_with_options_and_sidecar(
     // of one descriptor array. Re-run the materializer so it can replace that table's pointer select
     // with a descriptor-array access using the exact recorded store mapping.
     resources::materialize_texture_array_loads(&mut ctx, entry_idx);
+    resources::materialize_sampler_array_loads(&mut ctx, entry_idx);
     // Resource binding must get first refusal on pointer-shaped texture handles. Only after exact
     // single-image and descriptor-array roots have been materialized may remaining private
     // placeholders be neutralized as genuinely unmodeled memory.
     neutralize_private_placeholder_access_chains(&mut ctx, entry_idx)?;
     propagate_sampler_state_aliases(&mut ctx, entry_idx);
+    prepare_image_facts(&mut ctx, entry_idx)?;
+
+    if matches!(stage, Stage::Object | Stage::Mesh) {
+        mesh_stage::lower_object_mesh_stage(&mut ctx, entry_idx, &stage, kern)?;
+        ctx.module.types_global_values.append(&mut ctx.new_globals);
+    }
+    ray_query::lower_ray_query_calls(&mut ctx, entry_idx)?;
+    ctx.module.types_global_values.append(&mut ctx.new_globals);
 
     debug_phase!("air lowering start");
     // 2) lower residual air.* calls inside the entry function.
@@ -3078,6 +3508,8 @@ pub(crate) fn transform_with_options_and_sidecar(
     let air_lowering = lower_air_calls(&mut ctx, entry_idx);
     ctx.phase_value_types = None;
     air_lowering?;
+    resources::lower_argument_lod_queries(&mut ctx, entry_idx)?;
+    ctx.module.types_global_values.append(&mut ctx.new_globals);
     // The staging array an aliased explicit imageblock lives in is undefined on entry and reaches
     // no attachment on return; give it the render-target planes the alias says it IS. Runs after
     // `lower_air_calls` because it lowers implicit-imageblock intrinsics of its own.
@@ -3292,9 +3724,13 @@ pub(crate) fn transform_with_options_and_sidecar(
     //     (stores of OpConstantNull + one control barrier), the candidate half of the harness's
     //     defined refinement of Metal's undefined threadgroup contents. Kernel-only: Workgroup
     //     variables exist only in compute, and the barrier is only legal there.
-    if matches!(stage, Stage::Kernel) {
+    if matches!(stage, Stage::Kernel | Stage::Object | Stage::Mesh) {
         workgroup::unroll_small_workgroup_atomic_loops(&mut ctx, entry_idx);
         workgroup::zero_initialize_workgroup_memory(&mut ctx, entry_idx);
+    }
+    if ctx.emulated_mesh_payload && matches!(stage, Stage::Object | Stage::Mesh) {
+        mesh_stage::finalize_emulated_object_mesh_stage(&mut ctx, entry_idx, &stage)?;
+        ctx.module.types_global_values.append(&mut ctx.new_globals);
     }
     // 2f) Drop blocks made unreachable by typed pruning and specialization. spirv-val tolerates
     //     them; SPIRV-Cross (MoltenVK) throws on them at pipeline creation. See `prune.rs`.
@@ -3314,7 +3750,7 @@ pub(crate) fn transform_with_options_and_sidecar(
     ctx.emit_sidecar.aggregate_pointer_values.clear();
     // 3) finalize: append synthesized globals, drop dead air.* decls, add entry point + exec modes,
     //    bump the bound.
-    finalize(&mut ctx, entry_idx, &stage, frag, vert)?;
+    finalize(&mut ctx, entry_idx, &stage, frag, vert, kern)?;
     // Interface finalization can replace an optional scalar parameter with a Private scalar slot
     // while retaining LLVM's zero-only GEP descent. Close those identity chains on the complete
     // interface graph before the owned type check.
@@ -3341,7 +3777,20 @@ pub(crate) fn transform_with_options_and_sidecar(
     // `air.get_read_sampler()` and `air.get_null_texture_*()` each needed a real descriptor to type
     // their result; where nothing ever consumed that value, retract the synthesis before liveness
     // runs so the descriptor goes too.
+    null_shapes::prune_dead_null_value_scaffolding(&mut ctx);
     stage_input::drop_unconsumed_placeholder_descriptor_loads(&mut ctx);
+    resources::guard_argument_texel_accesses(&mut ctx)?;
+    resources::protect_argument_sampling(&mut ctx)?;
+    ctx.module.types_global_values.append(&mut ctx.new_globals);
+    let sampler_usage_changed = resources::select_sampler_operation_usage(&mut ctx)?;
+    ctx.module.types_global_values.append(&mut ctx.new_globals);
+    if sampler_usage_changed {
+        // A comparison-only sampler leaves the ordinary descriptor's load unused. Remove that dead
+        // path before global liveness decides whether the ordinary descriptor variable exists.
+        crate::native::eliminate_dead_values_module(&mut ctx.module, &HashSet::new());
+        module_cleanup::drop_unreferenced_global_variables(&mut ctx.module);
+    }
+    resources::prune_unused_buffer_address_scaffolding(&mut ctx);
     // The closures above are the last of this boundary's instruction changes, and any of them can
     // delete a variable's last use. Re-establish global liveness against the finished bodies before
     // the collection that would otherwise root a stranded variable at its own interface entry.
@@ -3349,11 +3798,19 @@ pub(crate) fn transform_with_options_and_sidecar(
     module_cleanup::gc_dead_globals(&mut ctx);
     debug_phase!("complete");
 
+    resources::decorate_nonuniform_descriptor_accesses(&mut ctx);
+    resources::lower_argument_implicit_lod(&mut ctx)?;
+    ctx.module.types_global_values.append(&mut ctx.new_globals);
+
+    null_shapes::finalize_null_shape_indices(&mut ctx)?;
+    ctx.module.types_global_values.append(&mut ctx.new_globals);
+    let null_shapes = ctx.null_shape_registry.all_words();
     let placeholder_descriptor_bindings = surviving_placeholder_bindings(&ctx);
     Ok(Transformed {
         module: ctx.module,
         sidecar: ctx.emit_sidecar,
         placeholder_descriptor_bindings,
+        null_shapes,
     })
 }
 

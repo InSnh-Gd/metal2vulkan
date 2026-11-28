@@ -95,7 +95,7 @@ fn lowering_family(line: &str) -> Option<Family> {
     // The primitive shadow contains one static triangle array. Instancing, callbacks, authored
     // user data, and extended ray limits require their respective literal contracts; never erase
     // those semantics by routing them through the static primitive helper.
-    if family.intersection_function_buffer || family.user_data {
+    if family.intersection_function_buffer || family.user_data || family.curve_data {
         return None;
     }
     let motion = family.primitive_motion || family.instance_motion;

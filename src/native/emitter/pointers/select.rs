@@ -23,6 +23,22 @@ impl Emitter {
             ));
         }
         let cond_id = self.value_id_in(&cond.value, &cond.ty, instructions)?;
+        if result_ty == LlType::Int(64) && self.large_buffer_addressing {
+            let bounds = |value: &LlValue| match value {
+                LlValue::Local(name) => self.bda_integer_bounds.get(name).cloned(),
+                _ => None,
+            };
+            let true_bounds = bounds(&true_value.value);
+            let false_bounds = bounds(&false_value.value);
+            if let Some(bounds) = self.emit_selected_raw_table_bounds(
+                true_bounds.as_ref(),
+                false_bounds.as_ref(),
+                cond_id,
+                instructions,
+            )? {
+                self.bda_integer_bounds.insert(name.clone(), bounds);
+            }
+        }
         // Try the raw pointer-select path BEFORE the logical merge-meta. Typed AIR analysis marks an
         // incompatible multi-root merge raw before emission, so pointer_merge_meta must not pre-empt
         // that representation with its pointee-mismatch error. For a non-raw buffer

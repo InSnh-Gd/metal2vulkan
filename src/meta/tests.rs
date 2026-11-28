@@ -1003,6 +1003,7 @@ fn kernel_indirect_buffer_is_a_buffer_role() {
 "#;
     let m = parse_air_kernel_meta(ll).unwrap();
     assert_eq!(m.role_of(1), Some(&KernRole::Buffer(3)));
+    assert_eq!(m.argument_buffer_params, vec![1]);
     assert_eq!(m.buffer_address_space(1), Some(2));
     assert_eq!(m.buffer_type_size(1), Some(8));
     assert!(matches!(m.layout_of(1), Some(AirType::Struct(fields)) if fields.len() == 2));
@@ -2360,6 +2361,7 @@ fn every_arrayed_texture_spelling_reflects_as_arrayed() {
         assert!(shape.arrayed, "{name} is arrayed");
         assert_eq!(shape.dimension, dimension, "{name}");
         assert_eq!(shape.multisampled, multisampled, "{name}");
+        assert_eq!(shape.depth, name.contains("depth"), "{name}");
     }
 
     let single: [(&str, TextureDimension, bool); 7] = [
@@ -2380,5 +2382,26 @@ fn every_arrayed_texture_spelling_reflects_as_arrayed() {
         assert!(!shape.arrayed, "{name} is a single texture");
         assert_eq!(shape.dimension, dimension, "{name}");
         assert_eq!(shape.multisampled, multisampled, "{name}");
+        assert_eq!(shape.depth, name.contains("depth"), "{name}");
     }
+}
+
+#[test]
+fn fragment_dual_source_and_raster_order_groups_are_parsed() {
+    const LL: &str = r#"
+!air.fragment = !{!0}
+!0 = !{ptr @f, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"c0"}
+!3 = !{!"air.render_target", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"c1"}
+!4 = !{!5, !6}
+!5 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.raster_order_group", i32 3, !"air.arg_type_name", !"uint"}
+!6 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.raster_order_group", i32 0, !"air.arg_type_name", !"uint"}
+"#;
+    let meta = parse_air_fragment_meta(LL).unwrap();
+    assert_eq!(meta.render_target_members, vec![(0, 0), (1, 0)]);
+    assert_eq!(meta.render_target_blend_index_for_member(0), 0);
+    assert_eq!(meta.render_target_blend_index_for_member(1), 1);
+    assert_eq!(meta.raster_order_groups, vec![0, 3]);
+    assert!(meta.uses_raster_order_groups());
 }

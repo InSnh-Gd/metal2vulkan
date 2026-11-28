@@ -49,6 +49,38 @@ pub(in crate::passes) fn push_image_read_or_fetch(
     Ok(())
 }
 
+pub(in crate::passes) fn push_image_read_or_fetch_maybe_sparse(
+    ctx: &mut Ctx,
+    out: &mut Vec<Instruction>,
+    img: Word,
+    coord: Word,
+    lod: Option<Word>,
+    result_ty: Word,
+    sparse: bool,
+) -> Result<(Word, Option<Word>), String> {
+    if !sparse {
+        let result = ctx.module.fresh_id();
+        push_image_read_or_fetch(ctx, out, img, coord, lod, result_ty, result)?;
+        return Ok((result, None));
+    }
+    let mut ops = vec![Operand::IdRef(img), Operand::IdRef(coord)];
+    let op = if image_is_storage(ctx, img) {
+        ctx.require_runtime_storage_image_use(img, RuntimeStorageImageUse::Read)?;
+        Op::ImageSparseRead
+    } else {
+        if let Some(lod) = lod {
+            ops.push(Operand::ImageOperands(spirv::ImageOperands::LOD));
+            ops.push(Operand::IdRef(lod));
+        }
+        Op::ImageSparseFetch
+    };
+    let sparse_ty = ctx.ty_sparse_result(result_ty);
+    let sparse_res = ctx.module.fresh_id();
+    out.push(Instruction::new(op, Some(sparse_ty), Some(sparse_res), ops));
+    let (texel, resident_bool) = emit_sparse_unpack(ctx, out, sparse_res, result_ty);
+    Ok((texel, Some(resident_bool)))
+}
+
 pub(in crate::passes) fn image_size_component(
     ctx: &mut Ctx,
     size: Word,

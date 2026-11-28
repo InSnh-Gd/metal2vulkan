@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::passes::stage_input::{
-    decorate_builtin, decorate_location, decorate_with, scalar_or_vector_component,
+    decorate_builtin, decorate_index, decorate_location, decorate_with, scalar_or_vector_component,
 };
 
 fn fragment_output_location(frag: Option<&FragMeta>, member_idx: usize) -> Option<u32> {
@@ -10,6 +10,11 @@ fn fragment_output_location(frag: Option<&FragMeta>, member_idx: usize) -> Optio
         Some(meta) => meta.render_target_location_for_member(member_idx as u32),
         None => Some(member_idx as u32),
     }
+}
+
+fn fragment_output_blend_index(frag: Option<&FragMeta>, member_idx: usize) -> u32 {
+    frag.map(|meta| meta.render_target_blend_index_for_member(member_idx as u32))
+        .unwrap_or(0)
 }
 
 fn fragment_output_is_depth(frag: Option<&FragMeta>, member_idx: usize) -> bool {
@@ -38,6 +43,16 @@ fn fragment_output_type(
     if interface_ty != ty {
         return interface_ty;
     }
+    if fragment_output_location(frag, member_idx).is_some() {
+        if let Some((component, lanes)) = scalar_or_vector_component(defs, ty) {
+            if is_float_width(ctx, component, 16) {
+                return match lanes {
+                    Some(lanes) => ctx.ty_vecf(lanes),
+                    None => ctx.ty_float(),
+                };
+            }
+        }
+    }
     let Some(name) = frag.and_then(|meta| meta.render_target_type_name(member_idx as u32)) else {
         return ty;
     };
@@ -50,6 +65,15 @@ fn fragment_output_type(
 fn user_location_output_type(ctx: &mut Ctx, ty: Word) -> Word {
     if type_def_of(ctx, ty).is_some_and(|definition| definition.class.opcode == Op::TypeBool) {
         ctx.ty_uint()
+    } else if let Some(lanes) = float_shape(ctx, ty, 16) {
+        // Widen half user varyings to 32-bit float so VS/Mesh outputs match FS inputs
+        // (including pull-model `InterpolateAt*`, which requires 32-bit float) without
+        // requiring `StorageInputOutput16`.
+        if lanes == 1 {
+            ctx.ty_float()
+        } else {
+            ctx.ty_vecf(lanes)
+        }
     } else {
         ty
     }
@@ -151,6 +175,18 @@ fn value_for_store(
     if src_ty == dst_ty {
         return value;
     }
+    if let Some(lanes) = float_shape(ctx, src_ty, 16) {
+        if float_shape(ctx, dst_ty, 32) == Some(lanes) {
+            let converted = ctx.module.fresh_id();
+            stores.push(Instruction::new(
+                Op::FConvert,
+                Some(dst_ty),
+                Some(converted),
+                vec![Operand::IdRef(value)],
+            ));
+            return converted;
+        }
+    }
     if let (Some((src_bits, _)), Some((dst_bits, dst_signed))) = (
         int_component_shape_live(ctx, src_ty),
         int_component_shape_live(ctx, dst_ty),
@@ -171,6 +207,21 @@ fn value_for_store(
         }
     }
     bitcast_for_store(ctx, stores, value, src_ty, dst_ty)
+}
+
+fn float_shape(ctx: &Ctx, ty: Word, width: u32) -> Option<u32> {
+    let def = type_def_of(ctx, ty)?;
+    match def.operands.as_slice() {
+        [Operand::IdRef(component), Operand::LiteralBit32(lanes)]
+            if def.class.opcode == Op::TypeVector && is_float_width(ctx, *component, width) =>
+        {
+            Some(*lanes)
+        }
+        [Operand::LiteralBit32(bits)] if def.class.opcode == Op::TypeFloat && *bits == width => {
+            Some(1)
+        }
+        _ => None,
+    }
 }
 
 fn int_component_shape_live(ctx: &Ctx, ty: Word) -> Option<(u32, bool)> {
@@ -406,7 +457,23 @@ pub(in crate::passes) fn rewrite_return(
                     .to_string(),
             );
         }
-        // void return (e.g. a discard-only shader): nothing to do.
+        if ctx.needs_pixel_interlock() {
+            for blk in &mut ctx.module.functions[entry_idx].blocks {
+                let returns: Vec<usize> = blk
+                    .instructions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ii, inst)| (inst.class.opcode == Op::Return).then_some(ii))
+                    .collect();
+                for ii in returns.into_iter().rev() {
+                    blk.instructions.insert(
+                        ii,
+                        Instruction::new(Op::EndInvocationInterlockEXT, None, None, vec![]),
+                    );
+                }
+            }
+        }
+        // void return (e.g. a discard-only or ROG buffer/texture-writing fragment shader).
         return Ok(());
     }
 
@@ -664,7 +731,7 @@ pub(in crate::passes) fn rewrite_return(
     let unmodelled = match stage {
         Stage::Fragment => frag.map(|meta| meta.unmodelled_output_members.as_slice()),
         Stage::Vertex => vert.map(|meta| meta.unmodelled_output_members.as_slice()),
-        Stage::Kernel => None,
+        Stage::Kernel | Stage::Object | Stage::Mesh => None,
     }
     .unwrap_or_default();
     if let Some((member, role)) = unmodelled.first() {
@@ -786,7 +853,11 @@ pub(in crate::passes) fn rewrite_return(
                         let var = make_output_var(ctx, output_ty);
                         match kind {
                             OutKind::Location(location) => {
-                                decorate_location(&mut ctx.module, var, location)
+                                decorate_location(&mut ctx.module, var, location);
+                                let blend_index = fragment_output_blend_index(frag, mi);
+                                if blend_index > 0 {
+                                    decorate_index(&mut ctx.module, var, blend_index);
+                                }
                             }
                             OutKind::Depth => {
                                 decorate_builtin(&mut ctx.module, var, BuiltIn::FragDepth);
@@ -852,6 +923,10 @@ pub(in crate::passes) fn rewrite_return(
                         let output_ty = fragment_output_type(ctx, frag, 0, ret_ty, defs);
                         let var = make_output_var(ctx, output_ty);
                         decorate_location(&mut ctx.module, var, location);
+                        let blend_index = fragment_output_blend_index(frag, 0);
+                        if blend_index > 0 {
+                            decorate_index(&mut ctx.module, var, blend_index);
+                        }
                         ctx.interface.push(var);
                         outputs.push(OutputWrite::Direct {
                             var,
@@ -962,9 +1037,8 @@ pub(in crate::passes) fn rewrite_return(
                 }
             }
         }
-        // A compute kernel returns void (it writes through its buffer pointers); there is no
-        // OpReturnValue, so we never reach here for Stage::Kernel.
-        Stage::Kernel => {}
+        // Compute/Object/Mesh entries return void; there is no OpReturnValue for these stages.
+        Stage::Kernel | Stage::Object | Stage::Mesh => {}
     }
 
     // Replace every OpReturnValue with stores + OpReturn. Process in reverse block/index order so
@@ -975,7 +1049,7 @@ pub(in crate::passes) fn rewrite_return(
         for output in &outputs {
             replacement.extend(output.stores(ctx, retval, declared_outputs_must_be_written));
         }
-        if ctx.uses_fragment_imageblock {
+        if ctx.needs_pixel_interlock() {
             replacement.push(Instruction::new(
                 Op::EndInvocationInterlockEXT,
                 None,
@@ -1194,6 +1268,29 @@ fn make_output_var(ctx: &mut Ctx, ty: Word) -> Word {
 mod tests {
     use super::*;
     use crate::passes::resources::rewrites::combined_type_defs;
+
+    #[test]
+    fn half_fragment_color_outputs_use_float_interface() {
+        let mut ctx = Ctx::new(Module::new());
+        let cases = [
+            (ctx.ty_half(), ctx.ty_float()),
+            (ctx.ty_vech(4), ctx.ty_vecf(4)),
+            (ctx.ty_vech(2), ctx.ty_vecf(2)),
+        ];
+        let defs = combined_type_defs(&ctx, &HashMap::new());
+
+        for (half, float) in cases {
+            assert_eq!(fragment_output_type(&mut ctx, None, 0, half, &defs), float);
+            assert_eq!(fragment_output_type(&mut ctx, None, 0, float, &defs), float);
+            let value = ctx.module.fresh_id();
+            let mut stores = Vec::new();
+            let converted = value_for_store(&mut ctx, &mut stores, value, half, float);
+            assert_eq!(stores.len(), 1);
+            assert_eq!(stores[0].class.opcode, Op::FConvert);
+            assert_eq!(stores[0].result_type, Some(float));
+            assert_eq!(stores[0].result_id, Some(converted));
+        }
+    }
 
     #[test]
     fn scalar_bool_fragment_output_uses_uint_interface_and_select() {

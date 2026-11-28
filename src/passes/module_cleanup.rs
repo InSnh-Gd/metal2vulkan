@@ -263,6 +263,11 @@ pub(super) fn gc_dead_globals(ctx: &mut Ctx) {
         }
     }
 
+    // Pending synthesis survives this sweep and still owns its published dependencies.
+    for instruction in &ctx.new_globals {
+        collect(instruction, &mut live);
+    }
+
     let definitions = ctx
         .module
         .types_global_values
@@ -286,6 +291,16 @@ pub(super) fn gc_dead_globals(ctx: &mut Ctx) {
     ctx.module
         .types_global_values
         .retain(|instruction| instruction.result_id.is_none_or(|id| live.contains(&id)));
+    let defined = ctx
+        .module
+        .types_global_values
+        .iter()
+        .chain(&ctx.new_globals)
+        .filter_map(|instruction| instruction.result_id)
+        .collect::<HashSet<_>>();
+    ctx.struct_cache.retain(|_, id| defined.contains(id));
+    ctx.synth_cache.retain(|_, id| defined.contains(id));
+    ctx.singleton_types.retain(|_, id| defined.contains(id));
     drop_dangling_debug(&mut ctx.module);
 }
 
@@ -436,6 +451,37 @@ pub(crate) fn drop_unreferenced_scalar_types(module: &mut Module) {
 /// declaration is legal SPIR-V, but it demands the strictly stronger `variablePointers` feature of
 /// every consumer and cues native drivers down a variable-pointer compiler path.
 pub(crate) fn drop_unrequired_capabilities(module: &mut Module) {
+    let definitions = module
+        .types_global_values
+        .iter()
+        .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction)))
+        .collect::<HashMap<_, _>>();
+    let runtime_descriptors = module.types_global_values.iter().any(|instruction| {
+        if instruction.class.opcode != Op::Variable {
+            return false;
+        }
+        let Some(pointer) = instruction.result_type.and_then(|id| definitions.get(&id)) else {
+            return false;
+        };
+        let [Operand::StorageClass(storage), Operand::IdRef(pointee)] = pointer.operands.as_slice()
+        else {
+            return false;
+        };
+        matches!(
+            storage,
+            StorageClass::UniformConstant | StorageClass::Uniform | StorageClass::StorageBuffer
+        ) && definitions
+            .get(pointee)
+            .is_some_and(|ty| ty.class.opcode == Op::TypeRuntimeArray)
+    });
+    // Folding a nullness-only image use can retire the last descriptor array.
+    module.capabilities.retain(|instruction| {
+        runtime_descriptors
+            || instruction.operands.first()
+                != Some(&Operand::Capability(
+                    spirv::Capability::RuntimeDescriptorArray,
+                ))
+    });
     let mut required: HashSet<spirv::Capability> = HashSet::new();
     let mut required_extensions: HashSet<&'static str> = HashSet::new();
     for instruction in module.all_inst_iter() {
@@ -557,6 +603,39 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
     }) {
         want.push(Capability::Tessellation);
     }
+    let has_mesh_shading = ctx.module.entry_points.iter().any(|instruction| {
+        matches!(
+            instruction.operands.first(),
+            Some(Operand::ExecutionModel(
+                spirv::ExecutionModel::TaskEXT | spirv::ExecutionModel::MeshEXT
+            ))
+        )
+    }) || ctx.module.annotations.iter().any(|instruction| {
+        instruction.class.opcode == Op::Decorate
+            && instruction.operands.get(1) == Some(&Operand::Decoration(Decoration::PerPrimitiveEXT))
+    }) || ctx.module.types_global_values.iter().any(|instruction| {
+        instruction.class.opcode == Op::Variable
+            && instruction.operands.first()
+                == Some(&Operand::StorageClass(
+                    StorageClass::TaskPayloadWorkgroupEXT,
+                ))
+    });
+    if has_mesh_shading {
+        want.push(Capability::MeshShadingEXT);
+        if let Some(header) = ctx.module.header.as_mut() {
+            if header.version() < (1, 4) {
+                header.set_version(1, 4);
+            }
+        }
+    }
+    let has_draw_index = ctx.module.annotations.iter().any(|instruction| {
+        instruction.class.opcode == Op::Decorate
+            && instruction.operands.get(1) == Some(&Operand::Decoration(Decoration::BuiltIn))
+            && instruction.operands.get(2) == Some(&Operand::BuiltIn(BuiltIn::DrawIndex))
+    });
+    if has_draw_index {
+        want.push(Capability::DrawParameters);
+    }
     let has_demote = ctx
         .module
         .functions
@@ -566,6 +645,33 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
         .any(|i| i.class.opcode == Op::DemoteToHelperInvocation);
     if has_demote {
         want.push(Capability::DemoteToHelperInvocation);
+    }
+    let has_sparse_residency = ctx
+        .module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .any(|i| {
+            matches!(
+                i.class.opcode,
+                Op::ImageSparseSampleImplicitLod
+                    | Op::ImageSparseSampleExplicitLod
+                    | Op::ImageSparseSampleDrefImplicitLod
+                    | Op::ImageSparseSampleDrefExplicitLod
+                    | Op::ImageSparseSampleProjImplicitLod
+                    | Op::ImageSparseSampleProjExplicitLod
+                    | Op::ImageSparseSampleProjDrefImplicitLod
+                    | Op::ImageSparseSampleProjDrefExplicitLod
+                    | Op::ImageSparseFetch
+                    | Op::ImageSparseGather
+                    | Op::ImageSparseDrefGather
+                    | Op::ImageSparseRead
+                    | Op::ImageSparseTexelsResident
+            )
+        });
+    if has_sparse_residency {
+        want.push(Capability::SparseResidency);
     }
     // `Sampled1D`/`SampledBuffer` cover a SAMPLED image of that dimensionality; `Image1D`/
     // `ImageBuffer` cover a storage one. They are separate capabilities, so a module holding only a
@@ -593,6 +699,20 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
     if image_dim(Dim::DimBuffer, true) {
         want.push(Capability::ImageBuffer);
     }
+    let has_cube_array = |is_storage: bool| {
+        ctx.module.types_global_values.iter().any(|inst| {
+            inst.class.opcode == Op::TypeImage
+                && inst.operands.get(1) == Some(&Operand::Dim(Dim::DimCube))
+                && inst.operands.get(3) == Some(&Operand::LiteralBit32(1))
+                && (inst.operands.get(5) == Some(&Operand::LiteralBit32(2))) == is_storage
+        })
+    };
+    if has_cube_array(false) {
+        want.push(Capability::SampledCubeArray);
+    }
+    if has_cube_array(true) {
+        want.push(Capability::ImageCubeArray);
+    }
     let has_input_attachment_type = ctx.module.types_global_values.iter().any(|i| {
         i.class.opcode == Op::TypeImage
             && i.operands.get(1) == Some(&Operand::Dim(Dim::DimSubpassData))
@@ -609,7 +729,7 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
             && instruction.operands.get(1) == Some(&Operand::Decoration(Decoration::BuiltIn))
             && instruction.operands.get(2) == Some(&Operand::BuiltIn(BuiltIn::ViewportIndex))
     });
-    if has_viewport_index {
+    if has_viewport_index && !has_mesh_shading {
         want.push(Capability::ShaderViewportIndex);
         if let Some(header) = ctx.module.header.as_mut() {
             let version = header.version();
@@ -623,7 +743,7 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
             && instruction.operands.get(1) == Some(&Operand::Decoration(Decoration::BuiltIn))
             && instruction.operands.get(2) == Some(&Operand::BuiltIn(BuiltIn::Layer))
     });
-    if has_layer {
+    if has_layer && !has_mesh_shading {
         want.push(Capability::ShaderLayer);
         if let Some(header) = ctx.module.header.as_mut() {
             let version = header.version();
@@ -710,6 +830,36 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
     });
     if has_barycentric {
         want.push(Capability::FragmentBarycentricKHR);
+    }
+    // Pull-model interpolation (`InterpolateAt{Centroid,Sample,Offset}` in GLSL.std.450) requires
+    // `Capability::InterpolationFunction`.
+    let glsl_ext_id = ctx.module.ext_inst_imports.iter().find_map(|inst| {
+        if inst.operands.as_slice() == [Operand::LiteralString("GLSL.std.450".to_string())] {
+            inst.result_id
+        } else {
+            None
+        }
+    });
+    let has_interpolation_fn = glsl_ext_id.is_some_and(|glsl| {
+        ctx.module
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.instructions.iter())
+            .any(|i| {
+                i.class.opcode == Op::ExtInst
+                    && i.operands.first() == Some(&Operand::IdRef(glsl))
+                    && matches!(
+                        i.operands.get(1),
+                        Some(Operand::LiteralExtInstInteger(op))
+                            if *op == spirv::GlslStd450Op::InterpolateAtCentroid as u32
+                                || *op == spirv::GlslStd450Op::InterpolateAtSample as u32
+                                || *op == spirv::GlslStd450Op::InterpolateAtOffset as u32
+                    )
+            })
+    });
+    if has_interpolation_fn {
+        want.push(Capability::InterpolationFunction);
     }
     let has_stencil_export = ctx.module.annotations.iter().any(|instruction| {
         instruction.class.opcode == Op::Decorate
@@ -913,6 +1063,131 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
     if has_atomic_fadd {
         want.push(Capability::AtomicFloat32AddEXT);
     }
+    // 64-bit integer atomic ops require `Capability::Int64Atomics` (and `Int64`).
+    let i64_types: HashSet<Word> = ctx
+        .module
+        .types_global_values
+        .iter()
+        .filter(|i| {
+            i.class.opcode == Op::TypeInt
+                && i.operands.first() == Some(&Operand::LiteralBit32(64))
+        })
+        .filter_map(|i| i.result_id)
+        .collect();
+    let i64_ptrs: HashSet<Word> = ctx
+        .module
+        .types_global_values
+        .iter()
+        .filter(|i| {
+            i.class.opcode == Op::TypePointer
+                && matches!(i.operands.get(1), Some(Operand::IdRef(pt)) if i64_types.contains(pt))
+        })
+        .filter_map(|i| i.result_id)
+        .collect();
+    let has_i64_atomic = !i64_types.is_empty() && {
+        let mut val_tys: HashMap<Word, Word> = HashMap::new();
+        for inst in &ctx.module.types_global_values {
+            if let (Some(id), Some(ty)) = (inst.result_id, inst.result_type) {
+                val_tys.insert(id, ty);
+            }
+        }
+        for f in &ctx.module.functions {
+            for p in &f.parameters {
+                if let (Some(id), Some(ty)) = (p.result_id, p.result_type) {
+                    val_tys.insert(id, ty);
+                }
+            }
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    if let (Some(id), Some(ty)) = (inst.result_id, inst.result_type) {
+                        val_tys.insert(id, ty);
+                    }
+                }
+            }
+        }
+        ctx.module
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.instructions.iter())
+            .any(|i| {
+                let is_int_atomic = matches!(
+                    i.class.opcode,
+                    Op::AtomicLoad
+                        | Op::AtomicStore
+                        | Op::AtomicExchange
+                        | Op::AtomicCompareExchange
+                        | Op::AtomicCompareExchangeWeak
+                        | Op::AtomicIIncrement
+                        | Op::AtomicIDecrement
+                        | Op::AtomicIAdd
+                        | Op::AtomicISub
+                        | Op::AtomicSMin
+                        | Op::AtomicUMin
+                        | Op::AtomicSMax
+                        | Op::AtomicUMax
+                        | Op::AtomicAnd
+                        | Op::AtomicOr
+                        | Op::AtomicXor
+                );
+                is_int_atomic
+                    && (i.result_type.is_some_and(|rt| i64_types.contains(&rt))
+                        || i.operands.first().is_some_and(|op| match op {
+                            Operand::IdRef(ptr) => {
+                                val_tys.get(ptr).is_some_and(|pty| i64_ptrs.contains(pty))
+                            }
+                            _ => false,
+                        }))
+            })
+    };
+    if has_i64_atomic {
+        want.push(Capability::Int64);
+        want.push(Capability::Int64Atomics);
+    }
+    let has_i64_image = ctx.module.types_global_values.iter().any(|i| {
+        i.class.opcode == Op::TypeImage
+            && matches!(
+                i.operands.get(6),
+                Some(Operand::ImageFormat(ImageFormat::R64ui | ImageFormat::R64i))
+            )
+    });
+    if has_i64_image {
+        want.push(Capability::Int64ImageEXT);
+    }
+    let has_ray_query = ctx.module.all_inst_iter().any(|i| {
+        matches!(
+            i.class.opcode,
+            Op::TypeRayQueryKHR
+                | Op::TypeAccelerationStructureKHR
+                | Op::ConvertUToAccelerationStructureKHR
+                | Op::RayQueryInitializeKHR
+                | Op::RayQueryProceedKHR
+                | Op::RayQueryTerminateKHR
+                | Op::RayQueryConfirmIntersectionKHR
+                | Op::RayQueryGenerateIntersectionKHR
+                | Op::RayQueryGetIntersectionTypeKHR
+                | Op::RayQueryGetRayTMinKHR
+                | Op::RayQueryGetRayFlagsKHR
+                | Op::RayQueryGetIntersectionTKHR
+                | Op::RayQueryGetIntersectionInstanceCustomIndexKHR
+                | Op::RayQueryGetIntersectionInstanceIdKHR
+                | Op::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR
+                | Op::RayQueryGetIntersectionGeometryIndexKHR
+                | Op::RayQueryGetIntersectionPrimitiveIndexKHR
+                | Op::RayQueryGetIntersectionBarycentricsKHR
+                | Op::RayQueryGetIntersectionFrontFaceKHR
+                | Op::RayQueryGetIntersectionCandidateAABBOpaqueKHR
+                | Op::RayQueryGetIntersectionObjectRayDirectionKHR
+                | Op::RayQueryGetIntersectionObjectRayOriginKHR
+                | Op::RayQueryGetWorldRayDirectionKHR
+                | Op::RayQueryGetWorldRayOriginKHR
+                | Op::RayQueryGetIntersectionObjectToWorldKHR
+                | Op::RayQueryGetIntersectionWorldToObjectKHR
+        )
+    });
+    if has_ray_query {
+        want.push(Capability::RayQueryKHR);
+    }
     // Width-based scalar capabilities: a `half` (OpTypeFloat 16) needs Float16; an 8-/16-bit int
     // needs Int8/Int16. Lowering can synthesize narrow constants and types (saturate edges, FConvert
     // results, and flat-buffer extracts), so assert the corresponding capabilities here.
@@ -956,6 +1231,18 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
             ));
         }
     }
+    if want.contains(&Capability::MeshShadingEXT) {
+        let ext = "SPV_EXT_mesh_shader";
+        require_extension(ctx, ext);
+    }
+    if want.contains(&Capability::RayQueryKHR) {
+        require_extension(ctx, "SPV_KHR_ray_query");
+        if let Some(header) = ctx.module.header.as_mut() {
+            if header.version() < (1, 4) {
+                header.set_version(1, 4);
+            }
+        }
+    }
     // DemoteToHelperInvocation needs its SPIR-V extension declared (core only from SPIR-V 1.6).
     if want.contains(&Capability::DemoteToHelperInvocation) {
         let ext = "SPV_EXT_demote_to_helper_invocation";
@@ -967,6 +1254,10 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
     }
     if want.contains(&Capability::FragmentBarycentricKHR) {
         let ext = "SPV_KHR_fragment_shader_barycentric";
+        require_extension(ctx, ext);
+    }
+    if want.contains(&Capability::Int64ImageEXT) {
+        let ext = "SPV_EXT_shader_image_int64";
         require_extension(ctx, ext);
     }
     if want.contains(&Capability::StencilExportEXT) {
@@ -1498,6 +1789,72 @@ mod tests {
         // Nothing left to remove, so a pipeline that runs it at more than one boundary pays a scan
         // and changes nothing.
         assert!(!drop_unreferenced_global_variables(&mut module));
+    }
+
+    #[test]
+    fn gc_rebuilds_retired_synthesized_definitions() {
+        let mut module = Module::new();
+        module.header = Some(ModuleHeader::new(1));
+        let mut ctx = Ctx::new(module);
+        let uint = ctx.ty_uint();
+        ctx.const_uint(4);
+        ctx.const_float(1.25);
+        ctx.ty_int16();
+        ctx.ty_array(uint, 4);
+        ctx.module.types_global_values.append(&mut ctx.new_globals);
+        let retired = ctx
+            .module
+            .types_global_values
+            .iter()
+            .filter_map(|inst| inst.result_id)
+            .collect::<HashSet<_>>();
+
+        gc_dead_globals(&mut ctx);
+        assert!(ctx.module.types_global_values.is_empty());
+
+        let four = ctx.const_uint(4);
+        let float = ctx.const_float(1.25);
+        let short = ctx.ty_int16();
+        let uint = ctx.ty_uint();
+        let array = ctx.ty_array(uint, 4);
+        let defined = ctx
+            .new_globals
+            .iter()
+            .filter_map(|inst| inst.result_id)
+            .collect::<HashSet<_>>();
+        for id in [four, float, short, uint, array] {
+            assert!(defined.contains(&id), "builder returned undefined id %{id}");
+            assert!(!retired.contains(&id), "builder reused retired id %{id}");
+        }
+    }
+
+    #[test]
+    fn gc_preserves_pending_synthesis_and_its_dependencies() {
+        let mut module = Module::new();
+        module.header = Some(ModuleHeader::new(1));
+        let mut ctx = Ctx::new(module);
+        let uint = ctx.ty_uint();
+        ctx.module.types_global_values.append(&mut ctx.new_globals);
+        let array = ctx.ty_array(uint, 4);
+        let short = ctx.ty_int16();
+
+        gc_dead_globals(&mut ctx);
+
+        assert!(ctx
+            .module
+            .types_global_values
+            .iter()
+            .any(|inst| inst.result_id == Some(uint)));
+        assert_eq!(ctx.ty_uint(), uint);
+        assert_eq!(ctx.ty_array(uint, 4), array);
+        assert_eq!(ctx.ty_int16(), short);
+        assert_eq!(
+            ctx.new_globals
+                .iter()
+                .filter(|inst| inst.result_id == Some(array))
+                .count(),
+            1
+        );
     }
 
     #[test]

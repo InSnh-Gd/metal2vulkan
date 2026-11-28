@@ -13,6 +13,7 @@ pub(in crate::passes) fn finalize(
     stage: &Stage,
     frag: Option<&FragMeta>,
     vert: Option<&VertMeta>,
+    kern: Option<&KernMeta>,
 ) -> Result<(), String> {
     // The entry must be `void main()` with FunctionControl None. The backend gave it the AIR return
     // type + `Const` control; retype it now that the return value goes to Output variables. Create the
@@ -83,6 +84,9 @@ pub(in crate::passes) fn finalize(
         (Stage::Vertex, None) => spirv::ExecutionModel::Vertex,
         (Stage::Fragment, _) => spirv::ExecutionModel::Fragment,
         (Stage::Kernel, _) => spirv::ExecutionModel::GLCompute,
+        (Stage::Object, _) if ctx.emulated_mesh_payload => spirv::ExecutionModel::GLCompute,
+        (Stage::Object, _) => spirv::ExecutionModel::TaskEXT,
+        (Stage::Mesh, _) => spirv::ExecutionModel::MeshEXT,
     };
     let mut ep_operands = vec![
         Operand::ExecutionModel(exec_model),
@@ -97,9 +101,20 @@ pub(in crate::passes) fn finalize(
             interface.push(id);
         }
     }
+    let spirv_1_4_or_newer = ctx
+        .module
+        .header
+        .as_ref()
+        .is_some_and(|header| header.version() >= (1, 4));
     for inst in &ctx.module.types_global_values {
         if inst.class.opcode == Op::Variable
-            && inst.operands.first() == Some(&Operand::StorageClass(StorageClass::Workgroup))
+            && match inst.operands.first() {
+                Some(Operand::StorageClass(
+                    StorageClass::Workgroup | StorageClass::TaskPayloadWorkgroupEXT,
+                )) => true,
+                Some(Operand::StorageClass(StorageClass::Private)) => spirv_1_4_or_newer,
+                _ => false,
+            }
         {
             if let Some(id) = inst.result_id {
                 if referenced_from_functions.contains(&id) && interface_ids.insert(id) {
@@ -179,7 +194,7 @@ pub(in crate::passes) fn finalize(
                 ],
             ));
         }
-        if ctx.uses_fragment_imageblock {
+        if ctx.needs_pixel_interlock() {
             let capability = spirv::Capability::FragmentShaderPixelInterlockEXT;
             if !ctx.module.capabilities.iter().any(|instruction| {
                 instruction.operands.as_slice() == [Operand::Capability(capability)]
@@ -217,7 +232,7 @@ pub(in crate::passes) fn finalize(
             ));
         }
     }
-    if matches!(stage, Stage::Kernel)
+    if matches!(stage, Stage::Kernel | Stage::Object | Stage::Mesh)
         && matches!(
             ctx.kernel_dispatch,
             crate::reflect::KernelDispatch::Workgroups
@@ -235,6 +250,43 @@ pub(in crate::passes) fn finalize(
                 Operand::LiteralBit32(y),
                 Operand::LiteralBit32(z),
             ],
+        ));
+    }
+    if matches!(stage, Stage::Mesh) {
+        let mesh_meta = kern
+            .and_then(|meta| meta.mesh_meta.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let topo_mode = match mesh_meta.topology {
+            crate::meta::MeshTopology::Point => spirv::ExecutionMode::OutputPoints,
+            crate::meta::MeshTopology::Line => spirv::ExecutionMode::OutputLinesEXT,
+            crate::meta::MeshTopology::Triangle => spirv::ExecutionMode::OutputTrianglesEXT,
+        };
+        ctx.module.execution_modes.push(Instruction::new(
+            Op::ExecutionMode,
+            None,
+            None,
+            vec![
+                Operand::IdRef(entry_id),
+                Operand::ExecutionMode(spirv::ExecutionMode::OutputVertices),
+                Operand::LiteralBit32(mesh_meta.max_vertices),
+            ],
+        ));
+        ctx.module.execution_modes.push(Instruction::new(
+            Op::ExecutionMode,
+            None,
+            None,
+            vec![
+                Operand::IdRef(entry_id),
+                Operand::ExecutionMode(spirv::ExecutionMode::OutputPrimitivesEXT),
+                Operand::LiteralBit32(mesh_meta.max_primitives),
+            ],
+        ));
+        ctx.module.execution_modes.push(Instruction::new(
+            Op::ExecutionMode,
+            None,
+            None,
+            vec![Operand::IdRef(entry_id), Operand::ExecutionMode(topo_mode)],
         ));
     }
     let air_ids: HashSet<Word> = air_names(&ctx.module).keys().copied().collect();
@@ -269,6 +321,8 @@ pub(in crate::passes) fn finalize(
         )
     });
 
+    // Preserve source readonly provenance before cleanup removes replaced descriptor views.
+    resources::fragment_control::record_readonly_aliases(ctx);
     drop_dead_unreferenced_variables(ctx, &referenced_from_functions, &interface_ids);
     gc_dead_globals(ctx);
     drop_unused_scalar_width_capabilities(&mut ctx.module);

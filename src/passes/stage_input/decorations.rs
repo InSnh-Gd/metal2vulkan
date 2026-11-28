@@ -16,6 +16,19 @@ pub(in crate::passes) fn decorate_location(module: &mut Module, id: Word, loc: u
     ));
 }
 
+pub(in crate::passes) fn decorate_index(module: &mut Module, id: Word, index: u32) {
+    module.annotations.push(Instruction::new(
+        Op::Decorate,
+        None,
+        None,
+        vec![
+            Operand::IdRef(id),
+            Operand::Decoration(Decoration::Index),
+            Operand::LiteralBit32(index),
+        ],
+    ));
+}
+
 /// A fragment Input interface variable of integer / 64-bit-float component type cannot be
 /// interpolated and MUST carry a `Flat` decoration (VUID-StandaloneSpirv-Flat-04744).
 pub(in crate::passes) fn decorate_flat(module: &mut Module, id: Word) {
@@ -42,6 +55,9 @@ pub(in crate::passes) fn decorate_interpolation(
     interpolation: VaryingInterpolation,
     must_flat: bool,
 ) {
+    if interpolation.per_primitive {
+        decorate_with(module, id, Decoration::PerPrimitiveEXT);
+    }
     if must_flat || interpolation.flat {
         decorate_flat(module, id);
         return;

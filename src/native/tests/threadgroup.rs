@@ -652,6 +652,60 @@ declare i16 @air.get_simdgroup_size.i16()
     }
 }
 
+#[test]
+fn air_simd_active_threads_mask_and_rotate_up_lower_cleanly() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(i32 %v, ptr addrspace(1) %out) {
+entry:
+  %mask = tail call i64 @air.simd_active_threads_mask.i64()
+  %srot = tail call i32 @air.simd_shuffle_rotate_up.u.i32(i32 %v, i16 1)
+  %qrot = tail call i32 @air.quad_shuffle_rotate_up.u.i32(i32 %srot, i16 1)
+  %lo = trunc i64 %mask to i32
+  %sum = add i32 %lo, %qrot
+  store i32 %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare i64 @air.simd_active_threads_mask.i64()
+declare i32 @air.simd_shuffle_rotate_up.u.i32(i32, i16)
+declare i32 @air.quad_shuffle_rotate_up.u.i32(i32, i16)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_simd_mask_rotup_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpCapability GroupNonUniformBallot"), "{asm}");
+    assert!(asm.contains("OpCapability GroupNonUniformShuffle"), "{asm}");
+    assert!(asm.contains("OpGroupNonUniformBallot"), "{asm}");
+    assert!(asm.contains("OpGroupNonUniformShuffle"), "{asm}");
+    assert!(asm.contains("OpISub"), "{asm}");
+    assert!(!asm.contains("OpFunctionCall"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
 /// `simd_shuffle_and_fill_up` picks data vs fill by comparing the in-cluster lane against the
 /// UNREDUCED delta.
 ///

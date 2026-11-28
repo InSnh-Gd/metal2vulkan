@@ -123,6 +123,15 @@ impl LlModule {
                                 }
                             }
                         }
+                        if crate::air_intrinsics::is_float_cas_atomic_intrinsic(&call.callee) {
+                            if let Some(LlValue::Local(arg_name)) =
+                                call.args.first().map(|arg| &arg.value)
+                            {
+                                if let Some(root) = roots.get(arg_name) {
+                                    byte_reinterpret_roots.insert(root.clone());
+                                }
+                            }
+                        }
                         if call.callee.starts_with("llvm.memcpy.")
                             && call.args.len() == 4
                             && matches!(call.args[3].value, LlValue::Bool(false))

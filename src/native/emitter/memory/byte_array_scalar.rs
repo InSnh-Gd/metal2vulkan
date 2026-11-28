@@ -13,6 +13,15 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let ty = self.resolve_type(ty)?;
+        if raw.device_addr_base.is_some() {
+            return self.emit_device_addr_load(
+                result,
+                &ty,
+                &raw.offset_by_bytes(extra_byte),
+                access_align.or(Some(1)),
+                instructions,
+            );
+        }
         if self.emit_raw_byte_array_integer_load(result, &ty, raw, extra_byte, instructions)? {
             return Ok(());
         }

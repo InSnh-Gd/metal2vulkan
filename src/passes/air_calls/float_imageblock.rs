@@ -632,8 +632,8 @@ pub(in crate::passes) fn lower_float_math(
             ),
         ]);
     }
-    if is_llvm_bfloat_fmuladd(name) {
-        return lower_bfloat_fmuladd(ctx, name, res, rty, args);
+    if is_bfloat_glsl_math(name) {
+        return lower_bfloat_glsl_math(ctx, name, res, rty, args);
     }
     if is_air_math(name, "ldexp") && args.len() == 2 {
         return lower_fast_ldexp(ctx, name, res, rty, args);

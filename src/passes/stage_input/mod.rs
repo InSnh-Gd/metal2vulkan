@@ -163,6 +163,13 @@ pub(in crate::passes) enum ParamBinding {
         load_ty: Word,
         param_ty: Word,
     },
+    /// A half fragment varying widened to 32-bit float on the stage interface: load f32 then
+    /// `OpFConvert` down to the body's f16 scalar/vector type.
+    LoadVarFConvert {
+        var: Word,
+        load_ty: Word,
+        param_ty: Word,
+    },
     /// A loadable interface var whose signedness was recovered from AIR metadata while the LLVM body
     /// still uses the original signless integer type id. Load the interface type, then bitcast to the
     /// body's parameter type.
@@ -287,7 +294,12 @@ pub(in crate::passes) enum ParamBinding {
     Sampler {
         var: Word,
         specialized_state: Option<StaticSamplerState>,
+        /// ABI 8 runtime coordinate-flag word for a direct `[[sampler(n)]]`.
+        coordinate_word: Option<u32>,
     },
+    /// A direct `array<sampler, N>` entry parameter spliced to slot 0's variable; constant element
+    /// loads are lowered to individual `OpLoad`s by `materialize_sampler_array_loads`.
+    SamplerArray { var: Word },
     /// A buffer block variable, with the lowering of the body's param uses (see `BufWrap`).
     Buffer { var: Word, wrap: BufWrap },
     /// A compute `[[stage_in]]` value. Vulkan has no compute-stage attribute stream, so the
@@ -301,6 +313,10 @@ pub(in crate::passes) enum ParamBinding {
     },
     /// Threadgroup memory (`air.buffer` with `air.address_space = 3`): a fixed Workgroup array.
     WorkgroupMemory { var: Word },
+    /// Object->Mesh payload (`air.payload` / `object_data`): a `TaskPayloadWorkgroupEXT` variable.
+    TaskPayload { var: Word },
+    /// Hardware ray-query acceleration structure (`OpTypeAccelerationStructureKHR` in `UniformConstant`).
+    AccelerationStructure { var: Word },
     /// A non-resource value that can be spliced directly into parameter uses.
     Value { val: Word },
     /// Position builtin / unused: bind to a zero-initialized value of the param type.
@@ -316,13 +332,8 @@ pub(in crate::passes) enum ParamBinding {
     ZeroPointer { var: Word },
 }
 
-/// Refuse an argument whose declared descriptor count this translator cannot honour.
-///
-/// The count is the second `air.location_index` operand -- the stable ABI statement of how many
-/// descriptors the argument occupies at its Metal slot. Only a texture handle array has a lowering
-/// (`ParamBinding::ImageArray`), and it sizes itself from the type name, so the two statements of
-/// the length have to agree; the ABI is what makes the name parse checkable at all. Over 14579
-/// corpus sources every declaration above one agrees, and only textures and samplers carry one.
+/// Validate descriptor-array counts declared in `air.location_index` for texture arrays.
+/// Direct sampler arrays are checked against their LLVM byval array type during sampler binding.
 fn declared_descriptor_counts(
     stage: Stage,
     frag: Option<&FragMeta>,
@@ -332,7 +343,9 @@ fn declared_descriptor_counts(
     let counts = match stage {
         Stage::Fragment => frag.map(|meta| &meta.declared_descriptor_counts),
         Stage::Vertex => vert.map(|meta| &meta.declared_descriptor_counts),
-        Stage::Kernel => kern.map(|meta| &meta.declared_descriptor_counts),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            kern.map(|meta| &meta.declared_descriptor_counts)
+        }
     };
     let Some(counts) = counts else {
         return Ok(());
@@ -340,31 +353,12 @@ fn declared_descriptor_counts(
     let mut declared = counts.iter().collect::<Vec<_>>();
     declared.sort();
     for (&idx, &count) in declared {
-        let is_sampler = match stage {
-            Stage::Fragment => matches!(
-                frag.and_then(|m| m.role_of(idx)),
-                Some(FragRole::Sampler(_))
-            ),
-            Stage::Vertex => matches!(
-                vert.and_then(|m| m.role_of(idx)),
-                Some(VertRole::Sampler(_))
-            ),
-            Stage::Kernel => matches!(
-                kern.and_then(|m| m.role_of(idx)),
-                Some(KernRole::Sampler(_))
-            ),
-        };
-        if is_sampler {
-            return Err(format!(
-                "entry parameter {idx} is an array of {count} samplers, which this translator has \
-                 no descriptor-array lowering for; emitting the module would sample with a \
-                 synthesized default sampler instead of the one the shader selected"
-            ));
-        }
         let texture_type_name = match stage {
             Stage::Fragment => frag.and_then(|m| m.texture_type_name(idx)),
             Stage::Vertex => vert.and_then(|m| m.texture_type_name(idx)),
-            Stage::Kernel => kern.and_then(|m| m.texture_type_name(idx)),
+            Stage::Kernel | Stage::Object | Stage::Mesh => {
+                kern.and_then(|m| m.texture_type_name(idx))
+            }
         };
         let Some(name) = texture_type_name else {
             // Not a texture, and no other role has a descriptor-array lowering to check against.
@@ -459,7 +453,10 @@ pub(super) fn build_stage_input(
     // resource is a storage-image `OpImageRead` and can share this binding.
     let mut wtex_candidates = texture_storage_hints(&params, stage, frag, vert, kern);
     for (pid, shape) in write_texture_dims(ctx, entry_idx) {
-        if shape.2 == ImageFormat::R32ui {
+        if matches!(
+            shape.2,
+            ImageFormat::R32ui | ImageFormat::R32i | ImageFormat::R64ui | ImageFormat::R64i
+        ) {
             // Image atomics require one of Vulkan's scalar atomic storage formats; the call-site ABI
             // is more specific than the broad metadata `texture2d<uint, read_write>` spelling.
             wtex_candidates.insert(pid, shape);
@@ -514,7 +511,9 @@ pub(super) fn build_stage_input(
     let unmodelled = match stage {
         Stage::Fragment => frag.map(|meta| meta.unmodelled_input_params.as_slice()),
         Stage::Vertex => vert.map(|meta| meta.unmodelled_input_params.as_slice()),
-        Stage::Kernel => kern.map(|meta| meta.unmodelled_input_params.as_slice()),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            kern.map(|meta| meta.unmodelled_input_params.as_slice())
+        }
     }
     .unwrap_or_default();
     let read_params = entry_parameters_read_by_the_body(&ctx.module);
@@ -555,7 +554,9 @@ pub(super) fn build_stage_input(
     let unmodelled_attributes = match stage {
         Stage::Fragment => frag.map(|meta| meta.unmodelled_stage_attributes.as_slice()),
         Stage::Vertex => vert.map(|meta| meta.unmodelled_stage_attributes.as_slice()),
-        Stage::Kernel => kern.map(|meta| meta.unmodelled_stage_attributes.as_slice()),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            kern.map(|meta| meta.unmodelled_stage_attributes.as_slice())
+        }
     }
     .unwrap_or_default();
     if let Some(attribute) = unmodelled_attributes.first() {
@@ -618,6 +619,7 @@ pub(super) fn build_stage_input(
         }
     }
 
+    let hardware_ray_query = ctx.hardware_ray_query;
     for (i, (pid, pty)) in params.iter().enumerate() {
         let idx = i as u32;
         let role_is = |s: &str| match stage {
@@ -639,6 +641,10 @@ pub(super) fn build_stage_input(
                 Some(FragRole::Buffer(_)) => s == "buffer",
                 Some(FragRole::ColorInput(_)) => s == "color_input",
                 Some(FragRole::ImageblockData) => s == "imageblock_data",
+                Some(
+                    FragRole::InstanceAccelerationStructure(_)
+                    | FragRole::PrimitiveAccelerationStructure(_),
+                ) if hardware_ray_query => s == "acceleration_structure",
                 Some(FragRole::VariantAbsentTexture) => s == "variant_absent_texture",
                 _ => s == "other",
             },
@@ -647,6 +653,10 @@ pub(super) fn build_stage_input(
                 Some(VertRole::Buffer(_)) => s == "buffer",
                 Some(VertRole::Texture(_)) => s == "texture",
                 Some(VertRole::Sampler(_)) => s == "sampler",
+                Some(
+                    VertRole::InstanceAccelerationStructure(_)
+                    | VertRole::PrimitiveAccelerationStructure(_),
+                ) if hardware_ray_query => s == "acceleration_structure",
                 Some(VertRole::VertexId) => s == "vertex_id",
                 Some(VertRole::InstanceId) => s == "instance_id",
                 Some(VertRole::PatchControlPoints) => s == "patch_control_points",
@@ -658,7 +668,11 @@ pub(super) fn build_stage_input(
                 Some(VertRole::VariantAbsentTexture) => s == "variant_absent_texture",
                 _ => s == "other",
             },
-            Stage::Kernel => match kern.and_then(|m| m.role_of(idx)) {
+            Stage::Kernel | Stage::Object | Stage::Mesh => match kern.and_then(|m| m.role_of(idx)) {
+                Some(
+                    KernRole::InstanceAccelerationStructure(_)
+                    | KernRole::PrimitiveAccelerationStructure(_),
+                ) if hardware_ray_query => s == "acceleration_structure",
                 Some(
                     KernRole::Buffer(_)
                     | KernRole::AccelerationStructureShadow(_)
@@ -679,6 +693,9 @@ pub(super) fn build_stage_input(
                 Some(KernRole::ThreadIndexInThreadgroup) => s == "thread_index_in_threadgroup",
                 Some(KernRole::ThreadPositionInGrid) => s == "thread_position_in_grid",
                 Some(KernRole::StageInput(_)) => s == "stage_in",
+                Some(KernRole::Payload { .. }) => s == "payload",
+                Some(KernRole::MeshGridProperties) => s == "mesh_grid_properties",
+                Some(KernRole::MeshOutput) => s == "mesh_output",
                 Some(KernRole::VariantAbsentTexture) => s == "variant_absent_texture",
                 _ => s == "other",
             },
@@ -697,10 +714,12 @@ pub(super) fn build_stage_input(
                 Some(VertRole::ExecutionGroup { fact, lanes }) => Some((*fact, *lanes)),
                 _ => None,
             },
-            Stage::Kernel => match kern.and_then(|meta| meta.role_of(idx)) {
-                Some(KernRole::ExecutionGroup { fact, lanes }) => Some((*fact, *lanes)),
-                _ => None,
-            },
+            Stage::Kernel | Stage::Object | Stage::Mesh => {
+                match kern.and_then(|meta| meta.role_of(idx)) {
+                    Some(KernRole::ExecutionGroup { fact, lanes }) => Some((*fact, *lanes)),
+                    _ => None,
+                }
+            }
         };
         let loc = match stage {
             Stage::Fragment => match frag.and_then(|m| m.role_of(idx)) {
@@ -711,7 +730,7 @@ pub(super) fn build_stage_input(
                 Some(VertRole::VertexInput(l)) => *l,
                 _ => 0,
             },
-            Stage::Kernel => 0,
+            Stage::Kernel | Stage::Object | Stage::Mesh => 0,
         };
         let resource_binding = match stage {
             Stage::Fragment => match frag.and_then(|m| m.role_of(idx)) {
@@ -721,14 +740,22 @@ pub(super) fn build_stage_input(
                 Some(FragRole::Sampler(b)) => {
                     Some(sampler_resource_binding(descriptor_layout, *b)?)
                 }
-                Some(FragRole::Buffer(b)) => Some(buffer_resource_binding(descriptor_layout, *b)?),
+                Some(FragRole::Buffer(b))
+                | Some(FragRole::InstanceAccelerationStructure(b))
+                | Some(FragRole::PrimitiveAccelerationStructure(b)) => {
+                    Some(buffer_resource_binding(descriptor_layout, *b)?)
+                }
                 Some(FragRole::ColorInput(b)) => {
                     Some(color_input_resource_binding(descriptor_layout, *b)?)
                 }
                 _ => None,
             },
             Stage::Vertex => match vert.and_then(|m| m.role_of(idx)) {
-                Some(VertRole::Buffer(b)) => Some(buffer_resource_binding(descriptor_layout, *b)?),
+                Some(VertRole::Buffer(b))
+                | Some(VertRole::InstanceAccelerationStructure(b))
+                | Some(VertRole::PrimitiveAccelerationStructure(b)) => {
+                    Some(buffer_resource_binding(descriptor_layout, *b)?)
+                }
                 Some(VertRole::Texture(b)) => {
                     Some(texture_resource_binding(descriptor_layout, *b)?)
                 }
@@ -737,9 +764,11 @@ pub(super) fn build_stage_input(
                 }
                 _ => None,
             },
-            Stage::Kernel => match kern.and_then(|m| m.role_of(idx)) {
+            Stage::Kernel | Stage::Object | Stage::Mesh => match kern.and_then(|m| m.role_of(idx)) {
                 Some(
                     KernRole::Buffer(b)
+                    | KernRole::InstanceAccelerationStructure(b)
+                    | KernRole::PrimitiveAccelerationStructure(b)
                     | KernRole::AccelerationStructureShadow(b)
                     | KernRole::PrimitiveAccelerationStructureShadow(b),
                 ) => Some(buffer_resource_binding(descriptor_layout, *b)?),
@@ -767,7 +796,7 @@ pub(super) fn build_stage_input(
                 )?),
                 _ => None,
             },
-            Stage::Kernel => match kern.and_then(|m| m.role_of(idx)) {
+            Stage::Kernel | Stage::Object | Stage::Mesh => match kern.and_then(|m| m.role_of(idx)) {
                 Some(KernRole::Texture(binding)) => Some(storage_texture_resource_binding(
                     descriptor_layout,
                     *binding,
@@ -784,13 +813,15 @@ pub(super) fn build_stage_input(
                 Some(VertRole::Texture(index)) => Some(*index),
                 _ => None,
             }),
-            Stage::Kernel => kern.and_then(|meta| match meta.role_of(idx) {
-                Some(KernRole::Texture(index)) => Some(*index),
-                _ => None,
-            }),
+            Stage::Kernel | Stage::Object | Stage::Mesh => {
+                kern.and_then(|meta| match meta.role_of(idx) {
+                    Some(KernRole::Texture(index)) => Some(*index),
+                    _ => None,
+                })
+            }
         };
 
-        let is_threadgroup_buffer = matches!(stage, Stage::Kernel)
+        let is_threadgroup_buffer = matches!(stage, Stage::Kernel | Stage::Object | Stage::Mesh)
             && role_is("buffer")
             && (kern.and_then(|m| m.buffer_address_space(idx)) == Some(3)
                 || ptr_storage(&defs, *pty) == Some(StorageClass::Workgroup));
@@ -802,7 +833,9 @@ pub(super) fn build_stage_input(
         let texture_type_name = match stage {
             Stage::Fragment => frag.and_then(|m| m.texture_type_name(idx)),
             Stage::Vertex => vert.and_then(|m| m.texture_type_name(idx)),
-            Stage::Kernel => kern.and_then(|m| m.texture_type_name(idx)),
+            Stage::Kernel | Stage::Object | Stage::Mesh => {
+                kern.and_then(|m| m.texture_type_name(idx))
+            }
         };
         let texture_handle_shape = texture_type_name.map(crate::meta::texture_shape_from_name);
         let is_array_texture = texture_handle_shape.is_some_and(|shape| shape.array_ref);
@@ -869,11 +902,19 @@ pub(super) fn build_stage_input(
                         .unwrap_or(ImageShape {
                             dim: Dim::Dim2D,
                             arrayed: false,
+                            depth: false,
                             comp: ImageComp::Float,
                             multisampled: false,
+                            access: ImageAccess::Sampled,
                         });
                     (
-                        ctx.ty_image_ms(shape.dim, shape.arrayed, shape.comp, shape.multisampled),
+                        ctx.ty_image_ms(
+                            shape.dim,
+                            shape.arrayed,
+                            shape.comp,
+                            shape.multisampled,
+                            shape.depth,
+                        ),
                         shape.dim,
                         shape.arrayed,
                         shape.comp,
@@ -962,11 +1003,18 @@ pub(super) fn build_stage_input(
                 .unwrap_or(ImageShape {
                     dim: Dim::Dim2D,
                     arrayed: false,
+                    depth: false,
                     comp: ImageComp::Float,
                     multisampled: false,
+                    access: ImageAccess::Sampled,
                 });
-            let image_ty =
-                ctx.ty_image_ms(shape.dim, shape.arrayed, shape.comp, shape.multisampled);
+            let image_ty = ctx.ty_image_ms(
+                shape.dim,
+                shape.arrayed,
+                shape.comp,
+                shape.multisampled,
+                shape.depth,
+            );
             let pptr = ctx.ty_ptr(StorageClass::UniformConstant, image_ty);
             let var = ctx.module.fresh_id();
             ctx.new_globals.push(Instruction::new(
@@ -1013,18 +1061,6 @@ pub(super) fn build_stage_input(
                 },
             ));
         } else if role_is("sampler") {
-            let sty = ctx.ty_sampler();
-            let pptr = ctx.ty_ptr(StorageClass::UniformConstant, sty);
-            let var = ctx.module.fresh_id();
-            ctx.new_globals.push(Instruction::new(
-                Op::Variable,
-                Some(pptr),
-                Some(var),
-                vec![Operand::StorageClass(StorageClass::UniformConstant)],
-            ));
-            let binding = required_resource_binding(*pid, resource_binding)?;
-            decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
-            ctx.interface_buffer_var(var);
             let metal_index = match stage {
                 Stage::Fragment => frag.and_then(|meta| match meta.role_of(idx) {
                     Some(FragRole::Sampler(index)) => Some(*index),
@@ -1034,12 +1070,70 @@ pub(super) fn build_stage_input(
                     Some(VertRole::Sampler(index)) => Some(*index),
                     _ => None,
                 }),
-                Stage::Kernel => kern.and_then(|meta| match meta.role_of(idx) {
-                    Some(KernRole::Sampler(index)) => Some(*index),
-                    _ => None,
-                }),
+                Stage::Kernel | Stage::Object | Stage::Mesh => {
+                    kern.and_then(|meta| match meta.role_of(idx) {
+                        Some(KernRole::Sampler(index)) => Some(*index),
+                        _ => None,
+                    })
+                }
             }
             .ok_or_else(|| format!("sampler parameter {pid} has no Metal sampler index"))?;
+            let count = match stage {
+                Stage::Fragment => frag.and_then(|meta| meta.declared_descriptor_count(idx)),
+                Stage::Vertex => vert.and_then(|meta| meta.declared_descriptor_count(idx)),
+                Stage::Kernel | Stage::Object | Stage::Mesh => {
+                    kern.and_then(|meta| meta.declared_descriptor_count(idx))
+                }
+            }
+            .unwrap_or(1);
+            let llvm_count = ptr_pointee(&defs, *pty)
+                .and_then(|pointee| array_type(&defs, pointee))
+                .map(|(_, len)| len);
+            let is_sampler_array = count > 1 || llvm_count.is_some();
+            if is_sampler_array && llvm_count != Some(count) {
+                return Err(format!(
+                    "entry parameter {idx} declares {count} sampler descriptors in \
+                     `air.location_index`, disagreeing with pointee array length {llvm_count:?}"
+                ));
+            }
+            if count == 0
+                || metal_index
+                    .checked_add(count)
+                    .is_none_or(|end| end > crate::reflect::SAMPLER_ARGUMENT_COUNT)
+            {
+                return Err(format!(
+                    "entry parameter {idx} requests {count} samplers starting at index \
+                     {metal_index}, exceeding the {} per-stage Metal sampler slots",
+                    crate::reflect::SAMPLER_ARGUMENT_COUNT
+                ));
+            }
+            let sty = ctx.ty_sampler();
+            let pptr = ctx.ty_ptr(StorageClass::UniformConstant, sty);
+            let base_binding = required_resource_binding(*pid, resource_binding)?;
+            let mut slot_vars = Vec::with_capacity(count as usize);
+            for offset in 0..count {
+                let slot_var = ctx.module.fresh_id();
+                ctx.new_globals.push(Instruction::new(
+                    Op::Variable,
+                    Some(pptr),
+                    Some(slot_var),
+                    vec![Operand::StorageClass(StorageClass::UniformConstant)],
+                ));
+                decorate_binding(
+                    &mut ctx.module,
+                    slot_var,
+                    descriptor_layout.set,
+                    base_binding + offset,
+                );
+                ctx.interface_buffer_var(slot_var);
+                slot_vars.push(slot_var);
+            }
+            let var = slot_vars[0];
+            if is_sampler_array {
+                ctx.sampler_array_vars.insert(var, (metal_index, slot_vars));
+                bindings.push((*pid, ParamBinding::SamplerArray { var }));
+                continue;
+            }
             let specialized_state = usize::try_from(metal_index)
                 .ok()
                 .and_then(|index| ctx.runtime_sampler_states.get(index))
@@ -1051,8 +1145,100 @@ pub(super) fn build_stage_input(
                 ParamBinding::Sampler {
                     var,
                     specialized_state,
+                    coordinate_word: ctx.normalized_sampler_coordinates.then_some(metal_index),
                 },
             ));
+        } else if role_is("acceleration_structure") {
+            let accel_ty = crate::passes::ray_query::ty_acceleration_structure(ctx);
+            let pptr = ctx.ty_ptr(StorageClass::UniformConstant, accel_ty);
+            let var = ctx.module.fresh_id();
+            ctx.new_globals.push(Instruction::new(
+                Op::Variable,
+                Some(pptr),
+                Some(var),
+                vec![Operand::StorageClass(StorageClass::UniformConstant)],
+            ));
+            let binding = required_resource_binding(*pid, resource_binding)?;
+            decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
+            ctx.interface_buffer_var(var);
+            bindings.push((*pid, ParamBinding::AccelerationStructure { var }));
+        } else if role_is("payload") {
+            let pointee = ptr_pointee(&defs, *pty)
+                .ok_or_else(|| format!("payload param {pid} type {pty} is not a pointer"))?;
+            let declared_byte_size = match kern.and_then(|m| m.role_of(idx)) {
+                Some(KernRole::Payload { byte_size }) if *byte_size > 0 => Some(*byte_size),
+                _ => None,
+            }
+            .or_else(|| kern.and_then(|m| m.buffer_type_size(idx)));
+            let layout_ty = kern
+                .and_then(|m| m.layout_of(idx))
+                .map(|layout| build_workgroup_air_type(ctx, layout));
+            let raw = (layout_ty.is_none() && is_raw_workgroup_array(&defs, pointee))
+                .then(|| array_type(&defs, pointee))
+                .flatten();
+            let mut merged_defs = defs.clone();
+            for instruction in &ctx.new_globals {
+                if let Some(id) = instruction.result_id {
+                    merged_defs.entry(id).or_insert_with(|| instruction.clone());
+                }
+            }
+            let array_ty = if let Some((elem_ty, default_len)) = raw {
+                let (elem_size, _) = layout_ty_size_align(ctx, elem_ty, &merged_defs);
+                let elements = declared_byte_size
+                    .filter(|&bytes| bytes > 0 && elem_size > 0)
+                    .map(|bytes| bytes.div_ceil(elem_size).max(1))
+                    .unwrap_or(default_len);
+                if elements == default_len {
+                    pointee
+                } else {
+                    ctx.ty_array(elem_ty, elements)
+                }
+            } else {
+                let element_ty = layout_ty.unwrap_or(pointee);
+                let (elem_size, _) = layout_ty_size_align(ctx, element_ty, &merged_defs);
+                let is_aggregate = merged_defs.get(&element_ty).is_some_and(|inst| {
+                    matches!(inst.class.opcode, Op::TypeStruct | Op::TypeArray)
+                });
+                let elements = if let Some(bytes) = declared_byte_size.filter(|&b| b > 0) {
+                    if elem_size > 0 {
+                        (bytes / elem_size).max(1)
+                    } else {
+                        1
+                    }
+                } else if is_aggregate {
+                    1
+                } else {
+                    (16384u32 / elem_size.max(1)).max(1)
+                };
+                ctx.ty_array(element_ty, elements)
+            };
+            let payload_sc = if ctx.emulated_mesh_payload {
+                StorageClass::Workgroup
+            } else {
+                StorageClass::TaskPayloadWorkgroupEXT
+            };
+            let (arr_bytes, _) = layout_ty_size_align(ctx, array_ty, &merged_defs);
+            let payload_bytes = declared_byte_size.unwrap_or(arr_bytes).max(arr_bytes);
+            let ptr_ty = ctx.ty_ptr(payload_sc, array_ty);
+            let var = ctx.module.fresh_id();
+            ctx.new_globals.push(Instruction::new(
+                Op::Variable,
+                Some(ptr_ty),
+                Some(var),
+                vec![Operand::StorageClass(payload_sc)],
+            ));
+            ctx.task_payload_var = Some(var);
+            ctx.task_payload_byte_size = Some(payload_bytes);
+            ctx.interface_buffer_var(var);
+            bindings.push((*pid, ParamBinding::TaskPayload { var }));
+        } else if role_is("mesh_grid_properties") || role_is("mesh_output") {
+            if let Some(pointee) = ptr_pointee(&defs, *pty) {
+                let var = ctx.zero_private_var(pointee);
+                bindings.push((*pid, ParamBinding::ZeroPointer { var }));
+            } else {
+                let z = ctx.const_zero(*pty, &defs);
+                bindings.push((*pid, ParamBinding::ZeroValue { val: z }));
+            }
         } else if is_threadgroup_buffer {
             let pointee = ptr_pointee(&defs, *pty)
                 .ok_or_else(|| format!("threadgroup param {pid} type {pty} is not a pointer"))?;
@@ -1122,10 +1308,10 @@ pub(super) fn build_stage_input(
             let layout = match stage {
                 Stage::Fragment => frag.and_then(|m| m.layout_of(idx)),
                 Stage::Vertex => vert.and_then(|m| m.layout_of(idx)),
-                Stage::Kernel => kern.and_then(|m| m.layout_of(idx)),
+                Stage::Kernel | Stage::Object | Stage::Mesh => kern.and_then(|m| m.layout_of(idx)),
             };
             let primitive_buffer_air_type = match stage {
-                Stage::Kernel => kern
+                Stage::Kernel | Stage::Object | Stage::Mesh => kern
                     .and_then(|m| m.buffer_type_name(idx))
                     .and_then(primitive_air_type_from_name),
                 Stage::Fragment | Stage::Vertex => None,
@@ -1454,10 +1640,68 @@ pub(super) fn build_stage_input(
                     buffer_structs.push((alias_var, alias_block));
                 }
             }
+            if frag.is_some_and(|meta| meta.buffer_address_spaces.get(&idx) == Some(&2)) {
+                let function = ctx.module.functions[entry_idx]
+                    .def
+                    .as_ref()
+                    .and_then(|definition| definition.result_id)
+                    .ok_or("constant-buffer uniformity requires an entry function")?;
+                let aliases = match &wrap {
+                    BufWrap::Collapsed { typed_aliases, .. } => typed_aliases
+                        .iter()
+                        .map(|(_, variable)| *variable)
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                for value in std::iter::once(var).chain(aliases) {
+                    ctx.emit_sidecar
+                        .readonly_uniform_addresses
+                        .push(crate::emit_sidecar::UniformValueFact { function, value });
+                }
+            }
             bindings.push((*pid, ParamBinding::Buffer { var, wrap }));
             buffer_structs.push((var, struct_ty));
         } else if role_is("varying") {
-            if matches!(stage, Stage::Fragment) && is_scalar_bool(&defs, *pty) {
+            let frag_interp = frag
+                .map(|m| m.varying_interpolation(loc))
+                .unwrap_or_default();
+            let pull_call_ty = if matches!(stage, Stage::Fragment) {
+                pull_model_interpolant_call_type(ctx, entry_idx, *pid)
+            } else {
+                None
+            };
+            if matches!(stage, Stage::Fragment) && (frag_interp.pull_mode || pull_call_ty.is_some())
+            {
+                if frag_interp.flat {
+                    return Err(format!(
+                        "pull-model interpolant at location {loc} cannot be flat"
+                    ));
+                }
+                let interface_ty = pull_model_interface_type(
+                    ctx,
+                    &defs,
+                    pull_call_ty,
+                    *pty,
+                    frag.and_then(|m| m.varying_types.get(&loc).map(String::as_str)),
+                )?;
+                let pptr = ctx.ty_ptr(StorageClass::Input, interface_ty);
+                let var = ctx.module.fresh_id();
+                ctx.new_globals.push(Instruction::new(
+                    Op::Variable,
+                    Some(pptr),
+                    Some(var),
+                    vec![Operand::StorageClass(StorageClass::Input)],
+                ));
+                decorate_location(&mut ctx.module, var, loc);
+                let air_ty_no_persp = frag
+                    .and_then(|m| m.varying_types.get(&loc))
+                    .is_some_and(|t| t.contains("no_perspective"));
+                if frag_interp.no_perspective || air_ty_no_persp {
+                    decorate_with(&mut ctx.module, var, Decoration::NoPerspective);
+                }
+                ctx.interface.push(var);
+                bindings.push((*pid, ParamBinding::Value { val: var }));
+            } else if matches!(stage, Stage::Fragment) && is_scalar_bool(&defs, *pty) {
                 let uint_ty = ctx.ty_uint();
                 let pptr = ctx.ty_ptr(StorageClass::Input, uint_ty);
                 let var = ctx.module.fresh_id();
@@ -1469,6 +1713,9 @@ pub(super) fn build_stage_input(
                 ));
                 decorate_location(&mut ctx.module, var, loc);
                 decorate_flat(&mut ctx.module, var);
+                if frag.is_some_and(|m| m.varying_interpolation(loc).per_primitive) {
+                    decorate_with(&mut ctx.module, var, Decoration::PerPrimitiveEXT);
+                }
                 ctx.interface.push(var);
                 bindings.push((
                     *pid,
@@ -1483,7 +1730,7 @@ pub(super) fn build_stage_input(
                 let interface_ty = match stage {
                     Stage::Fragment => fragment_varying_interface_type(ctx, frag, loc, *pty, &defs),
                     Stage::Vertex => vertex_attribute_interface_type(ctx, vert, loc, *pty, &defs),
-                    Stage::Kernel => *pty,
+                    Stage::Kernel | Stage::Object | Stage::Mesh => *pty,
                 };
                 // Input var of the param value type at Location loc; load at entry.
                 let pptr = ctx.ty_ptr(StorageClass::Input, interface_ty);
@@ -1510,6 +1757,18 @@ pub(super) fn build_stage_input(
                 ctx.interface.push(var);
                 if interface_ty == *pty {
                     bindings.push((*pid, ParamBinding::LoadVar { var, ty: *pty }));
+                } else if matches!(stage, Stage::Fragment)
+                    && scalar_or_vector_component(&defs, *pty)
+                        .is_some_and(|(comp, _)| type_float_width(&defs, comp) == Some(16))
+                {
+                    bindings.push((
+                        *pid,
+                        ParamBinding::LoadVarFConvert {
+                            var,
+                            load_ty: interface_ty,
+                            param_ty: *pty,
+                        },
+                    ));
                 } else if matches!(stage, Stage::Vertex)
                     && (type_int_shape(&defs, *pty).is_some()
                         || defs.get(pty).is_some_and(|definition| {
@@ -2322,9 +2581,31 @@ pub(super) fn build_stage_input(
         ctx.interface_buffer_var(*var); // SPIR-V 1.4+ lists all globals; harmless for <=1.3.
     }
 
-    // Convert the module-scope static sampler `__air_sampler_state` (an AIR-embedded default sampler,
-    // an OpVariable UniformConstant with a constant array initializer) into a real sampler resource
-    // and rewrite its `OpBitcast ... %__air_sampler_state` uses into a load of that sampler.
+    // Reserve embedded sampler bindings before constexpr samplers allocate free slots.
+    let embedded_samplers = match stage {
+        Stage::Fragment => frag.map(|meta| meta.embedded_samplers.as_slice()),
+        Stage::Vertex => vert.map(|meta| meta.embedded_samplers.as_slice()),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            kern.map(|meta| meta.embedded_samplers.as_slice())
+        }
+    };
+    let embedded_textures = match stage {
+        Stage::Fragment => frag.map(|meta| meta.embedded_textures.as_slice()),
+        Stage::Vertex => vert.map(|meta| meta.embedded_textures.as_slice()),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            kern.map(|meta| meta.embedded_textures.as_slice())
+        }
+    };
+    let resource_graph = super::resources::lower_argument_resource_graph(
+        ctx,
+        entry_idx,
+        embedded_textures.unwrap_or(&[]),
+        embedded_samplers.unwrap_or(&[]),
+    )?;
+    if !resource_graph {
+        register_embedded_samplers(ctx, entry_idx, embedded_samplers)?;
+    }
+    // Convert AIR constexpr sampler globals to real sampler resources and rewrite their uses.
     handle_static_sampler(ctx)?;
     include_existing_private_globals(ctx);
 
@@ -2332,25 +2613,33 @@ pub(super) fn build_stage_input(
     // read/written by AIR texture intrinsics) as standalone images BEFORE applying param bindings. This
     // lands them in `ctx.image_dims`/`ctx.image_comp` and, for writable fields, `ctx.image_storage`, so
     // private-placeholder helper operands can recover the real descriptor.
-    let embedded_textures = match stage {
-        Stage::Fragment => frag.map(|meta| meta.embedded_textures.as_slice()),
-        Stage::Vertex => vert.map(|meta| meta.embedded_textures.as_slice()),
-        Stage::Kernel => kern.map(|meta| meta.embedded_textures.as_slice()),
-    };
-    register_embedded_textures(ctx, entry_idx, embedded_textures)?;
+    if !resource_graph {
+        register_embedded_textures(ctx, entry_idx, embedded_textures)?;
+    }
 
     // Apply param bindings to the body: drop params, then splice replacements.
     apply_bindings(ctx, entry_idx, bindings, &buffer_structs, &all_defs)?;
-    if frag
-        .and_then(|meta| meta.fragment_imageblock.as_ref())
-        .is_some()
-    {
-        ctx.uses_fragment_imageblock = true;
-        ctx.fragment_imageblock_coord_var = fragcoord_var;
+    if matches!(stage, Stage::Fragment) {
+        if let Some(meta) = frag {
+            if let Some(&bad) = meta.raster_order_groups.iter().find(|&&group| group >= 8) {
+                return Err(format!(
+                    "raster_order_group({bad}) exceeds Metal Mac2 limit of 8 groups (0..7)"
+                ));
+            }
+            if meta.uses_raster_order_groups() {
+                ctx.uses_raster_order_groups = true;
+            }
+            if meta.fragment_imageblock.is_some() {
+                ctx.uses_fragment_imageblock = true;
+                ctx.fragment_imageblock_coord_var = fragcoord_var;
+            }
+        }
+    }
+    if ctx.needs_pixel_interlock() {
         let block = ctx.module.functions[entry_idx]
             .blocks
             .first_mut()
-            .ok_or_else(|| "fragment imageblock entry has no block".to_string())?;
+            .ok_or_else(|| "fragment pixel interlock entry has no block".to_string())?;
         let insert_at = block
             .instructions
             .iter()
@@ -2362,7 +2651,7 @@ pub(super) fn build_stage_input(
         );
     }
     lower_patch_control_point_calls(ctx, entry_idx, vert, &all_defs)?;
-    lower_buffer_address_facts(ctx, entry_idx, kern)?;
+    lower_buffer_address_facts(ctx, entry_idx, *stage, frag, vert, kern)?;
 
     Ok(defs)
 }
@@ -2410,6 +2699,108 @@ fn integer_component_width(ctx: &Ctx, ty: Word) -> Option<u32> {
         },
         _ => None,
     }
+}
+
+fn pull_model_interpolant_call_type(ctx: &Ctx, entry_idx: usize, pid: Word) -> Option<Word> {
+    let names = air_names(&ctx.module);
+    let mut aliases = HashSet::from([pid]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &ctx.module.functions[entry_idx].blocks {
+            for inst in &block.instructions {
+                if inst.class.opcode == Op::CopyObject {
+                    if let (Some(res), Some(Operand::IdRef(src))) =
+                        (inst.result_id, inst.operands.first())
+                    {
+                        if aliases.contains(src) && aliases.insert(res) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for block in &ctx.module.functions[entry_idx].blocks {
+        for inst in &block.instructions {
+            if inst.class.opcode != Op::FunctionCall {
+                continue;
+            }
+            let Some(Operand::IdRef(callee)) = inst.operands.first() else {
+                continue;
+            };
+            if !names
+                .get(callee)
+                .is_some_and(|name| crate::air_intrinsics::is_interpolate_at_intrinsic(name))
+            {
+                continue;
+            }
+            if matches!(inst.operands.get(1), Some(Operand::IdRef(arg0)) if aliases.contains(arg0))
+            {
+                if let Some(rty) = inst.result_type {
+                    return Some(rty);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pull_model_f32_type(ctx: &mut Ctx, defs: &HashMap<Word, Instruction>, ty: Word) -> Option<Word> {
+    let (comp, lanes) = scalar_or_vector_component(defs, ty)?;
+    let def = defs.get(&comp)?;
+    if def.class.opcode != Op::TypeFloat {
+        return None;
+    }
+    let width = match def.operands.first() {
+        Some(Operand::LiteralBit32(w)) => *w,
+        _ => return None,
+    };
+    if !matches!(width, 16 | 32) {
+        return None;
+    }
+    Some(match lanes {
+        None => ctx.ty_float(),
+        Some(n @ 2..=4) => ctx.ty_vecf(n),
+        _ => return None,
+    })
+}
+
+fn pull_model_interface_type(
+    ctx: &mut Ctx,
+    defs: &HashMap<Word, Instruction>,
+    call_ret_ty: Option<Word>,
+    param_ty: Word,
+    air_type_name: Option<&str>,
+) -> Result<Word, String> {
+    if let Some(rty) = call_ret_ty {
+        return pull_model_f32_type(ctx, defs, rty)
+            .ok_or_else(|| "pull-model interpolant must evaluate to a float/half scalar or vector".into());
+    }
+    if let Some(ty) = pull_model_f32_type(ctx, defs, param_ty) {
+        return Ok(ty);
+    }
+    if let Some(raw) = air_type_name {
+        let inner = raw
+            .trim()
+            .strip_prefix("interpolant<")
+            .and_then(|s| s.split(',').next())
+            .unwrap_or(raw)
+            .trim()
+            .trim_end_matches('>')
+            .trim();
+        let ty = match inner {
+            "float" | "half" => Some(ctx.ty_float()),
+            "float2" | "half2" => Some(ctx.ty_vecf(2)),
+            "float3" | "half3" => Some(ctx.ty_vecf(3)),
+            "float4" | "half4" => Some(ctx.ty_vecf(4)),
+            _ => None,
+        };
+        if let Some(ty) = ty {
+            return Ok(ty);
+        }
+    }
+    Ok(ctx.ty_float())
 }
 
 fn tess_coord_prefix_lanes(
@@ -2562,6 +2953,205 @@ fn lower_patch_control_point_calls(
     Ok(())
 }
 
+/// Replace opaque sampler tokens with descriptors, retaining owner/offset in reflection.
+fn register_embedded_samplers(
+    ctx: &mut Ctx,
+    entry_idx: usize,
+    embedded: Option<&[crate::meta::EmbeddedSampler]>,
+) -> Result<(), String> {
+    let Some(embedded) = embedded else {
+        return Ok(());
+    };
+    let layout = ctx.descriptor_layout;
+    let mut loads = Vec::new();
+    for sampler in embedded {
+        let binding = sampler_resource_binding(layout, sampler.synthetic_sampler_index)?;
+        let root = ctx.module.functions[entry_idx]
+            .parameters
+            .get(sampler.buffer_param_index as usize)
+            .and_then(|parameter| parameter.result_id)
+            .ok_or_else(|| "embedded sampler owner parameter is missing".to_string())?;
+        if let Some(length) = sampler.array_length {
+            register_embedded_sampler_array(ctx, entry_idx, sampler, root, binding, length)?;
+            continue;
+        }
+        if ctx
+            .emit_sidecar
+            .buffer_pointer_dynamic_field_loads
+            .iter()
+            .any(|fact| fact.root == root && fact.byte_offset == u64::from(sampler.field_offset))
+        {
+            return Err("dynamic argument-buffer sampler field access is unsupported".into());
+        }
+        let handles = ctx
+            .emit_sidecar
+            .buffer_pointer_field_loads
+            .iter()
+            .filter(|fact| fact.root == root && fact.byte_offset == u64::from(sampler.field_offset))
+            .map(|fact| fact.id)
+            .collect::<Vec<_>>();
+        let sampler_ty = ctx.ty_sampler();
+        let pointer_ty = ctx.ty_ptr(StorageClass::UniformConstant, sampler_ty);
+        let var = ctx.module.fresh_id();
+        ctx.new_globals.push(Instruction::new(
+            Op::Variable,
+            Some(pointer_ty),
+            Some(var),
+            vec![Operand::StorageClass(StorageClass::UniformConstant)],
+        ));
+        decorate_binding(&mut ctx.module, var, layout.set, binding);
+        ctx.interface_buffer_var(var);
+        let value = ctx.module.fresh_id();
+        loads.push(Instruction::new(
+            Op::Load,
+            Some(sampler_ty),
+            Some(value),
+            vec![Operand::IdRef(var)],
+        ));
+        for handle in handles {
+            replace_id_in_function(&mut ctx.module.functions[entry_idx], handle, value);
+        }
+    }
+    if let Some(entry) = ctx.module.functions[entry_idx].blocks.first_mut() {
+        let at = entry
+            .instructions
+            .iter()
+            .position(|instruction| instruction.class.opcode != Op::Variable)
+            .unwrap_or(entry.instructions.len());
+        entry.instructions.splice(at..at, loads);
+    }
+    Ok(())
+}
+
+fn register_embedded_sampler_array(
+    ctx: &mut Ctx,
+    entry_idx: usize,
+    sampler: &crate::meta::EmbeddedSampler,
+    root: Word,
+    binding: u32,
+    length: u32,
+) -> Result<(), String> {
+    if length == 0 {
+        return Err("empty argument-buffer sampler array".into());
+    }
+    let sampler_ty = ctx.ty_sampler();
+    let array_ty = ctx.ty_array(sampler_ty, length);
+    let array_ptr = ctx.ty_ptr(StorageClass::UniformConstant, array_ty);
+    let elem_ptr = ctx.ty_ptr(StorageClass::UniformConstant, sampler_ty);
+    let var = ctx.module.fresh_id();
+    ctx.new_globals.push(Instruction::new(
+        Op::Variable,
+        Some(array_ptr),
+        Some(var),
+        vec![Operand::StorageClass(StorageClass::UniformConstant)],
+    ));
+    decorate_binding(&mut ctx.module, var, ctx.descriptor_layout.set, binding);
+    ctx.interface_buffer_var(var);
+    let start = u64::from(sampler.field_offset);
+    let end = start + u64::from(length) * 8;
+    let fixed = ctx
+        .emit_sidecar
+        .buffer_pointer_field_loads
+        .iter()
+        .filter(|fact| {
+            fact.root == root
+                && fact.byte_offset >= start
+                && fact.byte_offset < end
+                && (fact.byte_offset - start) % 8 == 0
+        })
+        .map(|fact| (fact.id, ((fact.byte_offset - start) / 8) as u32))
+        .collect::<Vec<_>>();
+    let mut handles = fixed
+        .into_iter()
+        .map(|(id, element)| (id, ctx.const_uint(element)))
+        .collect::<HashMap<_, _>>();
+    handles.extend(
+        ctx.emit_sidecar
+            .buffer_pointer_dynamic_field_loads
+            .iter()
+            .filter(|fact| fact.root == root && fact.byte_offset == start)
+            .map(|fact| (fact.id, fact.index)),
+    );
+    // Sidecar facts and call operands can name opposite ends of the same opaque copy.
+    let copies = ctx.module.functions[entry_idx]
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|inst| matches!(inst.class.opcode, Op::CopyObject | Op::Bitcast))
+        .filter_map(|inst| match (inst.result_id, inst.operands.first()) {
+            (Some(id), Some(Operand::IdRef(source))) => Some((id, *source)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let before = handles.len();
+        for &(id, source) in &copies {
+            if let Some(&index) = handles.get(&id) {
+                handles.entry(source).or_insert(index);
+            }
+            if let Some(&index) = handles.get(&source) {
+                handles.entry(id).or_insert(index);
+            }
+        }
+        if handles.len() == before {
+            break;
+        }
+    }
+    let names = air_names(&ctx.module);
+    for block_idx in 0..ctx.module.functions[entry_idx].blocks.len() {
+        let instructions = ctx.module.functions[entry_idx].blocks[block_idx]
+            .instructions
+            .clone();
+        let mut rewritten = Vec::with_capacity(instructions.len());
+        for mut inst in instructions {
+            let index = if inst.class.opcode == Op::FunctionCall {
+                match (inst.operands.first(), inst.operands.get(2)) {
+                    (Some(Operand::IdRef(callee)), Some(Operand::IdRef(handle)))
+                        if names.get(callee).is_some_and(|name| {
+                            name.starts_with("air.sample_")
+                                || name.starts_with("air.gather_")
+                                || name.starts_with("air.calculate_clamped_lod_texture")
+                                || name.starts_with("air.calculate_unclamped_lod_texture")
+                        }) =>
+                    {
+                        handles.get(handle).copied()
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(index) = index {
+                let pointer = ctx.module.fresh_id();
+                let value = ctx.module.fresh_id();
+                rewritten.push(Instruction::new(
+                    Op::AccessChain,
+                    Some(elem_ptr),
+                    Some(pointer),
+                    vec![Operand::IdRef(var), Operand::IdRef(index)],
+                ));
+                rewritten.push(Instruction::new(
+                    Op::Load,
+                    Some(sampler_ty),
+                    Some(value),
+                    vec![Operand::IdRef(pointer)],
+                ));
+                inst.operands[2] = Operand::IdRef(value);
+            }
+            rewritten.push(inst);
+        }
+        ctx.module.functions[entry_idx].blocks[block_idx].instructions = rewritten;
+    }
+    super::resources::retire_dead_pointer_projections(ctx, entry_idx, handles.keys().copied());
+    ctx.emit_sidecar
+        .buffer_pointer_dynamic_field_loads
+        .retain(|fact| !handles.contains_key(&fact.id));
+    ctx.emit_sidecar
+        .buffer_pointer_field_loads
+        .retain(|fact| !handles.contains_key(&fact.id));
+    Ok(())
+}
+
 /// Materialize a UniformConstant image for each argument-buffer-embedded texture the meta
 /// pass surfaced (see `KernMeta::embedded_textures`), decorate it in the sampled- or storage-texture
 /// band at index `K`
@@ -2609,7 +3199,10 @@ fn register_embedded_textures(
                 state,
             )
         } else {
-            (ctx.ty_image(tex.dim, tex.arrayed, tex.comp), None)
+            (
+                ctx.ty_image_ms(tex.dim, tex.arrayed, tex.comp, tex.multisampled, tex.depth),
+                None,
+            )
         };
         let binding_ty = tex
             .array_length
@@ -2632,8 +3225,10 @@ fn register_embedded_textures(
         decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
         ctx.interface_buffer_var(var); // SPIR-V 1.4+ lists every resource on the entry interface.
         if let Some(length) = tex.array_length {
-            ctx.image_array_vars
-                .insert(var, (image_ty, (tex.dim, tex.arrayed), tex.comp, false));
+            ctx.image_array_vars.insert(
+                var,
+                (image_ty, (tex.dim, tex.arrayed), tex.comp, tex.multisampled),
+            );
             ctx.register_runtime_storage_image_value(
                 var,
                 tex.synthetic_texture_index,
@@ -2667,6 +3262,9 @@ fn register_embedded_textures(
         ));
         ctx.image_dims.insert(lid, (tex.dim, tex.arrayed));
         ctx.image_comp.insert(lid, tex.comp);
+        if tex.multisampled {
+            ctx.image_multisampled.insert(lid);
+        }
         if tex.storage_format.is_some() {
             ctx.image_storage.insert(lid);
             ctx.register_runtime_storage_image_value(

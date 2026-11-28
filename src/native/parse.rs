@@ -23,6 +23,7 @@ pub(super) struct LlLoad {
     pub(super) result_ty: LlType,
     pub(super) ptr: TypedValue,
     pub(super) align: Option<u64>,
+    pub(super) ordered: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +61,50 @@ pub(super) fn parse_function_header(head: &str) -> Result<LlFunction, String> {
         .ok_or_else(|| format!("native emitter: unmatched params in define: {head}"))?;
     let ret = parse_return_type(&head["define".len()..at])?;
     let (params, byval_param_pointees) = parse_params(&head[open + 1..close])?;
+    let mut constant_read_spans = std::collections::HashMap::new();
+    for (raw, (name, ty)) in split_top_level(&head[open + 1..close], ',')
+        .into_iter()
+        .zip(&params)
+    {
+        if *ty != LlType::Ptr(2) {
+            continue;
+        }
+        let attributes = split_top_level_whitespace(raw);
+        if !attributes.contains(&"readonly") {
+            continue;
+        }
+        let align = attributes
+            .windows(2)
+            .find(|tokens| tokens[0] == "align")
+            .map(|tokens| tokens[1].parse::<u64>())
+            .transpose()
+            .map_err(|_| format!("native emitter: malformed parameter alignment: {raw}"))?
+            .unwrap_or(1);
+        if !align.is_power_of_two() {
+            return Err(format!(
+                "native emitter: invalid parameter alignment: {raw}"
+            ));
+        }
+        for attribute in attributes {
+            if let Some(bytes) = attribute
+                .strip_prefix("dereferenceable(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let bytes = bytes.parse::<u64>().map_err(|_| {
+                    format!("native emitter: malformed dereferenceable span: {attribute}")
+                })?;
+                if bytes > 0
+                    && constant_read_spans
+                        .insert(name.clone(), super::ir::ConstantReadSpan { bytes, align })
+                        .is_some()
+                {
+                    return Err(format!(
+                        "native emitter: repeated dereferenceable span: {name}"
+                    ));
+                }
+            }
+        }
+    }
     let is_static_initializer =
         crate::air_static_init::tail_declares_static_init_section(&head[close + 1..]);
     Ok(LlFunction {
@@ -67,6 +112,7 @@ pub(super) fn parse_function_header(head: &str) -> Result<LlFunction, String> {
         ret,
         params,
         byval_param_pointees,
+        constant_read_spans,
         is_static_initializer,
         blocks: Vec::new(),
     })
@@ -229,6 +275,26 @@ pub(crate) fn parse_return_type(prefix: &str) -> Result<LlType, String> {
     ))
 }
 
+pub(crate) fn parse_return_type_text(prefix: &str) -> Result<String, String> {
+    let mut toks = split_top_level_whitespace(prefix);
+    if toks
+        .last()
+        .is_some_and(|tok| tok.starts_with('(') && tok.ends_with(')'))
+    {
+        toks.pop();
+    }
+    for i in (0..toks.len()).rev() {
+        let candidate = toks[i..].join(" ");
+        if parse_type(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "native emitter: could not parse function return type from `{}`",
+        prefix.trim()
+    ))
+}
+
 pub(super) fn parse_params(
     s: &str,
 ) -> Result<(Vec<(String, LlType)>, Vec<Option<LlType>>), String> {
@@ -271,6 +337,24 @@ pub(crate) fn parse_type_prefix(s: &str) -> Result<LlType, String> {
     Err(format!(
         "native emitter: could not parse type prefix from `{s}`"
     ))
+}
+
+/// Extract the clean LLVM type prefix of a typed call argument (stripping parameter attributes
+/// like `noundef`/`align N` and aggregate/vector constant literals like `<float 0.0, ...>`).
+pub(crate) fn parse_typed_value_type_text(s: &str) -> Result<String, String> {
+    let toks = split_top_level_whitespace(s.trim());
+    if toks.len() < 2 {
+        return Err(format!(
+            "linked indirect-call argument has no typed value: {s}"
+        ));
+    }
+    for i in (1..toks.len()).rev() {
+        let candidate = toks[..i].join(" ");
+        if parse_type(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("linked indirect-call argument has no type: {s}"))
 }
 
 pub(super) fn parse_typed_value(s: &str) -> Result<TypedValue, String> {
@@ -694,6 +778,9 @@ pub(super) fn parse_load(s: &str) -> Result<LlLoad, String> {
         result_ty: parse_type(parts[0])?,
         ptr: parse_typed_value(parts[1])?,
         align: parse_memory_alignment(&parts[2..])?,
+        ordered: split_top_level_whitespace(parts[0])
+            .iter()
+            .any(|token| matches!(*token, "volatile" | "atomic")),
     })
 }
 

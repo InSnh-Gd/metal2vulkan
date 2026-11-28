@@ -23,7 +23,6 @@
 //! that value then turned out to be nothing at all. No Metal argument corresponds to either, so
 //! reflection had nothing to report — while the module demanded the binding anyway.
 
-use metal2vulkan::meta::TextureDimension;
 use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{
     DescriptorBindingRange, DescriptorLayout, ResourceKind, ShaderReflection,
@@ -81,6 +80,25 @@ fn bindings_reflection_reports(reflection: &ShaderReflection) -> BTreeSet<(u32, 
     for resource in &reflection.bindings {
         if let Some(location) = &resource.descriptor {
             reported.insert((location.set, location.binding));
+        }
+        if let Some(location) = &resource.comparison_descriptor {
+            reported.insert((location.set, location.binding));
+        }
+    }
+    if let Some(table) = &reflection.argument_resource_tables {
+        for category in &table.categories {
+            reported.insert((2 + category, 0));
+        }
+        for word in &table.null_shapes {
+            match (word >> 8) & 3 {
+                2 => {
+                    reported.insert((2, 1));
+                }
+                3 => {
+                    reported.insert((3, 1));
+                }
+                _ => {}
+            }
         }
     }
     for attachment in &reflection.implicit_imageblock_attachments {
@@ -284,26 +302,20 @@ fn a_placeholder_texture_the_shader_reads_is_reported_as_a_descriptor() {
         &spirv,
         &reflection,
     );
-    let placeholder = reflection
+    let tables = reflection
+        .argument_resource_tables
+        .as_ref()
+        .expect("null registry is reflected");
+    assert_eq!(tables.version, 9);
+    assert_eq!(tables.null_shapes, vec![1]);
+    assert_eq!(tables.categories, vec![0]);
+    assert!(declared.contains(&(2, 0)));
+    let metadata = reflection
         .bindings
         .iter()
-        .find(|resource| resource.kind == ResourceKind::SynthesizedNullTexture)
-        .expect("the placeholder the module reads through is reported");
-    let location = placeholder.descriptor.expect("it consumes a descriptor");
-    assert!(
-        TEXTURE_BINDING_RANGE.contains(location.binding),
-        "a placeholder image belongs in the sampled-texture band, not at {}",
-        location.binding
-    );
-    assert!(
-        declared.contains(&(location.set, location.binding)),
-        "the reported binding is one the module decorates; module declares {declared:?}"
-    );
-    let shape = placeholder
-        .texture_shape
-        .expect("a consumer needs the shape of the image it has to bind");
-    assert_eq!(shape.dimension, TextureDimension::D2);
-    assert!(!shape.arrayed && !shape.writable);
+        .find(|resource| resource.kind == ResourceKind::StageResourceMetadata)
+        .expect("stage remap is reflected");
+    assert_eq!(metadata.declared_size, Some(384));
 }
 
 /// A fragment shader that reads its render target back through the implicit imageblock.

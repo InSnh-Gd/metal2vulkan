@@ -263,6 +263,11 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let src_ty = self.resolve_type(&src.ty)?;
+        let half_lanes = |ty: &LlType| match ty {
+            LlType::Half => Some(1u32),
+            LlType::Vector(elem, n) if **elem == LlType::Half => Some(*n),
+            _ => None,
+        };
         if let (Some(src_lanes), Some(dst_lanes)) = (bfloat_lanes(&src_ty), float_lanes(&dst_ty)) {
             if src_lanes == dst_lanes {
                 let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
@@ -276,6 +281,41 @@ impl Emitter {
                 let result = self.result_id(&name, &dst_ty)?;
                 return self.emit_float_to_bfloat_bits_shaped(
                     src_id,
+                    result,
+                    src_lanes,
+                    instructions,
+                );
+            }
+        }
+        if let (Some(src_lanes), Some(dst_lanes)) = (bfloat_lanes(&src_ty), half_lanes(&dst_ty)) {
+            if src_lanes == dst_lanes {
+                let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
+                let as_f32 = self.bfloat_bits_to_float_shaped_id(src_id, src_lanes, instructions)?;
+                let result_type = self.type_id(&dst_ty)?;
+                let result = self.result_id(&name, &dst_ty)?;
+                instructions.push(Self::inst(
+                    Op::FConvert,
+                    Some(result_type),
+                    Some(result),
+                    vec![Operand::IdRef(as_f32)],
+                ));
+                return Ok(());
+            }
+        }
+        if let (Some(src_lanes), Some(dst_lanes)) = (half_lanes(&src_ty), bfloat_lanes(&dst_ty)) {
+            if src_lanes == dst_lanes {
+                let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
+                let f32_ty = self.type_id(&shaped_type(LlType::Float, src_lanes))?;
+                let as_f32 = self.fresh();
+                instructions.push(Self::inst(
+                    Op::FConvert,
+                    Some(f32_ty),
+                    Some(as_f32),
+                    vec![Operand::IdRef(src_id)],
+                ));
+                let result = self.result_id(&name, &dst_ty)?;
+                return self.emit_float_to_bfloat_bits_shaped(
+                    as_f32,
                     result,
                     src_lanes,
                     instructions,
@@ -317,9 +357,71 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let src_ty = self.resolve_type(&src.ty)?;
+        let resolved_dst = self.resolve_type(&dst_ty)?;
+        if let Some(lanes) = bfloat_lanes(&resolved_dst) {
+            let f32_dst = shaped_type(LlType::Float, lanes);
+            if int_to_float_convert_supported(&src_ty, &f32_dst) {
+                let f32_type = self.type_id(&f32_dst)?;
+                let as_f32 = self.fresh();
+                let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
+                instructions.push(Self::inst(
+                    op,
+                    Some(f32_type),
+                    Some(as_f32),
+                    vec![Operand::IdRef(src_id)],
+                ));
+                let result = self.result_id(&name, &dst_ty)?;
+                return self.emit_float_to_bfloat_bits_shaped(as_f32, result, lanes, instructions);
+            }
+        }
         if !int_to_float_convert_supported(&src_ty, &dst_ty) {
             return Err(format!(
                 "native emitter: integer-to-float conversion needs matching integer-to-float shapes, got {src_ty:?} to {dst_ty:?}"
+            ));
+        }
+        let result_type = self.type_id(&dst_ty)?;
+        let result = self.result_id(&name, &dst_ty)?;
+        let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
+        instructions.push(Self::inst(
+            op,
+            Some(result_type),
+            Some(result),
+            vec![Operand::IdRef(src_id)],
+        ));
+        Ok(())
+    }
+
+    /// The operand-resolved core of `fptoui`/`fptosi`. The destination is resolved before checking
+    /// shapes so LLVM `i1` (which becomes SPIR-V `OpTypeBool`) cannot reach `OpConvertFToU/S`.
+    pub(in crate::native::emitter) fn emit_float_to_int_convert_resolved(
+        &mut self,
+        op: Op,
+        src: TypedValue,
+        dst_ty: LlType,
+        name: String,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let src_ty = self.resolve_type(&src.ty)?;
+        let resolved_dst = self.resolve_type(&dst_ty)?;
+        if let Some(lanes) = bfloat_lanes(&src_ty) {
+            let f32_src = shaped_type(LlType::Float, lanes);
+            if int_to_float_convert_supported(&resolved_dst, &f32_src) {
+                let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
+                let as_f32 = self.bfloat_bits_to_float_shaped_id(src_id, lanes, instructions)?;
+                let result_type = self.type_id(&dst_ty)?;
+                let result = self.result_id(&name, &dst_ty)?;
+                instructions.push(Self::inst(
+                    op,
+                    Some(result_type),
+                    Some(result),
+                    vec![Operand::IdRef(as_f32)],
+                ));
+                return Ok(());
+            }
+        }
+        if !int_to_float_convert_supported(&resolved_dst, &src_ty) {
+            return Err(format!(
+                "native emitter: float-to-integer conversion needs matching float-to-integer shapes, got {src_ty:?} to {resolved_dst:?}"
             ));
         }
         let result_type = self.type_id(&dst_ty)?;

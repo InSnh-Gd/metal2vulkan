@@ -273,6 +273,34 @@ impl Emitter {
             .insert(name.to_string(), base);
     }
 
+    /// Preserve a checked physical-address row across integer byte-offset arithmetic. The `add`
+    /// itself is emitted in the physical address domain, so only the access contract needs carrying
+    /// to the `inttoptr` on the other side of the round trip.
+    pub(in crate::native::emitter) fn extend_bda_integer_bounds(
+        &mut self,
+        name: &str,
+        op: Op,
+        lhs: &TypedValue,
+        rhs: &TypedValue,
+    ) -> Result<(), String> {
+        let bounds = |value: &LlValue| match value {
+            LlValue::Local(local) => self.bda_integer_bounds.get(local).cloned(),
+            _ => None,
+        };
+        let bounds = match (bounds(&lhs.value), bounds(&rhs.value)) {
+            (Some(bounds), None) => bounds,
+            (None, Some(bounds)) if op == Op::IAdd => bounds,
+            (None, None) => return Ok(()),
+            _ => {
+                return Err(format!(
+                    "native emitter: checked buffer address arithmetic {name} has no single base"
+                ))
+            }
+        };
+        self.bda_integer_bounds.insert(name.to_string(), bounds);
+        Ok(())
+    }
+
     pub(in crate::native::emitter) fn define_unmodeled_byte_pointer_value(
         &mut self,
         name: &str,
@@ -341,6 +369,37 @@ impl Emitter {
         ty: &LlType,
     ) -> Result<(u64, u64), String> {
         crate::layout::raw_size_align(ty, &|t| self.resolve_type(t), self.air_data_layout.as_ref())
+    }
+
+    /// Bytes touched by an LLVM load/store of `ty`.
+    ///
+    /// This intentionally differs from [`Self::raw_type_size_align`] for vectors: LLVM rounds a
+    /// vector's *allocation* size up to its ABI alignment for GEP strides, but a `<3 x i32>` load or
+    /// store transfers only 12 bytes, not 16. Struct padding remains part of the stored value, and
+    /// arrays retain their padded element stride, so those two aggregate cases use the allocation
+    /// layout.
+    pub(in crate::native::emitter) fn raw_memory_store_size(
+        &self,
+        ty: &LlType,
+    ) -> Result<u64, String> {
+        match self.resolve_type(ty)? {
+            LlType::Vector(elem, lanes) => {
+                let elem = self.resolve_type(&elem)?;
+                let elem_store_size = self.raw_memory_store_size(&elem)?;
+                elem_store_size
+                    .checked_mul(u64::from(lanes))
+                    .ok_or_else(|| "native emitter: vector store size overflow".to_string())
+            }
+            LlType::Array(elem, len) => {
+                let elem = self.resolve_type(&elem)?;
+                let (elem_size, elem_align) = self.raw_type_size_align(&elem)?;
+                let stride = elem_size.div_ceil(elem_align) * elem_align;
+                stride
+                    .checked_mul(u64::from(len))
+                    .ok_or_else(|| "native emitter: array store size overflow".to_string())
+            }
+            _ => self.raw_type_size_align(ty).map(|(size, _)| size),
+        }
     }
 
     /// Assemble a bitcastable scalar `T` (16/32/64-bit) from a concrete `uchar` (byte) pointer that
@@ -618,6 +677,67 @@ impl Emitter {
             *word = id;
         }
         Ok((words[0], words[1]))
+    }
+
+    fn emit_direct_buffer_range_words(
+        &mut self,
+        param_index: u32,
+        field: crate::emit_sidecar::BufferRangeField,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(Word, Word), String> {
+        let uint_ty = self.type_id(&LlType::Int(32))?;
+        let zero = self.const_uint(0)?;
+        let mut words = [0; 2];
+        for (component, word) in words.iter_mut().enumerate() {
+            let id = self.fresh();
+            instructions.push(Self::inst(
+                Op::CopyObject,
+                Some(uint_ty),
+                Some(id),
+                vec![Operand::IdRef(zero)],
+            ));
+            self.emit_sidecar
+                .buffer_range_words
+                .push(crate::emit_sidecar::BufferRangeWord {
+                    id,
+                    param_index,
+                    field,
+                    component: component as u32,
+                });
+            *word = id;
+        }
+        Ok((words[0], words[1]))
+    }
+
+    /// Materialize the v2 address-table row's remaining length and access mask as marker words.
+    /// Interface construction replaces each marker with a load from the companion table rows.
+    pub(in crate::native::emitter) fn emit_direct_buffer_bounds_payload(
+        &mut self,
+        name: &str,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(Word, Word), String> {
+        let param_index = self
+            .direct_param_indices
+            .get(name)
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "native emitter: direct buffer bounds source {name} is not an entry parameter"
+                )
+            })?;
+        let (length_low, length_high) = self.emit_direct_buffer_range_words(
+            param_index,
+            crate::emit_sidecar::BufferRangeField::Length,
+            instructions,
+        )?;
+        let length = self.combine_pointer_payload_words(length_low, length_high, instructions)?;
+        let (access_low, access_high) = self.emit_direct_buffer_range_words(
+            param_index,
+            crate::emit_sidecar::BufferRangeField::Access,
+            instructions,
+        )?;
+        let access = self.combine_pointer_payload_words(access_low, access_high, instructions)?;
+        Ok((length, access))
     }
 
     pub(in crate::native::emitter) fn raw_struct_member(

@@ -79,35 +79,35 @@ fn bda_forward_address_values(
             TirOpcode::GetElementPtr => inst
                 .gep()
                 .as_ref()
-                .is_some_and(|gep| matches!(gep.base.ty, LlType::Ptr(1))),
+                .is_some_and(|gep| matches!(gep.base.ty, LlType::Ptr(1 | 2))),
             TirOpcode::Bitcast => inst.bitcast().is_some_and(|(_, destination)| {
                 matches!(
                     crate::native::parse::parse_type(destination),
-                    Ok(LlType::Ptr(1))
+                    Ok(LlType::Ptr(1 | 2))
                 )
             }),
             TirOpcode::Phi => inst
                 .phi_incoming()
                 .as_ref()
-                .is_some_and(|(ty, _)| matches!(ty, LlType::Ptr(1))),
+                .is_some_and(|(ty, _)| matches!(ty, LlType::Ptr(1 | 2))),
             TirOpcode::Select => {
                 inst.select_arms()
                     .as_deref()
                     .is_some_and(|(true_value, false_value)| {
-                        matches!(true_value.ty, LlType::Ptr(1))
-                            && matches!(false_value.ty, LlType::Ptr(1))
+                        matches!(true_value.ty, LlType::Ptr(1 | 2))
+                            && matches!(false_value.ty, LlType::Ptr(1 | 2))
                     })
             }
             TirOpcode::Freeze | TirOpcode::Metal2VulkanInlineParameter => inst
                 .operands
                 .first()
                 .and_then(TirOperand::as_typed_value)
-                .is_some_and(|value| matches!(value.ty, LlType::Ptr(1))),
+                .is_some_and(|value| matches!(value.ty, LlType::Ptr(1 | 2))),
             TirOpcode::Load => inst
                 .load()
                 .as_deref()
-                .is_some_and(|load| matches!(load.result_ty, LlType::Ptr(1))),
-            _ => matches!(inst.result_ty, Some(LlType::Ptr(1))),
+                .is_some_and(|load| matches!(load.result_ty, LlType::Ptr(1 | 2))),
+            _ => matches!(inst.result_ty, Some(LlType::Ptr(1 | 2))),
         };
         if !result_is_device_pointer {
             continue;
@@ -157,13 +157,19 @@ fn bda_forward_address_values(
         );
     }
 
+    let grounded_seeds = seeds
+        .iter()
+        .filter(|name| !opaque.contains(*name))
+        .cloned()
+        .collect::<HashSet<_>>();
+
     // Greatest fixed point: retain cyclic state only when every concrete dependency remains inside
     // the address-domain graph. Then require a least-fixed-point path to a real address/zero/undef
     // anchor, excluding an ungrounded phi cycle.
     let mut valid = nodes
         .iter()
         .filter_map(|(name, node)| node.supported.then_some(name.clone()))
-        .chain(seeds.iter().cloned())
+        .chain(grounded_seeds.iter().cloned())
         .collect::<HashSet<_>>();
     loop {
         let rejected = nodes
@@ -184,7 +190,7 @@ fn bda_forward_address_values(
             valid.remove(&name);
         }
     }
-    let mut anchored = seeds.clone();
+    let mut anchored = grounded_seeds;
     loop {
         let additions = nodes
             .iter()
@@ -213,26 +219,37 @@ fn is_air_texture_operation(callee: &str) -> bool {
         || callee.starts_with("air.sample_depth")
         || callee.starts_with("air.sample_compare_depth")
         || callee.starts_with("air.gather_texture")
+        || callee.starts_with("air.gather_compare_depth")
         || callee.starts_with("air.gather_depth")
         || callee.starts_with("air.read_texture")
         || callee.starts_with("air.read_depth")
         || callee.starts_with("air.write_texture")
         || callee.starts_with("air.write_imageblock_slice_to_texture")
-        || callee.starts_with("air.atomic_fetch_max_explicit_texture_")
+        || crate::air_intrinsics::is_texture_atomic_intrinsic(callee)
         || callee.starts_with("air.get_width_texture")
         || callee.starts_with("air.get_height_texture")
         || callee.starts_with("air.get_depth_texture")
         || callee.starts_with("air.get_array_size_texture")
+        || callee.starts_with("air.get_array_size_depth")
         || callee.starts_with("air.get_width_depth")
         || callee.starts_with("air.get_height_depth")
         || callee.starts_with("air.get_depth_depth")
         || callee.starts_with("air.get_num_mip_levels_texture")
         || callee.starts_with("air.get_num_mip_levels_depth")
         || callee.starts_with("air.get_num_samples_texture")
+        || callee.starts_with("air.get_num_samples_depth")
         || callee.starts_with("air.calculate_unclamped_lod_texture")
         || callee.starts_with("air.calculate_clamped_lod_texture")
-        || callee.starts_with("air.is_null_texture")
+        || crate::air_intrinsics::is_null_texture_intrinsic(callee)
         || callee.starts_with("air.fence_texture")
+}
+
+fn is_air_sampler_operand(callee: &str, index: usize) -> bool {
+    index == 1
+        && (callee.starts_with("air.sample_")
+            || callee.starts_with("air.gather_")
+            || callee.starts_with("air.calculate_clamped_lod_texture")
+            || callee.starts_with("air.calculate_unclamped_lod_texture"))
 }
 
 pub(in crate::native) fn opaque_resource_pointer_values_by_function(
@@ -243,30 +260,59 @@ pub(in crate::native) fn opaque_resource_pointer_values_by_function(
         .iter()
         .map(|function| (function.name.as_str(), function))
         .collect::<HashMap<_, _>>();
-    let mut opaque_params = HashSet::<(String, usize)>::new();
+    let mut opaque_by_function = ir
+        .functions
+        .iter()
+        .map(|function| (function.name.clone(), HashSet::new()))
+        .collect::<HashMap<String, HashSet<String>>>();
+    let returns = ir
+        .functions
+        .iter()
+        .map(|function| {
+            let values = function
+                .blocks
+                .iter()
+                .filter_map(|block| block.typed.as_ref())
+                .filter_map(|typed| match &typed.terminator {
+                    TirTerminator::Ret(Some(value)) => {
+                        Some(value.strip_prefix('%').unwrap_or(value).to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (function.name.clone(), values)
+        })
+        .collect::<HashMap<_, _>>();
 
+    // Seed from the actual AIR texture consumers. Everything below is a bidirectional fixed point
+    // over the typed pointer graph and user-call edges, so helper parameters and returns carry the
+    // same opaque-resource identity as a direct load in the entry body.
     for function in &ir.functions {
-        let params = function
-            .params
-            .iter()
-            .enumerate()
-            .map(|(index, (name, _))| (name.as_str(), index))
-            .collect::<HashMap<_, _>>();
         for instruction in function.carrier_insts() {
             let Some(call) = instruction.call().as_deref() else {
                 continue;
             };
-            if !is_air_texture_operation(&call.callee) {
+            if !is_air_texture_operation(&call.callee)
+                && !crate::air_intrinsics::is_interpolate_at_intrinsic(&call.callee)
+            {
                 continue;
             }
-            for argument in &call.args {
+            for (argument_index, argument) in call.args.iter().enumerate() {
                 let LlValue::Local(name) = &argument.value else {
                     continue;
                 };
-                if matches!(argument.ty, LlType::Ptr(1)) {
-                    if let Some(index) = params.get(name.as_str()) {
-                        opaque_params.insert((function.name.clone(), *index));
-                    }
+                let is_interp_handle = argument_index == 0
+                    && crate::air_intrinsics::is_interpolate_at_intrinsic(&call.callee)
+                    && matches!(argument.ty, LlType::Ptr(_));
+                if is_interp_handle
+                    || matches!(argument.ty, LlType::Ptr(1))
+                    || (matches!(argument.ty, LlType::Ptr(2))
+                        && is_air_sampler_operand(&call.callee, argument_index))
+                {
+                    opaque_by_function
+                        .get_mut(&function.name)
+                        .expect("function seeded above")
+                        .insert(name.clone());
                 }
             }
         }
@@ -276,86 +322,126 @@ pub(in crate::native) fn opaque_resource_pointer_values_by_function(
     while changed {
         changed = false;
         for function in &ir.functions {
-            let params = function
-                .params
-                .iter()
-                .enumerate()
-                .map(|(index, (name, _))| (name.as_str(), index))
-                .collect::<HashMap<_, _>>();
-            for instruction in function.carrier_insts() {
-                let Some(call) = instruction.call().as_deref() else {
-                    continue;
-                };
-                if !functions.contains_key(call.callee.as_str()) {
-                    continue;
-                }
-                for (callee_index, argument) in call.args.iter().enumerate() {
-                    if !opaque_params.contains(&(call.callee.clone(), callee_index)) {
-                        continue;
-                    }
-                    let LlValue::Local(name) = &argument.value else {
-                        continue;
-                    };
-                    if let Some(caller_index) = params.get(name.as_str()) {
-                        changed |= opaque_params.insert((function.name.clone(), *caller_index));
-                    }
-                }
-            }
-        }
-    }
-
-    ir.functions
-        .iter()
-        .map(|function| {
-            let mut opaque = HashSet::new();
-            for instruction in function.carrier_insts() {
-                let Some(call) = instruction.call().as_deref() else {
-                    continue;
-                };
-                for (index, argument) in call.args.iter().enumerate() {
-                    let direct_texture = is_air_texture_operation(&call.callee)
-                        && matches!(argument.ty, LlType::Ptr(1));
-                    let helper_texture = opaque_params.contains(&(call.callee.clone(), index));
-                    if direct_texture || helper_texture {
-                        if let LlValue::Local(name) = &argument.value {
-                            opaque.insert(name.clone());
-                        }
-                    }
-                }
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
+            loop {
+                let current = opaque_by_function
+                    .get(&function.name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut updates = Vec::new();
                 for instruction in function.carrier_insts() {
                     let Some(result) = instruction.result.as_ref() else {
                         continue;
                     };
-                    if !matches!(instruction.result_ty, Some(LlType::Ptr(1)))
+                    // Selects can retain the source's default addrspace(0) result while both typed
+                    // operands are opaque addrspace(1|2) resource pointers. This graph only grows
+                    // from actual AIR texture consumers, so admitting any pointer result here cannot
+                    // seed an unrelated pointer on its own.
+                    if !matches!(instruction.result_ty, Some(LlType::Ptr(_)))
                         || !matches!(
                             instruction.opcode.as_str(),
-                            "bitcast" | "freeze" | "phi" | "select"
+                            "bitcast"
+                                | "freeze"
+                                | "phi"
+                                | "select"
+                                | "metal2vulkan.inline_parameter"
                         )
                     {
                         continue;
                     }
                     let mut operands = Vec::new();
                     instruction.visit_uses(|name| operands.push(name.to_owned()));
-                    if opaque.contains(result) {
-                        for operand in operands {
-                            changed |= opaque.insert(operand);
-                        }
-                    } else if operands.iter().any(|operand| opaque.contains(operand)) {
-                        changed |= opaque.insert(result.clone());
+                    if current.contains(result) {
+                        updates.extend(operands.into_iter().filter(|name| !current.contains(name)));
+                    } else if operands.iter().any(|operand| current.contains(operand)) {
+                        updates.push(result.clone());
                     }
                 }
+                let set = opaque_by_function
+                    .get_mut(&function.name)
+                    .expect("function seeded above");
+                let added = updates
+                    .into_iter()
+                    .filter(|name| set.insert(name.clone()))
+                    .count();
+                changed |= added != 0;
+                if added == 0 {
+                    break;
+                }
             }
-            (function.name.clone(), opaque)
-        })
-        .collect()
+
+            for instruction in function.carrier_insts() {
+                let Some(call) = instruction.call().as_deref() else {
+                    continue;
+                };
+                let Some(callee) = functions.get(call.callee.as_str()) else {
+                    continue;
+                };
+                let caller_values = opaque_by_function
+                    .get(&function.name)
+                    .cloned()
+                    .unwrap_or_default();
+                let callee_values = opaque_by_function
+                    .get(&call.callee)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut caller_updates = Vec::new();
+                let mut callee_updates = Vec::new();
+                for (callee_index, argument) in call.args.iter().enumerate() {
+                    let LlValue::Local(caller_value) = &argument.value else {
+                        continue;
+                    };
+                    let Some((callee_param, _)) = callee.params.get(callee_index) else {
+                        continue;
+                    };
+                    if callee_values.contains(callee_param) && !caller_values.contains(caller_value)
+                    {
+                        caller_updates.push(caller_value.clone());
+                    }
+                    if caller_values.contains(caller_value) && !callee_values.contains(callee_param)
+                    {
+                        callee_updates.push(callee_param.clone());
+                    }
+                }
+                let returned = returns.get(&call.callee).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(result) = instruction.result.as_ref() {
+                    if caller_values.contains(result) {
+                        callee_updates.extend(
+                            returned
+                                .iter()
+                                .filter(|value| !callee_values.contains(*value))
+                                .cloned(),
+                        );
+                    }
+                    if returned.iter().any(|value| callee_values.contains(value)) {
+                        caller_updates.push(result.clone());
+                    }
+                }
+                let caller_set = opaque_by_function
+                    .get_mut(&function.name)
+                    .expect("function seeded above");
+                changed |= caller_updates
+                    .into_iter()
+                    .filter(|name| caller_set.insert(name.clone()))
+                    .count()
+                    != 0;
+                let callee_set = opaque_by_function
+                    .get_mut(&call.callee)
+                    .expect("callee comes from ir.functions");
+                changed |= callee_updates
+                    .into_iter()
+                    .filter(|name| callee_set.insert(name.clone()))
+                    .count()
+                    != 0;
+            }
+        }
+    }
+    opaque_by_function
 }
 
 impl Emitter {
     pub(super) fn emit_function(&mut self, f: &LlFunction) -> Result<(), String> {
+        self.current_function = f.name.clone();
+        self.started_functions.insert(f.name.clone());
         self.values.clear();
         self.fast_float_products.clear();
         self.fast_contract_adds.clear();
@@ -385,6 +471,9 @@ impl Emitter {
         self.vector_word_roots.clear();
         self.vector_word_pointers.clear();
         self.local_pointer_fields.clear();
+        self.bda_local_field_bounds.clear();
+        self.bda_local_bounds_roots.clear();
+        self.bda_local_variables.clear();
         self.pointer_forward_values.clear();
         self.raw_memcpy_shadows.clear();
         self.dynamic_pointer_tables.clear();
@@ -402,6 +491,8 @@ impl Emitter {
             .collect();
         self.pointer_nullness.clear();
         self.bda_inttoptr_sources.clear();
+        self.bda_integer_bounds.clear();
+        self.bda_integer_arithmetic.clear();
         self.opaque_resource_payload_loads.clear();
         self.bda_forward_sources.clear();
         self.bda_address_loads.clear();
@@ -415,6 +506,7 @@ impl Emitter {
             .cloned()
             .unwrap_or_default();
         self.pointer_payload_words.clear();
+        self.atomic_pointer_guards.clear();
         self.pointer_payload_values.clear();
         self.pointer_phi_values.clear();
         self.pointer_phi_incoming_values.clear();
@@ -480,6 +572,8 @@ impl Emitter {
         };
         let mut body_blocks =
             crate::native::tir::prune_literal_branch_dead_blocks(switch_ready_blocks);
+        crate::native::constant_reads::hoist(&self.ir, f, &mut body_blocks);
+        crate::native::guarded_reads::reconverge(&self.ir, f, &mut body_blocks);
         body_blocks = crate::native::tir::prune_unused_geps(body_blocks);
         let buffer_params = f
             .params
@@ -618,12 +712,12 @@ impl Emitter {
                     let is_null = self.const_bool(false)?;
                     self.record_pointer_nullness(name.clone(), is_null);
                 }
-                let concrete_workgroup_raw_param = addrspace == 3
+                let concrete_workgroup_raw_param = matches!(addrspace, 3 | 6 | 7)
                     && self
                         .concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)
                         .is_some();
                 if self.is_raw_buffer_param(name) {
-                    let pointee = if addrspace == 3 {
+                    let pointee = if matches!(addrspace, 3 | 6 | 7) {
                         self.concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)
                             .unwrap_or_else(raw_workgroup_array_type)
                     } else {
@@ -655,10 +749,18 @@ impl Emitter {
                         .cloned()
                         .unwrap_or_else(|| name.clone());
                     if self.bda_device_pointers
-                        && addrspace == 1
+                        && (addrspace == 1
+                            || (addrspace == 2
+                                && self
+                                    .large_buffer_roots
+                                    .contains(&(f.name.clone(), name.clone()))))
                         && !self.ir.entry_functions.contains(&f.name)
                     {
                         raw.device_addr_base = Some(id);
+                        raw.trusted_ro_bda = self
+                            .ir
+                            .trusted_ro_bda_params
+                            .contains(&(f.name.clone(), name.clone()));
                         self.used_device_address = true;
                         self.pointer_storage
                             .insert(name.clone(), StorageClass::PhysicalStorageBuffer);
@@ -1043,6 +1145,23 @@ impl Emitter {
                     self.loop_merges.clear();
                 }
                 self.switch_merges = infer_switch_merges_bounded(&body_blocks);
+                if crate::native::cfg::has_unmerged_switch(&body_blocks, &self.switch_merges) {
+                    body_blocks = crate::native::cfg::lower_unmerged_switches(
+                        &body_blocks,
+                        &self.switch_merges,
+                    );
+                    if body_blocks.len() > crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS
+                        || !crate::native::cfg::loop_forest_is_empty(&body_blocks)
+                    {
+                        self.branch_merges_by_header =
+                            infer_bounded_branch_merges_by_header(&body_blocks);
+                        self.branch_merges.clear();
+                    } else {
+                        self.branch_merges = infer_branch_merges(&body_blocks);
+                        self.branch_merges_by_header.clear();
+                    }
+                    self.switch_merges = infer_switch_merges_bounded(&body_blocks);
+                }
             } else if body_blocks.len() > crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS {
                 // The ordinary and construct-tree planners have both rejected this large CFG. Building
                 // heuristic branch/loop transitive-closure maps here can exceed the memory budget before
@@ -1081,6 +1200,23 @@ impl Emitter {
                     self.branch_merges.clear();
                     self.loop_merges.clear();
                     self.switch_merges = infer_switch_merges_bounded(&body_blocks);
+                if crate::native::cfg::has_unmerged_switch(&body_blocks, &self.switch_merges) {
+                    body_blocks = crate::native::cfg::lower_unmerged_switches(
+                        &body_blocks,
+                        &self.switch_merges,
+                    );
+                    if body_blocks.len() > crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS
+                        || !crate::native::cfg::loop_forest_is_empty(&body_blocks)
+                    {
+                        self.branch_merges_by_header =
+                            infer_bounded_branch_merges_by_header(&body_blocks);
+                        self.branch_merges.clear();
+                    } else {
+                        self.branch_merges = infer_branch_merges(&body_blocks);
+                        self.branch_merges_by_header.clear();
+                    }
+                    self.switch_merges = infer_switch_merges_bounded(&body_blocks);
+                }
                 }
             } else {
                 self.branch_merges = infer_branch_merges(&body_blocks);
@@ -1305,9 +1441,10 @@ impl Emitter {
                             TirOpcode::Bitcast
                                 | TirOpcode::AddrSpaceCast
                                 | TirOpcode::Freeze
+                                | TirOpcode::PtrToInt
                                 | TirOpcode::Metal2VulkanInlineParameter
                         )
-                        && matches!(inst.result_ty, Some(LlType::Ptr(1)))
+                        && matches!(inst.result_ty, Some(LlType::Ptr(1..=2) | LlType::Int(64)))
                     {
                         if let (Some(result), Some(source)) = (
                             inst.result.as_ref(),
@@ -1318,9 +1455,29 @@ impl Emitter {
                             self.bda_forward_sources.insert(result.clone(), source);
                         }
                     }
+                    if self.large_buffer_addressing
+                        && matches!(inst.result_ty, Some(LlType::Int(64)))
+                        && matches!(inst.opcode.as_str(), "add" | "sub")
+                    {
+                        if let (Some(result), [lhs, rhs]) =
+                            (inst.result.as_ref(), inst.operands.as_slice())
+                        {
+                            if let (Some(lhs), Some(rhs)) =
+                                (lhs.as_typed_value(), rhs.as_typed_value())
+                            {
+                                let op = if inst.opcode == "sub" {
+                                    Op::ISub
+                                } else {
+                                    Op::IAdd
+                                };
+                                self.bda_integer_arithmetic
+                                    .insert(result.clone(), (op, lhs, rhs));
+                            }
+                        }
+                    }
                     if self.bda_device_pointers
                         && inst.opcode == TirOpcode::Load
-                        && matches!(inst.result_ty, Some(LlType::Ptr(1)))
+                        && matches!(inst.result_ty, Some(LlType::Ptr(1 | 2)))
                     {
                         if let Some(result) = inst.result.as_ref() {
                             self.bda_address_loads.insert(result.clone());
@@ -1340,7 +1497,7 @@ impl Emitter {
                         }
                     }
                     if let Some(result) = &inst.result {
-                        if matches!(inst.result_ty, Some(LlType::Ptr(_))) {
+                        if matches!(inst.result_ty, Some(LlType::Ptr(_) | LlType::Int(64))) {
                             if let Some((true_value, false_value)) = inst.select_arms().as_deref() {
                                 self.forward_pointer_selects.insert(
                                     result.clone(),
@@ -1387,9 +1544,29 @@ impl Emitter {
             }
         }
         if self.bda_device_pointers {
+            let entry_function = self.ir.entry_functions.contains(&f.name);
+            let constant_buffer_params: HashSet<&str> = f
+                .params
+                .iter()
+                .filter_map(|(name, ty)| matches!(ty, LlType::Ptr(2)).then_some(name.as_str()))
+                .collect();
             let seeds = self
                 .raw_buffer_params
                 .iter()
+                .filter(|name| {
+                    if entry_function {
+                        !constant_buffer_params.contains(name.as_str())
+                            && (self.data_buffer_params.contains(*name)
+                                || self
+                                    .ir
+                                    .metadata_fc_buffer_locations
+                                    .contains_key(&(f.name.clone(), (*name).clone())))
+                    } else {
+                        self.raw_offsets
+                            .get(*name)
+                            .is_some_and(|raw| raw.device_addr_base.is_some())
+                    }
+                })
                 .cloned()
                 .chain(self.bda_inttoptr_sources.keys().cloned())
                 .chain(self.bda_direct_addresses.keys().cloned())
@@ -1491,13 +1668,46 @@ impl Emitter {
                 // same input. Order by the entry parameter ordinal instead: it is stable, and it is
                 // the order a reader expects the prologue to be in.
                 direct_buffers.sort_unstable();
-                for (_, name) in direct_buffers {
+                for (param_index, name) in direct_buffers {
                     let (low, high) =
                         self.emit_direct_buffer_address_payload(&name, &mut instructions)?;
                     let address =
                         self.combine_pointer_payload_words(low, high, &mut instructions)?;
                     self.pointer_payload_words.insert(name.clone(), (low, high));
-                    self.bda_direct_addresses.insert(name, address);
+                    self.bda_direct_addresses.insert(name.clone(), address);
+                    if f.params
+                        .get(param_index as usize)
+                        .is_some_and(|(_, ty)| matches!(ty, LlType::Ptr(2)))
+                    {
+                        self.emit_sidecar.readonly_uniform_addresses.push(
+                            crate::emit_sidecar::UniformValueFact {
+                                function: func_id,
+                                value: address,
+                            },
+                        );
+                    }
+                    if self.large_buffer_addressing
+                        && self
+                            .large_buffer_roots
+                            .contains(&(f.name.clone(), name.clone()))
+                    {
+                        let (length, access) =
+                            self.emit_direct_buffer_bounds_payload(&name, &mut instructions)?;
+                        let raw = self.raw_offsets.get_mut(&name).ok_or_else(|| {
+                            format!(
+                                "native emitter: direct buffer {name} has no raw offset for \
+                                 large-buffer device addressing"
+                            )
+                        })?;
+                        raw.device_addr_base = Some(address);
+                        raw.table_bounds = Some(RawBufferBounds {
+                            address,
+                            length,
+                            access,
+                            when: None,
+                        });
+                        self.used_device_address = true;
+                    }
                 }
             }
             let tir_block = &tir.blocks[block_idx];
@@ -1527,6 +1737,11 @@ impl Emitter {
         // predecessor, even when the phi's destination block is visited first. Attach the explicitly
         // owned instructions now that every block exists; this is construction, not a module scan or a
         // dominance-based relocation guess.
+        if let Some(entry) = blocks.first_mut() {
+            entry
+                .instructions
+                .splice(0..0, self.bda_local_variables.drain(..));
+        }
         self.attach_phi_edge_instructions(&mut blocks)?;
         let inline_parameter_substitutions = self
             .inline_parameter_substitutions
@@ -1642,6 +1857,146 @@ impl Emitter {
                 .iter()
                 .filter_map(|name| self.values.get(name).map(|(id, _)| *id)),
         );
+        for name in &self.opaque_resource_pointers {
+            if let (Some((id, _)), Some((low, high))) =
+                (self.values.get(name), self.pointer_payload_words.get(name))
+            {
+                self.emit_sidecar.opaque_resource_payloads.push(
+                    crate::emit_sidecar::OpaqueResourcePayload {
+                        id: *id,
+                        low: *low,
+                        high: *high,
+                    },
+                );
+            }
+        }
+        self.record_opaque_resource_merges(&tir)?;
+        // Merge facts are recorded from the final typed body, after the first inline-parameter
+        // substitution has already rewritten the emitted instructions and older sidecar facts.
+        // Inline parameters that survive in an opaque merge arm therefore still carry their
+        // deferred placeholder ids here; apply the same caller substitution to the newly recorded
+        // facts so helper parameter/return provenance reaches the graph pass as caller values.
+        self.emit_sidecar.remap_ids(&inline_parameter_substitutions);
+        Ok(())
+    }
+
+    /// Preserve the typed select/phi structure for opaque resource values. The logical pointer
+    /// placeholder is a valid value for the ordinary emitter but carries no descriptor identity;
+    /// the graph pass uses this fact to propagate the two token words through the same control flow.
+    fn record_opaque_resource_merges(
+        &mut self,
+        tir: &crate::native::tir::TirFunction,
+    ) -> Result<(), String> {
+        let mut facts = Vec::new();
+        let mut zero_payload_recorded = false;
+        let merge_payload_id = |value: &LlValue,
+                                emitter: &mut Self,
+                                zero_payload_recorded: &mut bool|
+         -> Result<Option<Word>, String> {
+            match value {
+                LlValue::Local(name) => Ok(emitter.values.get(name).map(|(id, _)| *id)),
+                LlValue::Zero | LlValue::Undef => {
+                    let zero = emitter.const_uint(0)?;
+                    if !*zero_payload_recorded {
+                        emitter.emit_sidecar.opaque_resource_payloads.push(
+                            crate::emit_sidecar::OpaqueResourcePayload {
+                                id: zero,
+                                low: zero,
+                                high: zero,
+                            },
+                        );
+                        *zero_payload_recorded = true;
+                    }
+                    Ok(Some(zero))
+                }
+                _ => Ok(None),
+            }
+        };
+        let merge_condition_id =
+            |value: &LlValue, emitter: &mut Self| -> Result<Option<Word>, String> {
+                match value {
+                    LlValue::Local(name) => Ok(emitter.values.get(name).map(|(id, _)| *id)),
+                    LlValue::Zero | LlValue::Undef => Ok(Some(emitter.const_bool(false)?)),
+                    LlValue::Bool(value) => Ok(Some(emitter.const_bool(*value)?)),
+                    LlValue::Int(value @ 0..=1) => Ok(Some(emitter.const_bool(*value == 1)?)),
+                    _ => Ok(None),
+                }
+            };
+
+        for block in &tir.blocks {
+            let block_id = self.label_id(&block.label)?;
+            for inst in &block.insts {
+                let Some(result_name) = inst.result.as_ref() else {
+                    continue;
+                };
+                // `TirInst::result_ty` can retain the select's addrspace(0) result while both typed
+                // arms carry the actual addrspace(1|2) resource pointers. The opaque set was derived
+                // from the original typed AIR definitions, so it is the authoritative provenance
+                // gate here.
+                if !self.opaque_resource_pointers.contains(result_name) {
+                    continue;
+                }
+                let Some(result) = self.values.get(result_name).map(|(id, _)| *id) else {
+                    continue;
+                };
+                let kind = match inst.opcode {
+                    TirOpcode::Select => {
+                        let Some(condition) =
+                            inst.operands.first().and_then(TirOperand::as_typed_value)
+                        else {
+                            continue;
+                        };
+                        let Some((true_value, false_value)) = inst.select_arms().as_deref() else {
+                            continue;
+                        };
+                        let Some(condition) = merge_condition_id(&condition.value, self)? else {
+                            continue;
+                        };
+                        let Some(true_value) =
+                            merge_payload_id(&true_value.value, self, &mut zero_payload_recorded)?
+                        else {
+                            continue;
+                        };
+                        let Some(false_value) =
+                            merge_payload_id(&false_value.value, self, &mut zero_payload_recorded)?
+                        else {
+                            continue;
+                        };
+                        crate::emit_sidecar::OpaqueResourceMergeKind::Select {
+                            condition,
+                            true_value,
+                            false_value,
+                        }
+                    }
+                    TirOpcode::Phi => {
+                        let Some((_, incoming)) = inst.phi_incoming().as_ref() else {
+                            continue;
+                        };
+                        let mut values = Vec::with_capacity(incoming.len());
+                        for (value, label) in incoming {
+                            let Some(value) =
+                                merge_payload_id(value, self, &mut zero_payload_recorded)?
+                            else {
+                                values.clear();
+                                break;
+                            };
+                            values.push((value, self.label_id(label)?));
+                        }
+                        if values.is_empty() {
+                            continue;
+                        }
+                        crate::emit_sidecar::OpaqueResourceMergeKind::Phi { incoming: values }
+                    }
+                    _ => continue,
+                };
+                facts.push(crate::emit_sidecar::OpaqueResourceMerge {
+                    result,
+                    block: block_id,
+                    kind,
+                });
+            }
+        }
+        self.emit_sidecar.opaque_resource_merges.extend(facts);
         Ok(())
     }
 
@@ -1974,6 +2329,10 @@ impl Emitter {
                 source_exit_labels.insert(source_label_id, exit_label);
             }
 
+            let segment_labels: HashSet<Word> = segments
+                .iter()
+                .filter_map(|block| block.label.as_ref().and_then(|label| label.result_id))
+                .collect();
             let loop_claims = segments
                 .iter()
                 .enumerate()
@@ -1982,7 +2341,13 @@ impl Emitter {
                         .instructions
                         .iter()
                         .enumerate()
-                        .filter(|(_, instruction)| instruction.class.opcode == Op::LoopMerge)
+                        .filter(|(_, instruction)| {
+                            instruction.class.opcode == Op::LoopMerge
+                                && !matches!(
+                                    instruction.operands.first(),
+                                    Some(Operand::IdRef(target)) if segment_labels.contains(target)
+                                )
+                        })
                         .map(move |(instruction_index, _)| (block_index, instruction_index))
                 })
                 .collect::<Vec<_>>();
@@ -2482,7 +2847,9 @@ impl Emitter {
                     if !global_names.contains(name.as_str()) {
                         continue;
                     }
-                    if call.callee.ends_with(".i32") {
+                    if call.callee.ends_with(".i32")
+                        || crate::air_intrinsics::is_float_cas_atomic_intrinsic(&call.callee)
+                    {
                         int_atomic.insert(name.clone());
                     } else if call.callee.ends_with(".f32") {
                         float_atomic.insert(name.clone());
@@ -2490,9 +2857,70 @@ impl Emitter {
                 }
             }
         }
+        // Any Workgroup float global touched (directly or through GEP/bitcast aliases) by a float
+        // CAS atomic must be retyped to i32 even if add/sub.f32 also targets it (add/sub fall back
+        // to CAS on the i32 word cleanly).
+        let mut float_cas_globals = HashSet::new();
+        for function in functions {
+            let mut global_aliases: HashMap<String, String> = HashMap::new();
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for inst in function.carrier_insts() {
+                    let Some(res) = inst.result.as_deref() else {
+                        continue;
+                    };
+                    if global_aliases.contains_key(res) {
+                        continue;
+                    }
+                    let origin = if let Some((_, base)) = inst.identity_ptr_bitcast() {
+                        global_aliases.get(base).cloned()
+                    } else if let Some(gep) = inst.gep() {
+                        match &gep.base.value {
+                            LlValue::Global(name) if global_names.contains(name.as_str()) => {
+                                Some(name.clone())
+                            }
+                            LlValue::Local(base) => global_aliases.get(base).cloned(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(root) = origin {
+                        global_aliases.insert(res.to_string(), root);
+                        changed = true;
+                    }
+                }
+            }
+            for block in &function.blocks {
+                let Some(carrier) = &block.typed else {
+                    continue;
+                };
+                for inst in &carrier.insts {
+                    if !matches!(inst.opcode.as_str(), "call" | "tail") {
+                        continue;
+                    }
+                    let Some(call) = &inst.call() else { continue };
+                    if !crate::air_intrinsics::is_float_cas_atomic_intrinsic(&call.callee) {
+                        continue;
+                    }
+                    let root = match call.args.first().map(|a| &a.value) {
+                        Some(LlValue::Global(name)) if global_names.contains(name.as_str()) => {
+                            Some(name.clone())
+                        }
+                        Some(LlValue::Local(local)) => global_aliases.get(local).cloned(),
+                        _ => None,
+                    };
+                    if let Some(name) = root {
+                        int_atomic.insert(name.clone());
+                        float_cas_globals.insert(name);
+                    }
+                }
+            }
+        }
         int_atomic
             .into_iter()
-            .filter(|name| !float_atomic.contains(name))
+            .filter(|name| float_cas_globals.contains(name) || !float_atomic.contains(name))
             .collect()
     }
 
@@ -2506,11 +2934,22 @@ impl Emitter {
     /// (`emit_function` clears `pointer_pointees` and reseeds globals) so both agree.
     pub(super) fn global_declared_pointee(&mut self, global: &LlGlobal) -> Result<LlType, String> {
         let ty = self.resolve_type(&global.ty)?;
-        if global.addrspace == 3
-            && ty == LlType::Float
-            && self.int_atomic_reinterpret_globals.contains(&global.name)
-        {
-            return Ok(LlType::Int(32));
+        if global.addrspace == 3 && self.int_atomic_reinterpret_globals.contains(&global.name) {
+            match &ty {
+                LlType::Float => return Ok(LlType::Int(32)),
+                LlType::Struct(fields)
+                    if fields.len() == 1
+                        && self.resolve_type(&fields[0]).ok() == Some(LlType::Float) =>
+                {
+                    return Ok(LlType::Struct(vec![LlType::Int(32)]));
+                }
+                LlType::Array(elem, count)
+                    if self.resolve_type(elem).ok() == Some(LlType::Float) =>
+                {
+                    return Ok(LlType::Array(Box::new(LlType::Int(32)), *count));
+                }
+                _ => {}
+            }
         }
         // A constant table accessed through a GEP whose source type is NOT the declared type (a
         // reinterpret view — e.g. a packed byte-table struct addressed as `[16 x [32 x i8]]` with a
@@ -2952,12 +3391,16 @@ impl Emitter {
                 .contains(&(func.to_string(), name.to_string()))
             {
                 if self.bda_device_pointers
-                    && *addrspace == 1
+                    && (*addrspace == 1
+                        || (*addrspace == 2
+                            && self
+                                .large_buffer_roots
+                                .contains(&(func.to_string(), name.to_string()))))
                     && !self.ir.entry_functions.contains(func)
                 {
                     return self.type_id(&LlType::Int(64));
                 }
-                if *addrspace == 3 {
+                if matches!(*addrspace, 3 | 6 | 7) {
                     if let Some(pointee) =
                         self.concrete_vector_workgroup_raw_param_pointee(func, index, name)
                     {
@@ -3600,6 +4043,29 @@ mod tests {
         }
         assert!(!addresses.contains("%orphan"), "{addresses:?}");
         assert!(!addresses.contains("%orphan.next"), "{addresses:?}");
+    }
+
+    #[test]
+    fn bda_forward_addresses_exclude_opaque_resource_seeds() {
+        let lines = [
+            "%alias = bitcast ptr addrspace(1) %tex to ptr addrspace(1)",
+            "%merged = phi ptr addrspace(1) [ %tex, %a ], [ %alias, %b ]",
+            "ret void",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let tir = crate::native::tir::build(&lines, "%entry", &HashMap::new()).expect("tir");
+        let addresses = bda_forward_address_values(
+            &tir,
+            &HashSet::from(["%buf".to_string(), "%tex".to_string()]),
+            &HashSet::from(["%tex".to_string()]),
+        );
+
+        assert!(addresses.contains("%buf"), "{addresses:?}");
+        assert!(!addresses.contains("%tex"), "{addresses:?}");
+        assert!(!addresses.contains("%alias"), "{addresses:?}");
+        assert!(!addresses.contains("%merged"), "{addresses:?}");
     }
 
     #[test]

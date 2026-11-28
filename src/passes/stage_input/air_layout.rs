@@ -17,7 +17,9 @@ pub(in crate::passes) fn texture_type_hints(
             let name = match stage {
                 Stage::Fragment => frag.and_then(|m| m.texture_type_name(idx)),
                 Stage::Vertex => vert.and_then(|m| m.texture_type_name(idx)),
-                Stage::Kernel => kern.and_then(|m| m.texture_type_name(idx)),
+                Stage::Kernel | Stage::Object | Stage::Mesh => {
+                    kern.and_then(|m| m.texture_type_name(idx))
+                }
             }?;
             let shape = texture_arg_shape(name);
             Some((*pid, shape))
@@ -55,6 +57,17 @@ pub(in crate::passes) fn fragment_varying_interface_type(
     ty: Word,
     defs: &HashMap<Word, Instruction>,
 ) -> Word {
+    // Widen half varyings to 32-bit float to match widened VS/Mesh outputs and pull-model inputs
+    // without requiring `StorageInputOutput16`.
+    if let Some((component, lanes)) = scalar_or_vector_component(defs, ty) {
+        if type_float_width(defs, component) == Some(16) {
+            return match lanes {
+                Some(n @ 2..=4) => ctx.ty_vecf(n),
+                None => ctx.ty_float(),
+                _ => ty,
+            };
+        }
+    }
     let Some(name) = frag.and_then(|meta| meta.varying_type(loc)) else {
         return ty;
     };

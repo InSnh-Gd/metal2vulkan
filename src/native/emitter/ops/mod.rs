@@ -4,6 +4,7 @@ mod atomics;
 mod binary_ops;
 mod conversions;
 mod freeze_unary;
+mod icb;
 mod intrinsics;
 mod operands;
 

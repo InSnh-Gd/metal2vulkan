@@ -282,7 +282,7 @@ impl<'a> TypeCtx<'a> {
         id
     }
 
-    fn type_opcode(&self, ty: Word) -> Option<Op> {
+    pub(super) fn type_opcode(&self, ty: Word) -> Option<Op> {
         self.type_op.get(&ty).copied()
     }
 
@@ -290,7 +290,7 @@ impl<'a> TypeCtx<'a> {
         self.value_types.get(&value).copied()
     }
 
-    fn composite_members(&self, ty: Word) -> Option<Vec<Word>> {
+    pub(super) fn composite_members(&self, ty: Word) -> Option<Vec<Word>> {
         let def = self.type_defs.get(&ty)?;
         match def.class.opcode {
             Op::TypeStruct => Some(
@@ -316,7 +316,7 @@ impl<'a> TypeCtx<'a> {
         }
     }
 
-    fn has_explicit_layout_reachable(&self, ty: Word) -> bool {
+    pub(super) fn has_explicit_layout_reachable(&self, ty: Word) -> bool {
         let mut pending = vec![ty];
         let mut seen = HashSet::new();
         while let Some(current) = pending.pop() {
@@ -460,14 +460,43 @@ pub(super) enum Term {
 }
 
 const MAX_SCALARIZED_SPILL_LEAVES: usize = 64;
-const MAX_SCALARIZED_SPILL_LEAVES_PER_FUNCTION: usize = 512;
+pub(super) const MAX_SCALARIZED_SPILL_LEAVES_PER_FUNCTION: usize = 512;
 
-enum Spill {
+pub(super) enum Spill {
     Direct { var: Word, ty: Word },
     Composite { ty: Word, members: Vec<Spill> },
 }
 
-fn scalarized_spill_leaf_count(tc: &TypeCtx<'_>, ty: Word) -> Option<usize> {
+pub(super) fn is_spillable_value_type(tc: &TypeCtx<'_>, ty: Word) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = HashSet::new();
+    while let Some(current) = pending.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        match tc.type_opcode(current) {
+            Some(Op::TypePointer)
+            | Some(Op::TypeImage)
+            | Some(Op::TypeSampler)
+            | Some(Op::TypeSampledImage)
+            | Some(Op::TypeAccelerationStructureKHR)
+            | Some(Op::TypeRayQueryKHR)
+            | Some(Op::TypeRuntimeArray)
+            | Some(Op::TypeVoid)
+            | None => return false,
+            Some(Op::TypeStruct) | Some(Op::TypeArray) => {
+                let Some(members) = tc.composite_members(current) else {
+                    return false;
+                };
+                pending.extend(members);
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn scalarized_spill_leaf_count(tc: &TypeCtx<'_>, ty: Word) -> Option<usize> {
     if !tc.has_explicit_layout_reachable(ty) {
         return Some(1);
     }
@@ -482,7 +511,11 @@ fn scalarized_spill_leaf_count(tc: &TypeCtx<'_>, ty: Word) -> Option<usize> {
     Some(leaves)
 }
 
-fn build_spill(tc: &mut TypeCtx<'_>, ty: Word, variables: &mut Vec<Instruction>) -> Spill {
+pub(super) fn build_spill(
+    tc: &mut TypeCtx<'_>,
+    ty: Word,
+    variables: &mut Vec<Instruction>,
+) -> Spill {
     if tc.has_explicit_layout_reachable(ty) {
         if let Some(member_types) = tc.composite_members(ty) {
             return Spill::Composite {
@@ -505,7 +538,7 @@ fn build_spill(tc: &mut TypeCtx<'_>, ty: Word, variables: &mut Vec<Instruction>)
     Spill::Direct { var, ty }
 }
 
-fn store_spill(
+pub(super) fn store_spill(
     tc: &mut TypeCtx<'_>,
     spill: &Spill,
     value: Word,
@@ -536,7 +569,11 @@ fn store_spill(
     }
 }
 
-fn load_spill(tc: &mut TypeCtx<'_>, spill: &Spill, instructions: &mut Vec<Instruction>) -> Word {
+pub(super) fn load_spill(
+    tc: &mut TypeCtx<'_>,
+    spill: &Spill,
+    instructions: &mut Vec<Instruction>,
+) -> Word {
     match spill {
         Spill::Direct { var, ty } => {
             let loaded = tc.fresh();

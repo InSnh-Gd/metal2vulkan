@@ -278,8 +278,11 @@ pub(super) fn llvm_pointer_storage(addrspace: u32) -> Result<StorageClass, Strin
     match addrspace {
         0 => Ok(StorageClass::Private),
         1 | 2 => Ok(StorageClass::UniformConstant),
-        3 => Ok(StorageClass::Workgroup),
-        4 => Ok(StorageClass::Private),
+        // addrspace(6) / addrspace(7) are Metal `object_data` payload memory; native emission
+        // uses Workgroup pointer lowering and stage_input re-storage-classes to TaskPayloadWorkgroupEXT.
+        3 | 6 | 7 => Ok(StorageClass::Workgroup),
+        // addrspace(4) = threadgroup_imageblock, addrspace(5) = Metal ray_data payload.
+        4 | 5 => Ok(StorageClass::Private),
         _ => Err(format!(
             "native emitter: unsupported LLVM pointer addrspace({addrspace})"
         )),

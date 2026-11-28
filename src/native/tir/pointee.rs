@@ -238,11 +238,11 @@ pub(in crate::native) fn atomic_call_pointees(inst: &TirInst) -> Vec<(String, Ll
     {
         return Vec::new();
     }
-    // Element type: the call's result for a value-returning atomic; else (void `store`) the first
-    // non-pointer argument's type — the stored value.
+    // Element type: the call's result for a value-returning atomic; else (void `store` or bool
+    // `cmpxchg.weak`) the first non-pointer argument's type — the stored/desired value.
     let element = match &inst.result_ty {
-        Some(t) => t.clone(),
-        None => match call.args.iter().find(|tv| !matches!(tv.ty, LlType::Ptr(_))) {
+        Some(t) if !matches!(t, LlType::Bool) => t.clone(),
+        _ => match call.args.iter().find(|tv| !matches!(tv.ty, LlType::Ptr(_))) {
             Some(tv) => tv.ty.clone(),
             None => return Vec::new(),
         },

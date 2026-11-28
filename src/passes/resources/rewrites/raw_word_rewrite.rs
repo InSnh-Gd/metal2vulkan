@@ -1687,8 +1687,9 @@ pub(in crate::passes) fn rewrite_affine_raw_word_loads(ctx: &mut Ctx, entry_idx:
                 continue;
             };
             let byte_result = result_ty == ctx.ty_int8();
+            let int64_result = is_integer_type_with_width(&types, result_ty, 64);
             let word_shape = raw_32bit_load_shape(&types, result_ty);
-            if !byte_result && (constant % 4 != 0 || word_shape.is_none()) {
+            if !byte_result && (constant % 4 != 0 || (!int64_result && word_shape.is_none())) {
                 rewritten.push(instruction);
                 continue;
             }
@@ -1787,6 +1788,67 @@ pub(in crate::passes) fn rewrite_affine_raw_word_loads(ctx: &mut Ctx, entry_idx:
                     vec![Operand::IdRef(masked)],
                 ));
                 value_types.insert(masked, uint);
+                value_types.insert(result, result_ty);
+                continue;
+            }
+            if int64_result {
+                let lo = raw_word_load_at_index(
+                    ctx,
+                    &mut value_types,
+                    root,
+                    root_storage,
+                    word_index,
+                    &mut rewritten,
+                );
+                let hi_index = ctx.module.fresh_id();
+                rewritten.push(Instruction::new(
+                    Op::IAdd,
+                    Some(index_ty),
+                    Some(hi_index),
+                    vec![
+                        Operand::IdRef(word_index),
+                        Operand::IdRef(ctx.const_int_of(index_ty, 1)),
+                    ],
+                ));
+                value_types.insert(hi_index, index_ty);
+                let hi = raw_word_load_at_index(
+                    ctx,
+                    &mut value_types,
+                    root,
+                    root_storage,
+                    hi_index,
+                    &mut rewritten,
+                );
+                let lo64 = ctx.module.fresh_id();
+                rewritten.push(Instruction::new(
+                    Op::UConvert,
+                    Some(result_ty),
+                    Some(lo64),
+                    vec![Operand::IdRef(lo)],
+                ));
+                value_types.insert(lo64, result_ty);
+                let hi64 = ctx.module.fresh_id();
+                rewritten.push(Instruction::new(
+                    Op::UConvert,
+                    Some(result_ty),
+                    Some(hi64),
+                    vec![Operand::IdRef(hi)],
+                ));
+                value_types.insert(hi64, result_ty);
+                let hi_shifted = ctx.module.fresh_id();
+                rewritten.push(Instruction::new(
+                    Op::ShiftLeftLogical,
+                    Some(result_ty),
+                    Some(hi_shifted),
+                    vec![Operand::IdRef(hi64), Operand::IdRef(ctx.const_uint(32))],
+                ));
+                value_types.insert(hi_shifted, result_ty);
+                rewritten.push(Instruction::new(
+                    Op::BitwiseOr,
+                    Some(result_ty),
+                    Some(result),
+                    vec![Operand::IdRef(lo64), Operand::IdRef(hi_shifted)],
+                ));
                 value_types.insert(result, result_ty);
                 continue;
             }
@@ -1924,6 +1986,59 @@ fn plan_exact_raw_word_typed_load(
     result_ty: Word,
 ) -> Option<RawLoadRewrite> {
     let uint = ctx.ty_uint();
+    if is_integer_type_with_width(types, result_ty, 64) {
+        let hi_offset = byte_offset.checked_add(4)?;
+        let mut prefix = Vec::new();
+        let lo = raw_u32_at_const_byte_offset(
+            ctx,
+            value_types,
+            raw_var,
+            storage,
+            byte_offset,
+            &mut prefix,
+        );
+        let hi = raw_u32_at_const_byte_offset(
+            ctx,
+            value_types,
+            raw_var,
+            storage,
+            hi_offset,
+            &mut prefix,
+        );
+        let lo64 = ctx.module.fresh_id();
+        prefix.push(Instruction::new(
+            Op::UConvert,
+            Some(result_ty),
+            Some(lo64),
+            vec![Operand::IdRef(lo)],
+        ));
+        value_types.insert(lo64, result_ty);
+        let hi64 = ctx.module.fresh_id();
+        prefix.push(Instruction::new(
+            Op::UConvert,
+            Some(result_ty),
+            Some(hi64),
+            vec![Operand::IdRef(hi)],
+        ));
+        value_types.insert(hi64, result_ty);
+        let hi_shifted = ctx.module.fresh_id();
+        prefix.push(Instruction::new(
+            Op::ShiftLeftLogical,
+            Some(result_ty),
+            Some(hi_shifted),
+            vec![Operand::IdRef(hi64), Operand::IdRef(ctx.const_uint(32))],
+        ));
+        value_types.insert(hi_shifted, result_ty);
+        return Some(RawLoadRewrite {
+            prefix,
+            replacement: Instruction::new(
+                Op::BitwiseOr,
+                Some(result_ty),
+                Some(result),
+                vec![Operand::IdRef(lo64), Operand::IdRef(hi_shifted)],
+            ),
+        });
+    }
     if is_integer_type_with_width(types, result_ty, 32) || is_float32_type(types, result_ty) {
         let mut prefix = Vec::new();
         let raw = raw_u32_at_const_byte_offset(

@@ -25,6 +25,11 @@ impl Emitter {
         } else {
             parsed_incoming
         };
+        if result_ty == LlType::Int(64) && self.large_buffer_addressing {
+            if let Some(bounds) = self.emit_phi_raw_table_bounds(&name, &incoming, instructions)? {
+                self.bda_integer_bounds.insert(name.clone(), bounds);
+            }
+        }
         if self.emit_selected_access_tree_phi(&name, &incoming, &result_ty, instructions)? {
             return Ok(());
         }
@@ -731,7 +736,7 @@ impl Emitter {
         }
         let nullness = match (&lhs.value, &rhs.value) {
             (LlValue::Zero, value) | (value, LlValue::Zero) => {
-                self.pointer_nullness_for_compare(value)?
+                self.pointer_nullness_for_compare(value, instructions)?
             }
             _ => {
                 return Err(format!(

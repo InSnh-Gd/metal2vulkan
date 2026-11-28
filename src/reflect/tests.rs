@@ -7,6 +7,47 @@
 use super::*;
 
 #[test]
+fn declared_argument_roots_are_explicit_sorted_and_stage_independent() {
+    let mut fragment = FragMeta::default();
+    fragment.roles.push((0, FragRole::Buffer(3)));
+    fragment.roles.push((1, FragRole::Buffer(0)));
+    fragment.argument_buffer_params = vec![0];
+    let mut vertex = VertMeta::default();
+    vertex.roles.push((0, VertRole::Buffer(3)));
+    vertex.roles.push((1, VertRole::Buffer(0)));
+    vertex.argument_buffer_params = vec![0];
+    let mut kernel = KernMeta::default();
+    kernel.roles.push((0, KernRole::Buffer(3)));
+    kernel.roles.push((1, KernRole::Buffer(0)));
+    kernel.argument_buffer_params = vec![0];
+    for mut reflection in [
+        ShaderReflection::from_fragment(&fragment, Some("f")),
+        ShaderReflection::from_vertex(&vertex, Some("v")),
+        ShaderReflection::from_kernel(&kernel, Some("k"), [1, 1, 1]),
+    ] {
+        assert_eq!(reflection.argument_buffer_roots, vec![3]);
+        assert!(reflection.argument_buffer_fields.is_empty());
+        assert!(reflection.validate_descriptor_abi().is_ok());
+        for invalid in [vec![3, 3], vec![32], vec![7], vec![3, 0]] {
+            reflection.argument_buffer_roots = invalid;
+            assert!(reflection.validate_descriptor_abi().is_err());
+        }
+        reflection.argument_buffer_roots = vec![3];
+        reflection.reflection_version = 65;
+        assert!(reflection.validate_descriptor_abi().is_err());
+    }
+    kernel.argument_buffer_params = vec![0, 1];
+    assert_eq!(
+        ShaderReflection::from_kernel(&kernel, None, [1, 1, 1]).argument_buffer_roots,
+        vec![0, 3]
+    );
+    kernel.argument_buffer_params.clear();
+    assert!(ShaderReflection::from_kernel(&kernel, None, [1, 1, 1])
+        .argument_buffer_roots
+        .is_empty());
+}
+
+#[test]
 fn kernel_dispatch_push_constant_range_is_exact_and_validated() {
     assert_eq!(
         KernelDispatch::safe_default(),
@@ -172,6 +213,31 @@ fn fragment_reflection_matches_abi_convention() {
         .bindings
         .iter()
         .all(|b| b.kind != ResourceKind::ColorInput));
+}
+
+#[test]
+fn reflection_records_the_sampler_coordinate_option_without_changing_schema_version() {
+    let meta = parse_air_fragment_meta(FRAG_LL).unwrap();
+    let build = |options| {
+        crate::build_reflection(
+            crate::passes::Stage::Fragment,
+            Some(&meta),
+            None,
+            None,
+            Some("myFragment"),
+            &options,
+        )
+        .unwrap()
+    };
+
+    let legacy = build(crate::passes::TransformOptions::default());
+    assert_eq!(legacy.reflection_version, REFLECTION_VERSION);
+    assert!(!legacy.normalized_sampler_coordinates);
+
+    let normalized =
+        build(crate::passes::TransformOptions::default().with_normalized_sampler_coordinates());
+    assert_eq!(normalized.reflection_version, REFLECTION_VERSION);
+    assert!(normalized.normalized_sampler_coordinates);
 }
 
 #[test]
@@ -903,6 +969,7 @@ fn vertex_reflection_exports_attributes_and_buffer() {
             type_name: Some("float2".into()),
             name: Some("uv".into()),
             user_semantic: Some("generated(2uvDv2_f)".into()),
+            per_primitive: false,
         }]
     );
 }
@@ -976,10 +1043,12 @@ fn kernel_reflection_threadgroup_buffer_has_no_descriptor() {
         argument_index: 0,
         dim: spirv::Dim::Dim2D,
         arrayed: false,
+        depth: false,
         comp: crate::passes::ImageComp::Float,
         storage_format: None,
         array_length: Some(2),
         synthetic_texture_index: 3,
+        multisampled: false,
     });
     meta.embedded_arguments.push(crate::meta::EmbeddedArgument {
         buffer_param_index: 0,
@@ -1501,6 +1570,7 @@ fn reflection_serde_covers_every_reflection_field() {
     assert!(storage_tex.writable && storage_tex.storage_format.is_some());
     let r = ShaderReflection {
         reflection_version: REFLECTION_VERSION,
+        normalized_sampler_coordinates: true,
         descriptor_layout: DescriptorLayout::default(),
         stage: ShaderStage::Kernel,
         entry_point: Some("k".to_string()),
@@ -1509,6 +1579,7 @@ fn reflection_serde_covers_every_reflection_field() {
                 kind: ResourceKind::Buffer,
                 metal_index: 0,
                 descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(0)),
+                comparison_descriptor: None,
                 param_index: Some(0),
                 stage_input_location: None,
                 address_space: Some(2),
@@ -1543,6 +1614,7 @@ fn reflection_serde_covers_every_reflection_field() {
                 kind: ResourceKind::Texture,
                 metal_index: 0,
                 descriptor: ResourceBinding::descriptor_at(texture_resource_binding(0)),
+                comparison_descriptor: None,
                 param_index: None,
                 stage_input_location: None,
                 address_space: None,
@@ -1567,6 +1639,7 @@ fn reflection_serde_covers_every_reflection_field() {
                 kind: ResourceKind::StaticSampler,
                 metal_index: 1,
                 descriptor: ResourceBinding::descriptor_at(sampler_resource_binding(1)),
+                comparison_descriptor: None,
                 param_index: None,
                 stage_input_location: None,
                 address_space: None,
@@ -1587,6 +1660,8 @@ fn reflection_serde_covers_every_reflection_field() {
                 ),
             },
         ],
+        argument_resource_tables: None,
+        argument_buffer_roots: vec![],
         argument_buffer_fields: vec![EmbeddedArgBuffer {
             buffer_param_index: 0,
             buffer_index: 0,
@@ -1605,6 +1680,7 @@ fn reflection_serde_covers_every_reflection_field() {
             type_name: Some("float2".to_string()),
             name: Some("uv".to_string()),
             user_semantic: Some("user(uv)".to_string()),
+            per_primitive: false,
         }],
         render_targets: vec![RenderTarget {
             member_index: 0,
@@ -1623,6 +1699,9 @@ fn reflection_serde_covers_every_reflection_field() {
             writes_position: true,
         }),
         tessellation: None,
+        object: None,
+        mesh: None,
+        acceleration_structures: Vec::new(),
         imageblock_layouts: vec![ImageblockLayout {
             param_index: 3,
             type_layout: AirType::Scalar(AirScalar::Float),
@@ -2206,4 +2285,135 @@ fn the_default_layout_reapplied_is_the_identity_on_every_binding() {
         reflection.bindings, before,
         "the default layout's answer and the default helpers' answer are the same answer"
     );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn argument_resource_table_json_requires_the_version_seven_comparison_flag() {
+    let table = ArgumentResourceTables {
+        version: 7,
+        table_binding: 672,
+        categories: vec![0, 2],
+        comparison_sampler: true,
+        image_query_binding: None,
+        null_shapes: vec![],
+    };
+    assert_eq!(
+        serde_json::to_value(&table).unwrap(),
+        serde_json::json!({
+            "version": 7,
+            "table_binding": 672,
+            "categories": [0, 2],
+            "comparison_sampler": true
+        })
+    );
+    assert!(
+        serde_json::from_value::<ArgumentResourceTables>(serde_json::json!({
+            "version": 7,
+            "table_binding": 672,
+            "categories": [0, 2]
+        }))
+        .unwrap_err()
+        .to_string()
+        .contains("comparison_sampler")
+    );
+    assert!(
+        serde_json::from_value::<ArgumentResourceTables>(serde_json::json!({
+            "version": 7,
+            "table_binding": 672,
+            "categories": [0, 2],
+            "comparison_sampler": 1
+        }))
+        .is_err()
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn legacy_argument_resource_tables_reject_and_do_not_emit_the_version_seven_flag() {
+    let legacy: ArgumentResourceTables = serde_json::from_value(serde_json::json!({
+        "version": 6,
+        "table_binding": 672,
+        "categories": [0, 2]
+    }))
+    .unwrap();
+    assert!(!legacy.comparison_sampler);
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap(),
+        serde_json::json!({
+            "version": 6,
+            "table_binding": 672,
+            "categories": [0, 2]
+        })
+    );
+    assert!(
+        serde_json::from_value::<ArgumentResourceTables>(serde_json::json!({
+            "version": 6,
+            "table_binding": 672,
+            "categories": [0, 2],
+            "comparison_sampler": false
+        }))
+        .is_err()
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn argument_resource_table_nine_requires_a_sorted_canonical_bounded_registry() {
+    let valid = serde_json::json!({"version":9,"table_binding":672,"categories":[0],"comparison_sampler":false,"null_shapes":[1,129,516]});
+    let table: ArgumentResourceTables = serde_json::from_value(valid.clone()).unwrap();
+    assert_eq!(table.null_shapes, vec![1, 129, 516]);
+    assert_eq!(serde_json::to_value(table).unwrap(), valid);
+    for words in [
+        serde_json::json!([129, 1]),
+        serde_json::json!([1, 1]),
+        serde_json::json!([1025]),
+        serde_json::json!(vec![1; 65]),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["null_shapes"] = words;
+        assert!(serde_json::from_value::<ArgumentResourceTables>(invalid).is_err());
+    }
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("null_shapes");
+    assert!(serde_json::from_value::<ArgumentResourceTables>(missing).is_err());
+    let mut old = valid;
+    old["version"] = serde_json::json!(8);
+    assert!(serde_json::from_value::<ArgumentResourceTables>(old).is_err());
+}
+
+#[test]
+fn argument_table_versions_require_coherent_reflection_and_coordinate_contracts() {
+    let mut reflection = ShaderReflection::from_kernel(&KernMeta::default(), Some("k"), [1, 1, 1]);
+    reflection.argument_resource_tables = Some(ArgumentResourceTables {
+        version: 9,
+        table_binding: 672,
+        categories: vec![0],
+        comparison_sampler: false,
+        image_query_binding: None,
+        null_shapes: vec![],
+    });
+    for (version, table, normalized, accepted) in [
+        (65, 9, false, true),
+        (65, 9, true, true),
+        (64, 9, true, false),
+        (64, 8, true, true),
+        (64, 8, false, false),
+        (65, 8, true, false),
+        (63, 7, false, true),
+        (65, 7, false, true),
+    ] {
+        reflection.reflection_version = version;
+        reflection.normalized_sampler_coordinates = normalized;
+        reflection
+            .argument_resource_tables
+            .as_mut()
+            .unwrap()
+            .version = table;
+        assert_eq!(
+            reflection.validate_descriptor_abi().is_ok(),
+            accepted,
+            "reflection{version}/table{table}/normalized={normalized}"
+        );
+    }
 }

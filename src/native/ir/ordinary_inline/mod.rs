@@ -27,6 +27,7 @@ fn is_call_opcode(opcode: &str) -> bool {
 /// The stable AIR/LLVM ABI symbols the residual post-emit inliner deliberately leaves for lowering.
 fn is_residual_intrinsic(name: &str) -> bool {
     name.starts_with("air.")
+        || (name.starts_with("__m2v.rq.") && !name.starts_with("__m2v.rq.query."))
         || name.starts_with("llvm.fabs.")
         || name.starts_with("llvm.fmuladd.")
         || matches!(
@@ -422,6 +423,7 @@ impl LlModule {
             if !reachable.contains(&caller_name) {
                 continue;
             }
+            let mut caller_roots = None;
             let mut block_index = 0usize;
             while block_index < self.functions[function_index].blocks.len() {
                 let mut instruction_index = 0usize;
@@ -448,6 +450,7 @@ impl LlModule {
                                 }
                                 _ => return None,
                             };
+                            let mut reinterpretations = Vec::new();
                             let arguments = helper
                                 .params
                                 .iter()
@@ -469,12 +472,28 @@ impl LlModule {
                                                 (helper_pointee, caller_pointee),
                                                 (Some(helper), Some(caller)) if helper != caller
                                             ) {
-                                                // The old function boundary retains the helper's
-                                                // load type and an explicit value bitcast. Early
-                                                // splicing would instead retarget the load through
-                                                // the caller pointer type, a semantics-visible
-                                                // executable delta.
-                                                return None;
+                                                // Descriptor roots can share their byte layout while
+                                                // every cloned load/store keeps its original type.
+                                                // Local allocations still need the typed boundary.
+                                                let root = caller_roots
+                                                    .get_or_insert_with(|| {
+                                                        pointer_param_alias_roots(
+                                                            &self.functions[function_index],
+                                                        )
+                                                    })
+                                                    .get(argument_name)?;
+                                                if !matches!(expected_type, LlType::Ptr(1 | 2))
+                                                    || !self.functions[function_index]
+                                                        .params
+                                                        .iter()
+                                                        .any(|(name, ty)| {
+                                                            name == root && ty == expected_type
+                                                        })
+                                                {
+                                                    return None;
+                                                }
+                                                reinterpretations
+                                                    .push((parameter.clone(), root.clone()));
                                             }
                                         }
                                         Some(argument.clone())
@@ -483,9 +502,9 @@ impl LlModule {
                                     }
                                 })
                                 .collect::<Option<Vec<_>>>()?;
-                            Some((helper, arguments, call_result))
+                            Some((helper, arguments, call_result, reinterpretations))
                         });
-                    let Some((helper, arguments, call_result)) = plan else {
+                    let Some((helper, arguments, call_result, reinterpretations)) = plan else {
                         let Some(block) = self.functions[function_index].blocks[block_index]
                             .typed
                             .as_ref()
@@ -512,6 +531,11 @@ impl LlModule {
                         parameter_bindings.push(crate::native::tir::TirInst::inline_parameter(
                             proxy, argument,
                         ));
+                    }
+                    for (parameter, root) in reinterpretations {
+                        cloned_raw_buffers.push((caller_name.clone(), root));
+                        cloned_raw_buffers
+                            .push((caller_name.clone(), local_rename[&parameter].clone()));
                     }
                     for block in &helper.blocks {
                         let typed = block

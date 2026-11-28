@@ -4,13 +4,14 @@
 //! AIR modules emitted by the Metal front end frequently split a kernel across small `internal`
 //! helper functions (`fastcc`, mangled names) that the native emitter would otherwise have to model
 //! as full SPIR-V `OpFunctionCall`s — a construct the Logical-addressing emitter does not lower.
-//! This pass folds every direct call to a module-local `internal` helper into its caller so the
+//! This pass folds eligible direct calls to a module-local `internal` helper into its caller so the
 //! emitter sees a single self-contained function body per entry point. It runs on the sanitized AIR
 //! TEXT before [`super::LlModule::parse`], so the reconstructed CFG/SSA is recomputed from the
 //! rewritten text.
 //!
 //! It is **floor-safe by construction**: it fires only when a direct call targets a function that is
-//! `define internal` in this very module (never a `declare`, never an `air.*`/`llvm.*` intrinsic,
+//! `define internal` in this very module (or a defined linked helper selected for cursor repair;
+//! never a `declare`, never an `air.*`/`llvm.*` intrinsic,
 //! never an indirect `%ptr` call), the internal call graph on the inlined path is acyclic, and every
 //! callee body is a shape the tokenized renamer can handle safely. On ANY difficulty — recursion, a
 //! parse it cannot model, a construct it cannot rename — it returns the module text UNCHANGED,
@@ -62,7 +63,7 @@ pub(super) fn inline_direct_function_pointer_consumers(
             return source;
         };
         let targets = HashSet::from([consumer]);
-        let Some(inlined) = try_inline(&source, Some((&targets, &function, None))) else {
+        let Some(inlined) = try_inline(&source, Some((&targets, &function, None)), false) else {
             return source;
         };
         if inlined == source {
@@ -76,7 +77,7 @@ pub(super) fn inline_direct_function_pointer_consumers(
 /// fixpoint. Returns the module text unchanged when nothing is eligible or any difficulty is hit.
 #[cfg(test)]
 pub(super) fn inline_nonrecursive_internal_calls(san_ll: &str) -> String {
-    match try_inline(san_ll, None) {
+    match try_inline(san_ll, None, false) {
         Some(out) => out,
         None => san_ll.to_string(),
     }
@@ -156,8 +157,11 @@ pub(super) fn inline_pointer_select_consumers(
     let mut changed = false;
     for (selected, consumer) in selected_consumers {
         let targets = HashSet::from([consumer]);
-        if let Some(inlined) = try_inline(&source, Some((&targets, selected.as_str(), entry_name)))
-        {
+        if let Some(inlined) = try_inline(
+            &source,
+            Some((&targets, selected.as_str(), entry_name)),
+            false,
+        ) {
             changed |= inlined != source;
             source = inlined;
         }
@@ -171,10 +175,129 @@ pub(super) fn inline_pointer_select_consumers(
     }
 }
 
+/// Inline internal helpers that compare a pointer parameter against another non-null pointer
+/// (`icmp eq`/`ne T* %a, %param`). Logical SPIR-V cannot compare two Function-storage pointers
+/// across a call boundary; moving the helper body into its caller exposes the caller's GEP
+/// provenance so `emit_provenance_pointer_icmp` lowers the comparison to element-index equality.
+pub(super) fn inline_pointer_icmp_param_consumers(san_ll: &str) -> std::borrow::Cow<'_, str> {
+    if !san_ll.contains("icmp eq ") && !san_ll.contains("icmp ne ") {
+        return std::borrow::Cow::Borrowed(san_ll);
+    }
+    let Some(items) = parse_items(san_ll) else {
+        return std::borrow::Cow::Borrowed(san_ll);
+    };
+    let mut param_icmp_callees: HashMap<String, Vec<usize>> = HashMap::new();
+    for item in &items {
+        let Item::Func(function) = item else {
+            continue;
+        };
+        let Some(sig) = parse_def_header(&function.header) else {
+            continue;
+        };
+        if !sig.internal || sig.params.is_empty() {
+            continue;
+        }
+        let mut compared_indices = Vec::new();
+        for line in &function.body {
+            let trimmed = line.trim();
+            let Some((_, rhs)) = trimmed.split_once(" = ") else {
+                continue;
+            };
+            let rest = if let Some(r) = rhs.strip_prefix("icmp eq ") {
+                r
+            } else if let Some(r) = rhs.strip_prefix("icmp ne ") {
+                r
+            } else {
+                continue;
+            };
+            let Some((lhs_part, rhs_part)) = rest.split_once(',') else {
+                continue;
+            };
+            let lhs_trim = lhs_part.trim();
+            let Some(ws) = lhs_trim.rfind(char::is_whitespace) else {
+                continue;
+            };
+            let ty_str = lhs_trim[..ws].trim();
+            if !(ty_str.ends_with('*') || ty_str == "ptr" || ty_str.starts_with("ptr addrspace("))
+            {
+                continue;
+            }
+            let lhs_val = lhs_trim[ws..].trim();
+            let rhs_val = rhs_part.split(',').next().unwrap_or(rhs_part).trim();
+            if matches!(lhs_val, "null" | "undef" | "poison")
+                || matches!(rhs_val, "null" | "undef" | "poison")
+            {
+                continue;
+            }
+            for (pi, pname) in sig.params.iter().enumerate() {
+                if (lhs_val == pname || rhs_val == pname) && !compared_indices.contains(&pi) {
+                    compared_indices.push(pi);
+                }
+            }
+        }
+        if !compared_indices.is_empty() {
+            param_icmp_callees.insert(sig.name, compared_indices);
+        }
+    }
+    if param_icmp_callees.is_empty() {
+        return std::borrow::Cow::Borrowed(san_ll);
+    }
+    let mut selected_sites: Vec<(String, String)> = Vec::new();
+    for item in &items {
+        let Item::Func(function) = item else {
+            continue;
+        };
+        for line in &function.body {
+            let Some(call) = parse_call(line) else {
+                continue;
+            };
+            let Some(indices) = param_icmp_callees.get(&call.callee) else {
+                continue;
+            };
+            for &pi in indices {
+                if let Some(arg) = call.args.get(pi) {
+                    let pair = (arg.clone(), call.callee.clone());
+                    if !selected_sites.contains(&pair) {
+                        selected_sites.push(pair);
+                    }
+                }
+            }
+        }
+    }
+    if selected_sites.is_empty() {
+        return std::borrow::Cow::Borrowed(san_ll);
+    }
+    let mut source = san_ll.to_string();
+    let mut changed = false;
+    for (arg, callee) in selected_sites {
+        let targets = HashSet::from([callee]);
+        if let Some(inlined) = try_inline(&source, Some((&targets, arg.as_str(), None)), false) {
+            if inlined != source {
+                changed = true;
+                source = inlined;
+            }
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(source)
+    } else {
+        std::borrow::Cow::Borrowed(san_ll)
+    }
+}
+
+pub(super) fn inline_pointer_icmp_param_consumers_owned(san_ll: String) -> String {
+    match inline_pointer_icmp_param_consumers(&san_ll) {
+        std::borrow::Cow::Borrowed(_) => san_ll,
+        std::borrow::Cow::Owned(rewritten) => rewritten,
+    }
+}
+
 /// Splice the named helper calls into their callers so no descriptor-relative byte cursor has to
 /// cross a SPIR-V function boundary. Each site is `(callee, the caller-local name of the argument
 /// that carries the cursor)`; the argument name selects the exact call, so a helper called with a
 /// plain buffer root elsewhere keeps that call site and its body.
+/// Defined linked helpers are eligible too: substitution preserves the checked pointer's root,
+/// cursor and permissions, while their original externally visible definitions remain intact.
 ///
 /// Returns `None` when nothing could be spliced -- a caller uses this only after an emission that
 /// already failed, so leaving the source alone simply preserves that failure.
@@ -191,7 +314,8 @@ pub(super) fn inline_cursor_call_sites(
         let targets = HashSet::from([format!("@{}", callee.trim_start_matches('@'))]);
         // No caller filter: the cursor may be built in a helper rather than the entry, and an
         // argument name that also occurs in an unrelated caller only inlines one more call.
-        if let Some(inlined) = try_inline(&source, Some((&targets, argument.as_str(), None))) {
+        if let Some(inlined) = try_inline(&source, Some((&targets, argument.as_str(), None)), true)
+        {
             changed |= inlined != source;
             source = inlined;
         }
@@ -796,18 +920,21 @@ fn preceded_by_label_keyword(out: &str) -> bool {
 fn try_inline(
     san_ll: &str,
     targets: Option<(&HashSet<String>, &str, Option<&str>)>,
+    allow_defined_helpers: bool,
 ) -> Option<String> {
     let items = parse_items(san_ll)?;
 
-    // Collect the internal-function table: name -> (signature, body). Only `define internal`.
+    // Cursor repair can also use a linked definition. Check its complete call graph before
+    // selecting sites, including cycles through a helper not selected in this retry.
     let mut internal: HashMap<String, (DefSig, Vec<String>)> = HashMap::new();
     let mut has_any_func = false;
     for it in &items {
         if let Item::Func(f) = it {
             has_any_func = true;
             let sig = parse_def_header(&f.header)?;
-            if sig.internal
-                && targets.is_none_or(|(targets, _selected, _entry)| targets.contains(&sig.name))
+            if (sig.internal || allow_defined_helpers)
+                && (allow_defined_helpers
+                    || targets.is_none_or(|(targets, _, _)| targets.contains(&sig.name)))
             {
                 // Every param must name a value for us to substitute; reject varargs/unnamed.
                 if sig.params.iter().any(|p| p.is_empty()) {
@@ -822,12 +949,30 @@ fn try_inline(
     if !has_any_func || internal.is_empty() {
         return None; // nothing to inline
     }
+    if allow_defined_helpers {
+        let (targets, _, _) = targets?;
+        let mut pending = targets.iter().cloned().collect::<Vec<_>>();
+        let mut reachable = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if !reachable.insert(name.clone()) {
+                continue;
+            }
+            if let Some((_, body)) = internal.get(&name) {
+                pending.extend(
+                    body.iter()
+                        .filter_map(|line| parse_call(line).map(|c| c.callee)),
+                );
+            }
+        }
+        internal.retain(|name, _| reachable.contains(name));
+    }
 
     // Acyclicity check over the internal call graph restricted to inlinable direct calls. If ANY
     // cycle exists among internal functions, bail — inlining would not terminate.
     if internal_callgraph_has_cycle(&internal) {
         return None;
     }
+    internal.retain(|name, _| targets.is_none_or(|(targets, _, _)| targets.contains(name)));
 
     // Determine whether any caller actually calls an internal function; if none, byte-identical.
     let mut any_call = false;
@@ -1582,6 +1727,10 @@ fn is_phi_line(line: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "inline_cursor_tests.rs"]
+mod cursor_tests;
 
 #[cfg(test)]
 mod tests {

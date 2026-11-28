@@ -300,15 +300,16 @@ fn a_wrapped_texture_keeps_the_dimension_its_type_name_names() {
     );
 }
 
-/// A wrapper declared as an ARRAY of structs stays a named refusal. Binding element 0 alone would
-/// leave every other element reading black in a module that validates and binds cleanly.
+/// A wrapper array uses actual GPU token loads rather than binding only its first element.
 #[test]
-fn an_arrayed_wrapper_still_refuses() {
-    let error = translate_sanitized_native(WRAPPED_ARRAY, Stage::Fragment, &tmp())
-        .expect_err("one of several declared textures must not be the only one bound");
+fn an_arrayed_wrapper_uses_gpu_resource_tokens() {
+    let binary = translate_sanitized_native(WRAPPED_ARRAY, Stage::Fragment, &tmp()).unwrap();
+    let asm = disassemble(&binary).unwrap();
     assert!(
-        error.contains("does not surface") && error.contains("air.texture"),
-        "the refusal names the resource that was missed: {error}"
+        asm.contains("OpTypeRuntimeArray")
+            && asm.contains("Binding 672")
+            && asm.contains("OpImageSample"),
+        "the repeated field must resolve its loaded token: {asm}"
     );
 }
 

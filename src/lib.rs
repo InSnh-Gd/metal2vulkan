@@ -54,6 +54,76 @@ use crate::spirv_module::{load_bytes as load_owned_module, Module};
 use std::borrow::Cow;
 use std::path::Path;
 
+/// How the single finished module is checked for Vulkan validity before it is returned.
+///
+/// `External` is the product behaviour: the module is passed to the `spirv-val` tool and its
+/// verdict is returned. `Skip` is for callers that cannot start a process (an in-process
+/// translator inside a sandboxed application) and that have established validity some other way
+/// (a byte-identical translation that was validated once, offline). The validator is a pure
+/// pass/fail gate and cannot select another representation, so skipping it returns exactly the
+/// bytes `External` would return for every module the validator accepts. The structural rejects
+/// that run after the validator are NOT part of the gate and run in both modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Validation {
+    External,
+    Skip,
+}
+
+/// Buffer-address table layout selected by the finished shader.
+///
+/// This is carried separately from [`reflect::ShaderReflection`] so the existing reflection schema
+/// does not need a version bump. `LegacyV1` emits only the 32 device addresses. `AddressLengthAccessV2`
+/// selects the 768-byte table with addresses, logical lengths, and read/write access flags.
+/// `RegistryV3` appends a validated header and declared-buffer ranges for GPU-loaded addresses.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferAddressTableMode {
+    LegacyV1,
+    AddressLengthAccessV2,
+    RegistryV3,
+}
+
+/// One fragment entry point named by a [`UniformControlProof`].
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UniformControlEntry {
+    pub function: u32,
+    pub name: String,
+}
+
+/// One exact `(function, value)` pair from a source `air.is_uniform` assertion.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniformControlValue {
+    pub function: u32,
+    pub value: u32,
+}
+
+/// A source sample's spatial coordinate, before sampler normalization, layer and offset lowering.
+///
+/// Pixel-coordinate sampler representations clamp mip selection to zero and use equal min/mag
+/// filters. Normalized representations must derive LOD from this original coordinate, rather than
+/// from per-lane image sizes or coordinate-mode flags introduced by backend lowering.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceSampleCoordinate {
+    pub sample: u32,
+    pub coordinate: u32,
+}
+
+/// Typed source-uniformity and sample-coordinate facts bound to their fragment entries.
+///
+/// This is not a general trust token. The RDNA4 wrapper must bind it to the exact SPIR-V byte
+/// stream before handing it to the cached GPU-argument post-pass; ids alone may collide across
+/// modules.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UniformControlProof {
+    pub entries: Vec<UniformControlEntry>,
+    pub values: Vec<UniformControlValue>,
+    pub sampling_coordinates: Vec<SourceSampleCoordinate>,
+}
+
 /// Detect the shader stage from the AIR's own `!air.vertex`/`!air.fragment`/`!air.kernel` metadata
 /// (which SPIR-V emission later drops). This lets callers translate an AIR blob without separately
 /// carrying its stage. Supplying the wrong stage can mis-map stage-interface roles, so prefer this
@@ -64,11 +134,15 @@ pub fn detect_stage(src: &str, tmp: &Path) -> Result<passes::Stage, String> {
         Ok(passes::Stage::Vertex)
     } else if ll.contains("!air.fragment =") {
         Ok(passes::Stage::Fragment)
+    } else if ll.contains("!air.object =") {
+        Ok(passes::Stage::Object)
+    } else if ll.contains("!air.mesh =") {
+        Ok(passes::Stage::Mesh)
     } else if ll.contains("!air.kernel =") {
         Ok(passes::Stage::Kernel)
     } else {
         Err(
-            "metal2vulkan: no !air.vertex/!air.fragment/!air.kernel stage metadata in module"
+            "metal2vulkan: no !air.vertex/!air.fragment/!air.kernel/!air.object/!air.mesh stage metadata in module"
                 .into(),
         )
     }
@@ -115,6 +189,26 @@ pub fn translate_sanitized_native(
 /// ones the emitter otherwise mistranslates or rejects outright.
 fn lower_air_text_if_enabled(san_ll: &str) -> Cow<'_, str> {
     native::lower_air_text(san_ll)
+}
+
+fn lower_air_text_for_options<'a>(
+    san_ll: &'a str,
+    options: &passes::TransformOptions,
+) -> Result<Cow<'a, str>, String> {
+    let lowered = lower_air_text_if_enabled(san_ll);
+    if options.hardware_ray_query {
+        if let Some(rq) = native::ray_query_air::lower_air_ray_queries_with_rt_options(
+            lowered.as_ref(),
+            &[],
+            false,
+            options.rt_primitive_data,
+            options.rt_curves,
+            options.rt_motion,
+        )? {
+            return Ok(Cow::Owned(rq));
+        }
+    }
+    Ok(lowered)
 }
 
 fn reject_unsupported_metal_linked_functions(san_ll: &str) -> Result<(), String> {
@@ -259,6 +353,24 @@ fn parse_stage_meta(san_ll: &str, stage: passes::Stage) -> StageMeta {
                 entry_name,
             }
         }
+        passes::Stage::Object => {
+            let (kern, entry_name) = meta::parse_air_object_meta_with_entry(san_ll);
+            StageMeta {
+                frag: None,
+                vert: None,
+                kern,
+                entry_name,
+            }
+        }
+        passes::Stage::Mesh => {
+            let (kern, entry_name) = meta::parse_air_mesh_meta_with_entry(san_ll);
+            StageMeta {
+                frag: None,
+                vert: None,
+                kern,
+                entry_name,
+            }
+        }
     }
 }
 
@@ -271,7 +383,56 @@ fn stage_buffer_layouts<'a>(
     match stage {
         passes::Stage::Fragment => frag.map(|meta| &meta.buffer_layouts),
         passes::Stage::Vertex => vert.map(|meta| &meta.buffer_layouts),
-        passes::Stage::Kernel => kern.map(|meta| &meta.buffer_layouts),
+        passes::Stage::Kernel | passes::Stage::Object | passes::Stage::Mesh => {
+            kern.map(|meta| &meta.buffer_layouts)
+        }
+    }
+}
+
+/// Entry parameter indices declared as direct `air.buffer` arguments for a non-kernel stage.
+///
+/// Fragment and vertex metadata store `air.buffer` and `air.indirect_buffer` under the same
+/// [`meta::FragRole::Buffer`]/[`meta::VertRole::Buffer`] role, so the indirect set is subtracted
+/// here. Argument buffers must not become `PhysicalStorageBuffer` roots: their handles select
+/// descriptor slots, they are not addresses.
+fn stage_direct_buffers(
+    stage: passes::Stage,
+    frag: Option<&meta::FragMeta>,
+    vert: Option<&meta::VertMeta>,
+) -> std::collections::HashSet<u32> {
+    let direct = |params: Vec<u32>, indirect: &[u32]| {
+        params
+            .into_iter()
+            .filter(|index| !indirect.contains(index))
+            .collect()
+    };
+    match stage {
+        passes::Stage::Fragment => frag.map_or_else(Default::default, |meta| {
+            direct(
+                meta.roles
+                    .iter()
+                    .filter_map(|(index, role)| {
+                        matches!(role, meta::FragRole::Buffer(_)).then_some(*index)
+                    })
+                    .collect(),
+                &meta.argument_buffer_params,
+            )
+        }),
+        passes::Stage::Vertex => vert.map_or_else(Default::default, |meta| {
+            direct(
+                meta.roles
+                    .iter()
+                    .filter_map(|(index, role)| {
+                        matches!(role, meta::VertRole::Buffer(_)).then_some(*index)
+                    })
+                    .collect(),
+                &meta.argument_buffer_params,
+            )
+        }),
+        // Kernels carry the same fact in `KernMeta::roles`, which the native parser consumes
+        // directly. Keeping this unsigned as an empty set also proves the kernel path did not
+        // acquire stage-only behavior.
+        passes::Stage::Kernel | passes::Stage::Object | passes::Stage::Mesh => Default::default(),
     }
 }
 
@@ -314,7 +475,34 @@ fn build_reflection(
             entry_name,
             options.kernel_local_size,
         ),
+        passes::Stage::Object => reflect::ShaderReflection::from_object(
+            &kern.cloned().unwrap_or_default(),
+            entry_name,
+            options.kernel_local_size,
+        ),
+        passes::Stage::Mesh => reflect::ShaderReflection::from_mesh(
+            &kern.cloned().unwrap_or_default(),
+            entry_name,
+            options.kernel_local_size,
+        ),
     };
+    reflection.normalized_sampler_coordinates = options.normalized_sampler_coordinates;
+    if options.emulated_mesh_payload {
+        if let Some(obj) = reflection.object.as_mut() {
+            obj.emulated_payload = true;
+            obj.payload_stride = obj
+                .has_payload
+                .then(|| reflect::align_up_emulated_payload_stride(obj.payload_size.unwrap_or(0)));
+        }
+        if let Some(mesh) = reflection.mesh.as_mut() {
+            if mesh.has_payload {
+                mesh.emulated_payload = true;
+                mesh.payload_stride = Some(reflect::align_up_emulated_payload_stride(
+                    mesh.payload_size.unwrap_or(0),
+                ));
+            }
+        }
+    }
     if matches!(stage, passes::Stage::Kernel) {
         reflection.kernel_dispatch = Some(
             options
@@ -487,6 +675,7 @@ pub fn translate_sanitized_native_specialized_reflected_with_options(
         tmp,
         options,
         datalayout,
+        Validation::External,
     )
 }
 
@@ -520,7 +709,7 @@ fn translate_sanitized_native_with_options_and_layout(
     if env_vars::retry_debug() {
         eprintln!("[retry-debug] translate: AIR pre-lowering start");
     }
-    let lowered = lower_air_text_if_enabled(san_ll);
+    let lowered = lower_air_text_for_options(san_ll, &options)?;
     let san_ll = lowered.as_ref();
     if env_vars::retry_debug() {
         eprintln!("[retry-debug] translate: AIR pre-lowering complete");
@@ -574,31 +763,76 @@ pub fn translate_sanitized_native_linked_with_options(
     translate_sanitized_native_with_options(&specialized, stage, tmp, options)
 }
 
-/// Resolve exact direct references and function-table contents into one ordinary AIR module.
-/// Consumers that need to inspect or diagnose the pre-emission linked program use the same
-/// specialization contract as linked translation.
+/// Resolve exact direct references, dynamic libraries, and function-table contents into one
+/// ordinary AIR module. Consumers that need to inspect or diagnose the pre-emission linked program
+/// use the same specialization contract as linked translation.
 pub fn specialize_linked_module(
     san_ll: &str,
     stage: passes::Stage,
     linkage: &linked_functions::LinkedFunctionLinkage,
 ) -> Result<String, String> {
+    specialize_linked_module_with_vft(san_ll, stage, linkage).map(|(ll, _)| ll)
+}
+
+/// Like [`specialize_linked_module`], also returning deterministic runtime
+/// `MTLVisibleFunctionTable` metadata (table parameter/Metal buffer bindings and 1-based handle ID
+/// mapping) when runtime visible function tables were lowered.
+pub fn specialize_linked_module_with_vft(
+    san_ll: &str,
+    stage: passes::Stage,
+    linkage: &linked_functions::LinkedFunctionLinkage,
+) -> Result<(String, Option<linked_functions::RuntimeVisibleFunctionTableInfo>), String> {
+    specialize_linked_module_with_tables(san_ll, stage, linkage).map(|(ll, vft, _)| (ll, vft))
+}
+
+/// Like [`specialize_linked_module_with_vft`], also lowering runtime `MTLIntersectionFunctionTable`
+/// bindings and custom bounding-box / triangle any-hit intersection callbacks into bounded
+/// `OpSwitch` dispatch inside `OpRayQueryProceedKHR` loops.
+pub fn specialize_linked_module_with_tables(
+    san_ll: &str,
+    stage: passes::Stage,
+    linkage: &linked_functions::LinkedFunctionLinkage,
+) -> Result<
+    (
+        String,
+        Option<linked_functions::RuntimeVisibleFunctionTableInfo>,
+        Option<linked_functions::RuntimeIntersectionFunctionTableInfo>,
+    ),
+    String,
+> {
     let stage_name = match stage {
         passes::Stage::Kernel => "kernel",
+        passes::Stage::Object => "object",
+        passes::Stage::Mesh => "mesh",
         passes::Stage::Vertex => "vertex",
         passes::Stage::Fragment => "fragment",
     };
     let entry_name = meta::entry_name(san_ll, stage_name)
         .ok_or_else(|| format!("linked translation found no AIR {stage_name} entry"))?;
+    let (specialized, ift_info) =
+        linked_functions::specialize_runtime_intersection_function_tables(
+            san_ll,
+            stage,
+            &entry_name,
+            linkage,
+        )?;
+    let (specialized, vft_info) = linked_functions::specialize_runtime_visible_function_tables(
+        &specialized,
+        stage,
+        &entry_name,
+        linkage,
+    )?;
     let specialized =
-        linked_functions::specialize_visible_function_tables(san_ll, &entry_name, linkage)?;
+        linked_functions::specialize_visible_function_tables(&specialized, &entry_name, linkage)?;
     let specialized =
         linked_functions::specialize_visible_function_references(&specialized, linkage)?;
+    let specialized = linked_functions::link_dynamic_libraries(&specialized, linkage)?;
     let specialized = linked_functions::specialize_opaque_triangle_intersection_tables(
         &specialized,
         &entry_name,
         linkage,
     )?;
-    Ok(specialized)
+    Ok((specialized, vft_info, ift_info))
 }
 
 /// Linked translation with AIR-level function-constant specialization.
@@ -679,9 +913,101 @@ pub fn translate_reflected_with_options(
         tmp,
         options,
         parsed_datalayout,
+        Validation::External,
     )?;
     reflection.datalayout = datalayout;
     Ok((spv, reflection))
+}
+
+/// [`translate_reflected_with_options`] for already-sanitized LLVM IR, with the external `spirv-val`
+/// gate skipped ([`Validation::Skip`]) and no file, process or `tmp` use on the way.
+///
+/// `datalayout` is the value `tools::sanitize_ll_text_with_datalayout` returned with `san_ll`.
+/// Everything else is the reflected carrier the command-line tool runs, including the two
+/// structural rejects that follow the validator (`reject_function_constant_erased_effects`,
+/// `reject_imageblock_only_effects`), so the returned module and reflection are exactly the ones
+/// the command-line tool writes for every module `spirv-val` accepts.
+pub fn translate_sanitized_native_reflected_unvalidated(
+    san_ll: &str,
+    stage: passes::Stage,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    datalayout: Option<&str>,
+) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
+    let (spv, reflection, _) =
+        translate_sanitized_native_reflected_unvalidated_with_buffer_address_mode(
+            san_ll, stage, tmp, options, datalayout,
+        )?;
+    Ok((spv, reflection))
+}
+
+/// The unvalidated reflected carrier plus the selected buffer-address table mode.
+///
+/// This is the same translation as [`translate_sanitized_native_reflected_unvalidated`]. It exists
+/// for the in-process RDNA4 wrapper: only the finished emitter knows whether an ordinary top-level
+/// buffer was lowered through its 64-bit device address, and the wrapper must write the matching
+/// table-size contract after trimming the reflection.
+#[doc(hidden)]
+pub fn translate_sanitized_native_reflected_unvalidated_with_buffer_address_mode(
+    san_ll: &str,
+    stage: passes::Stage,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    datalayout: Option<&str>,
+) -> Result<(Vec<u8>, reflect::ShaderReflection, BufferAddressTableMode), String> {
+    let parsed_datalayout = datalayout.map(layout::AirDataLayout::parse).transpose()?;
+    let (finished, mut reflection) = translate_sanitized_native_reflected_carrier_with_layout(
+        san_ll,
+        stage,
+        tmp,
+        options,
+        parsed_datalayout,
+        Validation::Skip,
+    )?;
+    reflection.datalayout = datalayout.map(str::to_string);
+    Ok((
+        finished.bytes,
+        reflection,
+        finished.buffer_address_table_mode,
+    ))
+}
+
+/// The reflected carrier plus typed source uniformity facts and the exact fragment entries those
+/// facts belong to.
+///
+/// The final module is already canonicalized, so every id names the returned SPIR-V bytes.
+#[doc(hidden)]
+pub fn translate_sanitized_native_reflected_unvalidated_with_uniform_control_proof(
+    san_ll: &str,
+    stage: passes::Stage,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    datalayout: Option<&str>,
+) -> Result<
+    (
+        Vec<u8>,
+        reflect::ShaderReflection,
+        BufferAddressTableMode,
+        UniformControlProof,
+    ),
+    String,
+> {
+    let parsed_datalayout = datalayout.map(layout::AirDataLayout::parse).transpose()?;
+    let (finished, mut reflection) = translate_sanitized_native_reflected_carrier_with_layout(
+        san_ll,
+        stage,
+        tmp,
+        options,
+        parsed_datalayout,
+        Validation::Skip,
+    )?;
+    reflection.datalayout = datalayout.map(str::to_string);
+    Ok((
+        finished.bytes,
+        reflection,
+        finished.buffer_address_table_mode,
+        finished.uniform_control_proof,
+    ))
 }
 
 /// Reflect sanitized AIR without requiring its executable lowering to be supported yet.
@@ -713,7 +1039,7 @@ pub fn reflect_sanitized(
     stage: passes::Stage,
     options: passes::TransformOptions,
 ) -> Result<reflect::ShaderReflection, String> {
-    let lowered = lower_air_text_if_enabled(san_ll);
+    let lowered = lower_air_text_for_options(san_ll, &options)?;
     let san_ll = lowered.as_ref();
     let stage_meta = parse_stage_meta(san_ll, stage);
     let options = options_for_air(san_ll, options)?;
@@ -729,8 +1055,10 @@ pub fn reflect_sanitized(
     reflection.function_constants = meta::parse_function_constants(san_ll);
     reflection.refine_buffer_access_from_entry(san_ll);
     reflection.add_static_samplers(san_ll)?;
-    if stage == passes::Stage::Kernel
-        && native::requires_device_address_model_for_source(
+    if matches!(
+        stage,
+        passes::Stage::Kernel | passes::Stage::Object | passes::Stage::Mesh
+    ) && native::requires_device_address_model_for_source(
             san_ll,
             stage_meta.kern.as_ref(),
             stage_meta.entry_name.as_deref(),
@@ -767,7 +1095,14 @@ pub fn translate_sanitized_native_reflected(
     options: passes::TransformOptions,
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
     let datalayout = layout::AirDataLayout::from_ir(san_ll)?;
-    translate_sanitized_native_reflected_with_layout(san_ll, stage, tmp, options, datalayout)
+    translate_sanitized_native_reflected_with_layout(
+        san_ll,
+        stage,
+        tmp,
+        options,
+        datalayout,
+        Validation::External,
+    )
 }
 
 fn translate_sanitized_native_reflected_with_layout(
@@ -776,8 +1111,23 @@ fn translate_sanitized_native_reflected_with_layout(
     tmp: &Path,
     options: passes::TransformOptions,
     datalayout: Option<layout::AirDataLayout>,
+    validation: Validation,
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
-    let lowered = lower_air_text_if_enabled(san_ll);
+    let (finished, reflection) = translate_sanitized_native_reflected_carrier_with_layout(
+        san_ll, stage, tmp, options, datalayout, validation,
+    )?;
+    Ok((finished.bytes, reflection))
+}
+
+fn translate_sanitized_native_reflected_carrier_with_layout(
+    san_ll: &str,
+    stage: passes::Stage,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    datalayout: Option<layout::AirDataLayout>,
+    validation: Validation,
+) -> Result<(FinishedModule, reflect::ShaderReflection), String> {
+    let lowered = lower_air_text_for_options(san_ll, &options)?;
     let san_ll = lowered.as_ref();
     reject_unsupported_metal_linked_functions(san_ll)?;
     let stage_meta = parse_stage_meta(san_ll, stage);
@@ -794,7 +1144,6 @@ fn translate_sanitized_native_reflected_with_layout(
     validate_reflected_runtime_storage_images(&reflection, &options)?;
     reflection.function_constants = meta::parse_function_constants(san_ll);
     reflection.refine_buffer_access_from_entry(san_ll);
-    reflection.add_static_samplers(san_ll)?;
     reflection.validate_descriptor_abi()?;
     let finished = translate_sanitized_with_meta_prevalidated_carrier(
         san_ll,
@@ -806,10 +1155,21 @@ fn translate_sanitized_native_reflected_with_layout(
         tmp,
         options,
         datalayout,
+        validation,
     )?;
     // The emitter decides whether the constructed pointer graph needs an address table; reflection
     // no longer predicts that from the AIR text when a module is in hand to be read.
     reflection.reconcile_buffer_address_table(&finished.module);
+    reflection.reconcile_argument_resource_tables(
+        &finished.module,
+        options.normalized_sampler_coordinates,
+        &finished.null_shapes,
+    )?;
+    // Token-backed samplers occupy set 4, leaving their former stage-local slots for constexprs.
+    reflection.add_static_samplers(san_ll)?;
+    reflection.reconcile_sampler_operation_usage(&finished.module);
+    reflection.retract_unbound_embedded_resources(&finished.module);
+    reflection.reconcile_sampler_coordinate_flags(&finished.module);
     // Nothing in the AIR metadata describes a descriptor the passes invented to type an AIR value,
     // so only the module and the pass that made it can say a consumer has to bind one.
     reflection.report_synthesized_placeholders(
@@ -823,9 +1183,11 @@ fn translate_sanitized_native_reflected_with_layout(
     // drops it. Asking a consumer for a `VkSampler` at a binding the module does not declare is
     // asking for a descriptor nothing can read.
     reflection.retract_unbound_static_samplers(&finished.module);
+    reflection.reconcile_mesh_stage(&finished.module);
+    reflection.reconcile_ray_query_resources(&finished.module);
     reflection.add_buffer_footprints(&finished.module)?;
     reflection.validate_descriptor_abi()?;
-    Ok((finished.bytes, reflection))
+    Ok((finished, reflection))
 }
 
 /// Emit and finish the primary representation without invoking `spirv-val`. This is the byte-drift
@@ -893,6 +1255,7 @@ fn emit_finish_primary_module(
         kern,
         entry_name,
         stage_buffer_layouts(stage, frag, vert, kern),
+        &stage_direct_buffers(stage, frag, vert),
     )
     .and_then(|emitted| {
         finish_module(
@@ -951,20 +1314,35 @@ struct FinishedModule {
     /// The same module represented by `bytes`, retained for owned construction consumers.
     module: Module,
     bytes: Vec<u8>,
+    /// The address-table contract selected by the emitter representation that produced `module`.
+    buffer_address_table_mode: BufferAddressTableMode,
     /// Bindings of descriptors the passes synthesized with no Metal argument behind them, filtered
     /// to those this module still declares. Only the passes know these exist; reflection reports
     /// them from here so a consumer's descriptor-set layout covers them.
     placeholder_descriptor_bindings: Vec<u32>,
+    null_shapes: Vec<u32>,
+    /// Typed `air.is_uniform` proof at the final canonical ids. The cached GPU argument pass binds
+    /// this proof to the exact SPIR-V bytes with a content hash before using it.
+    uniform_control_proof: UniformControlProof,
 }
 
 impl FinishedModule {
     /// Seal one finished owned module and its only serialized representation together.
-    fn new(module: Module, placeholder_descriptor_bindings: Vec<u32>) -> Self {
+    fn new(
+        module: Module,
+        buffer_address_table_mode: BufferAddressTableMode,
+        placeholder_descriptor_bindings: Vec<u32>,
+        null_shapes: Vec<u32>,
+        uniform_control_proof: UniformControlProof,
+    ) -> Self {
         let bytes = assemble_finished_module(&module);
         Self {
             module,
             bytes,
+            buffer_address_table_mode,
             placeholder_descriptor_bindings,
+            null_shapes,
+            uniform_control_proof,
         }
     }
 }
@@ -1052,6 +1430,13 @@ fn finish_module(
     options: passes::TransformOptions,
     construction: FinishConstruction,
 ) -> Result<FinishedModule, FinishFailure> {
+    let buffer_address_table_mode = if !emitted.sidecar.buffer_registry_guards.is_empty() {
+        BufferAddressTableMode::RegistryV3
+    } else if emitted.sidecar.large_buffer_addressing {
+        BufferAddressTableMode::AddressLengthAccessV2
+    } else {
+        BufferAddressTableMode::LegacyV1
+    };
     emitted.sidecar.air_data_layout = air_data_layout.cloned();
     let retry_debug = env_vars::retry_debug();
     if retry_debug {
@@ -1080,6 +1465,7 @@ fn finish_module(
         module: mut out,
         mut sidecar,
         placeholder_descriptor_bindings,
+        null_shapes,
     } = passes::transform_with_options_and_sidecar(
         emitted.module,
         emitted.sidecar,
@@ -1183,7 +1569,90 @@ fn finish_module(
         .into_iter()
         .filter(|binding| declared.contains(binding))
         .collect::<Vec<_>>();
-    let finished = FinishedModule::new(out, placeholder_descriptor_bindings);
+    let mut uniform_value_facts = sidecar
+        .uniform_value_facts
+        .iter()
+        .filter_map(|fact| {
+            let function = out.functions.iter().find(|function| {
+                function
+                    .def
+                    .as_ref()
+                    .and_then(|definition| definition.result_id)
+                    == Some(fact.function)
+            })?;
+            function
+                .all_inst_iter()
+                .any(|instruction| instruction.result_id == Some(fact.value))
+                .then_some((fact.function, fact.value))
+        })
+        .collect::<Vec<_>>();
+    uniform_value_facts.sort_unstable();
+    uniform_value_facts.dedup();
+    let mut uniform_control_entries = out
+        .entry_points
+        .iter()
+        .filter(|entry| {
+            entry.operands.first()
+                == Some(&spirv_module::Operand::ExecutionModel(
+                    spirv::ExecutionModel::Fragment,
+                ))
+        })
+        .filter_map(|entry| match entry.operands.as_slice() {
+            [
+                spirv_module::Operand::ExecutionModel(_),
+                spirv_module::Operand::IdRef(function),
+                spirv_module::Operand::LiteralString(name),
+                ..,
+            ] => Some(UniformControlEntry {
+                function: *function,
+                name: name.clone(),
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    uniform_control_entries.sort_by(|left, right| {
+        (left.function, left.name.as_str()).cmp(&(right.function, right.name.as_str()))
+    });
+    uniform_control_entries.dedup();
+    let uniform_control_proof = UniformControlProof {
+        entries: uniform_control_entries,
+        values: uniform_value_facts
+            .into_iter()
+            .map(|(function, value)| UniformControlValue { function, value })
+            .collect(),
+        sampling_coordinates: {
+            let definitions = out
+                .all_inst_iter()
+                .filter_map(|i| Some((i.result_id?, i)))
+                .collect::<std::collections::HashMap<_, _>>();
+            let mut facts = sidecar
+                .source_sample_coordinates
+                .iter()
+                .copied()
+                .filter(|fact| {
+                    definitions.get(&fact.sample).is_some_and(|i| {
+                        matches!(
+                            i.class.opcode,
+                            spirv::Op::ImageSampleImplicitLod
+                                | spirv::Op::ImageSampleDrefImplicitLod
+                                | spirv::Op::ImageSparseSampleImplicitLod
+                                | spirv::Op::ImageSparseSampleDrefImplicitLod
+                        )
+                    }) && definitions.contains_key(&fact.coordinate)
+                })
+                .collect::<Vec<_>>();
+            facts.sort_unstable_by_key(|fact| (fact.sample, fact.coordinate));
+            facts.dedup();
+            facts
+        },
+    };
+    let finished = FinishedModule::new(
+        out,
+        buffer_address_table_mode,
+        placeholder_descriptor_bindings,
+        null_shapes,
+        uniform_control_proof,
+    );
     if retry_debug {
         eprintln!("[retry-debug] finish: assembly complete");
     }
@@ -1240,6 +1709,7 @@ pub fn translate_raw_tiers_probe(
                 stage_meta.vert.as_ref(),
                 stage_meta.kern.as_ref(),
             ),
+            &stage_direct_buffers(stage, stage_meta.frag.as_ref(), stage_meta.vert.as_ref()),
             &Default::default(),
             &Default::default(),
         )),
@@ -1255,6 +1725,7 @@ pub fn translate_raw_tiers_probe(
                     stage_meta.vert.as_ref(),
                     stage_meta.kern.as_ref(),
                 ),
+                &stage_direct_buffers(stage, stage_meta.frag.as_ref(), stage_meta.vert.as_ref()),
                 &Default::default(),
                 &Default::default(),
             ),
@@ -1289,6 +1760,7 @@ pub fn translate_bda_probe(
             stage_meta.vert.as_ref(),
             stage_meta.kern.as_ref(),
         ),
+        &stage_direct_buffers(stage, stage_meta.frag.as_ref(), stage_meta.vert.as_ref()),
         &Default::default(),
         &Default::default(),
     )
@@ -1325,7 +1797,16 @@ fn translate_sanitized_with_meta(
     // prevalidated core below.
     passes::validate_kernel_dispatch_options(stage, options)?;
     translate_sanitized_with_meta_prevalidated_carrier(
-        san_ll, stage, frag, vert, kern, entry_name, tmp, options, datalayout,
+        san_ll,
+        stage,
+        frag,
+        vert,
+        kern,
+        entry_name,
+        tmp,
+        options,
+        datalayout,
+        Validation::External,
     )
     .map(|finished| finished.bytes)
 }
@@ -1343,6 +1824,7 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
     tmp: &Path,
     options: passes::TransformOptions,
     datalayout: Option<layout::AirDataLayout>,
+    validation: Validation,
 ) -> Result<FinishedModule, String> {
     let retry_debug_on = env_vars::retry_debug();
     if retry_debug_on {
@@ -1360,6 +1842,7 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
         rc.kern,
         rc.entry_name,
         stage_buffer_layouts(rc.stage, rc.frag, rc.vert, rc.kern),
+        &stage_direct_buffers(rc.stage, rc.frag, rc.vert),
     );
     let primary_finished = match primary_emitted {
         Ok(emitted) => {
@@ -1392,7 +1875,9 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
         if let Some(path) = env_vars::retry_dump() {
             let _ = std::fs::write(path, &constructed.bytes);
         }
-        tools::spirv_val_bytes(&constructed.bytes, tmp)?;
+        if validation == Validation::External {
+            tools::spirv_val_bytes(&constructed.bytes, tmp)?;
+        }
         reject_function_constant_erased_effects(san_ll, &constructed.module)?;
         reject_imageblock_only_effects(san_ll, &constructed.module)?;
         if retry_debug_on {
@@ -1699,6 +2184,11 @@ entry:
                 stage_meta.frag.as_ref(),
                 stage_meta.vert.as_ref(),
                 stage_meta.kern.as_ref(),
+            ),
+            &stage_direct_buffers(
+                passes::Stage::Kernel,
+                stage_meta.frag.as_ref(),
+                stage_meta.vert.as_ref(),
             ),
         )
         .expect("production emitter consumes threaded metadata");

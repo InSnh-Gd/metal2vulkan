@@ -129,7 +129,7 @@ impl Graph {
     ///
     /// Dense block indices are what [`crate::native::dominators`] speaks, and the label ordering
     /// this graph already keeps makes the translation a single pass each way.
-    fn dominators(&self) -> Dominators {
+    pub(super) fn dominators(&self) -> Dominators {
         let index = self
             .successors
             .keys()

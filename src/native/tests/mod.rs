@@ -2,6 +2,7 @@
 // submodules declared below (buffers/control_flow/textures/… — the T1 split); this file keeps only the
 // imports the helpers need. Each submodule re-imports the emitter/cfg/ir surface it exercises and globs
 // `use super::*` to reach these helpers.
+use crate::native::cfg::id_ref_operand;
 use crate::spirv_module::Operand;
 use crate::spirv_module::{load_bytes, Module};
 use spirv::{Decoration, Op, StorageClass, Word};
@@ -10,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 mod bounded_work;
 mod buffers;
 mod control_flow;
+mod float_to_int_convert;
 mod interface;
 mod intrinsics;
 mod misc;
@@ -19,6 +21,124 @@ mod types;
 
 fn asm_has_line(asm: &str, needle: &str) -> bool {
     asm.lines().any(|line| line.trim() == needle)
+}
+
+fn physical_memory_operations(
+    module: &Module,
+    opcode: Op,
+) -> Vec<&crate::spirv_module::Instruction> {
+    let definitions = module
+        .all_inst_iter()
+        .filter_map(|inst| Some((inst.result_id?, inst)))
+        .collect::<HashMap<_, _>>();
+    module
+        .all_inst_iter()
+        .filter(|inst| {
+            inst.class.opcode == opcode
+                && inst
+                    .operands
+                    .first()
+                    .and_then(id_ref_operand)
+                    .and_then(|pointer| definitions.get(&pointer))
+                    .and_then(|pointer| pointer.result_type)
+                    .and_then(|ty| pointer_type_storage_class(module, ty))
+                    == Some(StorageClass::PhysicalStorageBuffer)
+        })
+        .collect()
+}
+
+fn assert_physical_memory_bytes(module: &Module, load_bytes: u64, store_bytes: u64, checked: bool) {
+    let definitions = module
+        .all_inst_iter()
+        .filter_map(|inst| Some((inst.result_id?, inst)))
+        .collect::<HashMap<_, _>>();
+    fn value_bytes(module: &Module, ty: Word) -> u64 {
+        let def = module
+            .types_global_values
+            .iter()
+            .find(|inst| inst.result_id == Some(ty))
+            .unwrap();
+        match (def.class.opcode, def.operands.as_slice()) {
+            (Op::TypeInt | Op::TypeFloat, [Operand::LiteralBit32(bits), ..]) => {
+                u64::from(*bits).div_ceil(8)
+            }
+            (Op::TypeVector, [Operand::IdRef(elem), Operand::LiteralBit32(lanes)]) => {
+                value_bytes(module, *elem) * u64::from(*lanes)
+            }
+            _ => panic!("unexpected memory value type: {def:?}"),
+        }
+    }
+    for (opcode, expected) in [(Op::Load, load_bytes), (Op::Store, store_bytes)] {
+        let accesses = physical_memory_operations(module, opcode);
+        let bytes: u64 = accesses
+            .iter()
+            .map(|inst| {
+                let ty = match opcode {
+                    Op::Load => inst.result_type.unwrap(),
+                    _ => definitions[&inst.operands.get(1).and_then(id_ref_operand).unwrap()]
+                        .result_type
+                        .unwrap(),
+                };
+                value_bytes(module, ty)
+            })
+            .sum();
+        assert_eq!(bytes, expected, "{opcode:?}: {accesses:?}");
+        if !checked {
+            continue;
+        }
+        for access in accesses {
+            let block = module
+                .functions
+                .iter()
+                .flat_map(|function| &function.blocks)
+                .find(|block| {
+                    block
+                        .instructions
+                        .iter()
+                        .any(|inst| std::ptr::eq(inst, access))
+                })
+                .unwrap();
+            let label = block
+                .label
+                .as_ref()
+                .and_then(|inst| inst.result_id)
+                .unwrap();
+            let guards = module
+                .all_inst_iter()
+                .filter_map(|inst| match (inst.class.opcode, inst.operands.as_slice()) {
+                    (
+                        Op::BranchConditional,
+                        [Operand::IdRef(condition), Operand::IdRef(target), ..],
+                    ) if *target == label => Some(*condition),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(!guards.is_empty(), "unguarded physical access: {access:?}");
+            let mut pending = guards;
+            let mut seen = HashSet::new();
+            let mut opcodes = HashSet::new();
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some(inst) = definitions.get(&id) {
+                    opcodes.insert(inst.class.opcode);
+                    pending.extend(inst.operands.iter().filter_map(id_ref_operand));
+                }
+            }
+            for required in [
+                Op::UGreaterThanEqual,
+                Op::ULessThanEqual,
+                Op::BitwiseAnd,
+                Op::IEqual,
+            ] {
+                assert!(
+                    opcodes.contains(&required),
+                    "physical access lost {required:?}: {access:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Isolate non-dispatch lowering tests from the safe dynamic-grid prologue. Tests using this helper
@@ -169,6 +289,14 @@ fn is_unsigned_int_vector(module: &Module, ty: Word, bits: u32, lanes: u32) -> b
             && inst.result_id == Some(elem)
             && inst.operands.first() == Some(&Operand::LiteralBit32(bits))
             && inst.operands.get(1) == Some(&Operand::LiteralBit32(0))
+    })
+}
+
+fn is_unsigned_int_scalar(module: &Module, ty: Word, bits: u32) -> bool {
+    module.types_global_values.iter().any(|inst| {
+        inst.class.opcode == Op::TypeInt
+            && inst.result_id == Some(ty)
+            && inst.operands.as_slice() == [Operand::LiteralBit32(bits), Operand::LiteralBit32(0)]
     })
 }
 

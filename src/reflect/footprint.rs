@@ -113,6 +113,12 @@ struct Address {
     offset: Option<ScalarExpr>,
 }
 
+#[derive(Clone, Debug)]
+struct BufferAddressTable {
+    variables: HashSet<Word>,
+    rows: BTreeMap<u32, BTreeSet<DescriptorKey>>,
+}
+
 #[derive(Default)]
 struct Decorations {
     descriptor_sets: HashMap<Word, u32>,
@@ -138,6 +144,8 @@ pub(super) struct Analyzer<'a> {
     decorations: Decorations,
     roots: HashMap<Word, DescriptorKey>,
     pointer_addresses: HashMap<Word, Vec<Address>>,
+    integer_addresses: HashMap<Word, Vec<Address>>,
+    buffer_address_table: Option<BufferAddressTable>,
     scalar_memo: HashMap<Word, Option<ScalarExpr>>,
     scalar_visiting: HashSet<Word>,
 }
@@ -156,7 +164,9 @@ pub(super) fn attach_buffer_footprints(
         return Ok(());
     }
 
-    let mut analyzer = Analyzer::new(module, &target_bindings);
+    let address_table = buffer_address_table(reflection, module);
+    let mut analyzer =
+        Analyzer::new_with_buffer_address_table(module, &target_bindings, address_table);
     let analysis = analyzer.analyze();
     // Under the Logical addressing model every access reaches memory through a declared variable,
     // so a descriptor the finished module never declares executes exactly zero bytes.
@@ -311,8 +321,50 @@ fn binding_supports_footprint(binding: &ResourceBinding) -> bool {
     ) && binding.descriptor.is_some()
 }
 
+fn buffer_address_table(
+    reflection: &ShaderReflection,
+    module: &Module,
+) -> Option<BufferAddressTable> {
+    let table_keys = reflection
+        .bindings
+        .iter()
+        .filter(|binding| binding.kind == ResourceKind::BufferAddressTable)
+        .filter_map(|binding| binding.descriptor.map(DescriptorKey::from))
+        .collect::<BTreeSet<_>>();
+    if table_keys.is_empty() {
+        return None;
+    }
+    let variables = descriptor_keys(module)
+        .into_iter()
+        .filter_map(|(variable, key)| table_keys.contains(&key).then_some(variable))
+        .collect::<HashSet<_>>();
+    if variables.is_empty() {
+        return None;
+    }
+    let mut rows = BTreeMap::<u32, BTreeSet<DescriptorKey>>::new();
+    for binding in reflection
+        .bindings
+        .iter()
+        .filter(|binding| binding_supports_footprint(binding))
+    {
+        let Some(key) = binding.descriptor.map(DescriptorKey::from) else {
+            continue;
+        };
+        rows.entry(binding.metal_index).or_default().insert(key);
+    }
+    Some(BufferAddressTable { variables, rows })
+}
+
 impl<'a> Analyzer<'a> {
     pub(super) fn new(module: &'a Module, targets: &BTreeSet<DescriptorKey>) -> Self {
+        Self::new_with_buffer_address_table(module, targets, None)
+    }
+
+    fn new_with_buffer_address_table(
+        module: &'a Module,
+        targets: &BTreeSet<DescriptorKey>,
+        buffer_address_table: Option<BufferAddressTable>,
+    ) -> Self {
         let definitions = module
             .all_inst_iter()
             .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction)))
@@ -357,6 +409,8 @@ impl<'a> Analyzer<'a> {
             decorations,
             roots,
             pointer_addresses,
+            integer_addresses: HashMap::new(),
+            buffer_address_table,
             scalar_memo: HashMap::new(),
             scalar_visiting: HashSet::new(),
         }
@@ -488,29 +542,25 @@ impl<'a> Analyzer<'a> {
         let limit = self.definitions.len().saturating_add(1);
         for _ in 0..limit {
             let mut changed = false;
-            let mut pointer_ids = self
-                .value_types
-                .iter()
-                .filter_map(|(id, ty)| self.pointer_pointee(*ty).map(|_| *id))
-                .collect::<Vec<_>>();
+            let mut value_ids = self.value_types.keys().copied().collect::<Vec<_>>();
             // Final modules have canonical serialized-order ids. Walking in that order propagates
             // ordinary def-before-use chains in one pass and leaves only genuine phi cycles for
             // later fixed-point rounds; HashMap iteration order must not control runtime.
-            pointer_ids.sort_unstable();
-            for id in pointer_ids {
+            value_ids.sort_unstable();
+            for id in value_ids {
                 if self.roots.contains_key(&id) {
                     continue;
                 }
-                let mut derived = self.derive_pointer_addresses(id);
-                if derived.is_empty() {
-                    continue;
+                if self
+                    .value_types
+                    .get(&id)
+                    .is_some_and(|ty| self.pointer_pointee(*ty).is_some())
+                {
+                    let derived_pointer = self.derive_pointer_addresses(id);
+                    changed |= extend_addresses(&mut self.pointer_addresses, id, derived_pointer);
                 }
-                normalize_addresses(&mut derived);
-                let current = self.pointer_addresses.entry(id).or_default();
-                let previous = current.clone();
-                current.extend(derived);
-                normalize_addresses(current);
-                changed |= *current != previous;
+                let derived_integer = self.derive_integer_addresses(id);
+                changed |= extend_addresses(&mut self.integer_addresses, id, derived_integer);
             }
             if !changed {
                 break;
@@ -599,11 +649,190 @@ impl<'a> Analyzer<'a> {
                         .unwrap_or_default()
                 })
                 .collect(),
-            // A pointer loaded from memory or reconstructed from an integer denotes another address
-            // domain. It does not inherit the bytes of the slot/address-table entry it was loaded from.
-            Op::Load | Op::ConvertUToPtr | Op::FunctionParameter | Op::Variable => Vec::new(),
+            Op::ConvertUToPtr => instruction
+                .operands
+                .first()
+                .and_then(id_ref)
+                .and_then(|source| self.integer_addresses.get(&source).cloned())
+                .unwrap_or_default(),
+            // A pointer loaded from memory denotes another address domain. It does not inherit the
+            // bytes of the slot/address-table entry it was loaded from.
+            Op::Load | Op::FunctionParameter | Op::Variable => Vec::new(),
             _ => self.unknown_pointer_operands(instruction),
         }
+    }
+
+    fn derive_integer_addresses(&mut self, id: Word) -> Vec<Address> {
+        let Some(instruction) = self.definitions.get(&id).copied() else {
+            return Vec::new();
+        };
+        match instruction.class.opcode {
+            // The executor supplies each buffer address as `{ low: uint, high: uint }`. The emitter
+            // lowers the u64 value to `u64(low) | (u64(high) << 32)`, so recover the table row from
+            // that exact shape rather than treating any bitwise-or as an address.
+            Op::BitwiseOr => self
+                .buffer_table_address_roots(instruction)
+                .into_iter()
+                .map(|root| Address {
+                    root,
+                    offset: Some(ScalarExpr::default()),
+                })
+                .collect(),
+            Op::Select => instruction
+                .operands
+                .get(1..3)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(id_ref)
+                .flat_map(|source| {
+                    self.integer_addresses
+                        .get(&source)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect(),
+            Op::Phi => instruction
+                .operands
+                .iter()
+                .step_by(2)
+                .filter_map(id_ref)
+                .flat_map(|source| {
+                    self.integer_addresses
+                        .get(&source)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect(),
+            Op::IAdd | Op::ISub => self.offset_integer_addresses(instruction),
+            Op::CopyObject | Op::Bitcast | Op::ConvertPtrToU => instruction
+                .operands
+                .first()
+                .and_then(id_ref)
+                .and_then(|source| {
+                    self.integer_addresses
+                        .get(&source)
+                        .or_else(|| self.pointer_addresses.get(&source))
+                        .cloned()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn offset_integer_addresses(&mut self, instruction: &Instruction) -> Vec<Address> {
+        let lhs = instruction.operands.first().and_then(id_ref);
+        let rhs = instruction.operands.get(1).and_then(id_ref);
+        let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
+            return Vec::new();
+        };
+        let lhs_addresses = self.integer_addresses.get(&lhs).cloned();
+        let rhs_addresses = self.integer_addresses.get(&rhs).cloned();
+        let (addresses, delta_id, subtract) =
+            match (instruction.class.opcode, lhs_addresses, rhs_addresses) {
+                (Op::IAdd, Some(addresses), None) => (addresses, rhs, false),
+                (Op::IAdd, None, Some(addresses)) => (addresses, lhs, false),
+                (Op::ISub, Some(addresses), None) => (addresses, rhs, true),
+                (Op::ISub, None, Some(addresses)) => {
+                    return addresses
+                        .into_iter()
+                        .map(|address| Address {
+                            root: address.root,
+                            offset: None,
+                        })
+                        .collect();
+                }
+                (_, Some(addresses), Some(_)) => {
+                    return addresses
+                        .into_iter()
+                        .map(|address| Address {
+                            root: address.root,
+                            offset: None,
+                        })
+                        .collect();
+                }
+                (_, None, _) => return Vec::new(),
+                _ => return Vec::new(),
+            };
+        let delta = self.scalar_expr(delta_id);
+        addresses
+            .into_iter()
+            .map(|address| Address {
+                root: address.root,
+                offset: address.offset.and_then(|offset| {
+                    delta.as_ref().and_then(|delta| {
+                        if subtract {
+                            offset.checked_sub(delta)
+                        } else {
+                            offset.checked_add(delta)
+                        }
+                    })
+                }),
+            })
+            .collect()
+    }
+
+    fn buffer_table_address_roots(&self, instruction: &Instruction) -> Vec<DescriptorKey> {
+        let Some((low, high)) = self.recomposed_u64_halves(instruction) else {
+            return Vec::new();
+        };
+        let Some((low_row, low_component)) = self.buffer_table_word(low) else {
+            return Vec::new();
+        };
+        let Some((high_row, high_component)) = self.buffer_table_word(high) else {
+            return Vec::new();
+        };
+        if low_row != high_row || (low_component, high_component) != (0, 1) {
+            return Vec::new();
+        }
+        self.buffer_address_table
+            .as_ref()
+            .and_then(|table| table.rows.get(&low_row))
+            .map(|roots| roots.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Decode the exact `table[0, location, component]` load the buffer-address pass emits.
+    fn buffer_table_word(&self, load_id: Word) -> Option<(u32, u32)> {
+        let load = self.definitions.get(&load_id).copied()?;
+        if load.class.opcode != Op::Load {
+            return None;
+        }
+        let load_ty = load.result_type?;
+        let load_ty = self.definitions.get(&load_ty).copied()?;
+        if load_ty.class.opcode != Op::TypeInt
+            || load_ty.operands.first().and_then(literal_u32) != Some(32)
+            || load_ty.operands.get(1).and_then(literal_u32) != Some(0)
+        {
+            return None;
+        }
+        let pointer = load.operands.first().and_then(id_ref)?;
+        let access = self.definitions.get(&pointer).copied()?;
+        if !matches!(
+            access.class.opcode,
+            Op::AccessChain | Op::InBoundsAccessChain
+        ) || access.operands.len() != 4
+        {
+            return None;
+        }
+        let table_variable = access.operands.first().and_then(id_ref)?;
+        let table = self.buffer_address_table.as_ref()?;
+        if !table.variables.contains(&table_variable) {
+            return None;
+        }
+        let constant = |index| {
+            access
+                .operands
+                .get(index)
+                .and_then(id_ref)
+                .and_then(|id| self.constants.get(&id).copied())
+        };
+        if constant(1) != Some(0) {
+            return None;
+        }
+        Some((
+            u32::try_from(constant(2)?).ok()?,
+            u32::try_from(constant(3)?).ok()?,
+        ))
     }
 
     fn offset_addresses(&self, base: Word, delta: Option<ScalarExpr>) -> Vec<Address> {
@@ -1536,6 +1765,22 @@ fn normalize_addresses(addresses: &mut Vec<Address>) {
             .map(|root| Address { root, offset: None })
             .collect();
     }
+}
+
+fn extend_addresses(
+    addresses: &mut HashMap<Word, Vec<Address>>,
+    id: Word,
+    mut derived: Vec<Address>,
+) -> bool {
+    if derived.is_empty() {
+        return false;
+    }
+    normalize_addresses(&mut derived);
+    let current = addresses.entry(id).or_default();
+    let previous = current.clone();
+    current.extend(derived);
+    normalize_addresses(current);
+    *current != previous
 }
 
 #[cfg(test)]

@@ -20,8 +20,8 @@
 //! carries the same texture the Metal handle referenced. Floor-safe: fires ONLY on a param the
 //! stage-input pass bound as `ImageArray` (a texture-handle array shape whose real handle loads the
 //! single-image path mis-emits as an illegal `OpLoad` of a pointer from an image); no single-texture
-//! case is touched. The index is `air.is_uniform`-marked in the source, so plain uniform indexing is
-//! legal (no `ShaderNonUniform`).
+//! case is touched. The final descriptor-indexing pass conservatively marks runtime resource
+//! selections non-uniform, including the resulting sampled image.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -487,22 +487,28 @@ pub(crate) fn sink_loop_header_texture_array_loads(ctx: &mut Ctx, entry_idx: usi
 fn is_texture_intrinsic(name: &str) -> bool {
     name.starts_with("air.sample_texture")
         || name.starts_with("air.sample_depth")
+        || name.starts_with("air.sample_compare_depth")
         || name.starts_with("air.read_texture")
         || name.starts_with("air.read_depth")
         || name.starts_with("air.write_texture")
         || name.starts_with("air.gather_texture")
+        || name.starts_with("air.gather_compare_depth")
         || name.starts_with("air.gather_depth")
         || name.starts_with("air.get_width_texture")
         || name.starts_with("air.get_height_texture")
         || name.starts_with("air.get_depth_texture")
         || name.starts_with("air.get_array_size_texture")
+        || name.starts_with("air.get_array_size_depth")
         || name.starts_with("air.get_width_depth")
         || name.starts_with("air.get_height_depth")
         || name.starts_with("air.get_depth_depth")
         || name.starts_with("air.get_num_mip_levels_texture")
         || name.starts_with("air.get_num_mip_levels_depth")
         || name.starts_with("air.get_num_samples_texture")
-        || name.starts_with("air.is_null_texture")
+        || name.starts_with("air.get_num_samples_depth")
+        || name.starts_with("air.calculate_clamped_lod_texture")
+        || name.starts_with("air.calculate_unclamped_lod_texture")
+        || crate::air_intrinsics::is_null_texture_intrinsic(name)
 }
 fn image_type_is_storage(ctx: &Ctx, image_ty: Word) -> bool {
     type_def_of(ctx, image_ty)

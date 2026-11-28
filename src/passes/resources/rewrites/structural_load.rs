@@ -169,8 +169,22 @@ pub(in crate::passes) fn flattened_workgroup_leaf_rewrite(
         return None;
     }
     let leaf_count = homogeneous_leaf_count(types, indexed_pointee, desired_pointee)?;
-    if leaf_count <= 1 {
+    if leaf_count == 0 {
         return None;
+    }
+    if leaf_count == 1 {
+        let path = path_to_leaf(types, indexed_pointee, desired_pointee)?;
+        if path.is_empty() {
+            return None;
+        }
+        let ptr_ty = ctx.ty_ptr(StorageClass::Workgroup, desired_pointee);
+        let mut operands = Vec::with_capacity(2 + path.len());
+        operands.push(Operand::IdRef(*base));
+        operands.push(Operand::IdRef(*flat_index));
+        for member in path {
+            operands.push(Operand::IdRef(ctx.const_uint(member)));
+        }
+        return Some((ptr_ty, operands));
     }
     let (record_index, leaf_index) = split_flat_workgroup_index(
         ctx,

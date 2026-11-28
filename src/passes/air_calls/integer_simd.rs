@@ -1133,6 +1133,21 @@ pub(in crate::passes) fn lower_simd_op(
         if !is_bool_type(ctx, rty) {
             return Err(format!("{name} result type is not bool"));
         }
+        if let Some(function) = ctx
+            .air_call_body
+            .as_ref()
+            .and_then(|body| ctx.module.functions.get(body.function))
+            .and_then(|function| function.def.as_ref())
+            .and_then(|definition| definition.result_id)
+        {
+            let fact = crate::emit_sidecar::UniformValueFact {
+                function,
+                value: args[0],
+            };
+            if !ctx.emit_sidecar.uniform_value_facts.contains(&fact) {
+                ctx.emit_sidecar.uniform_value_facts.push(fact);
+            }
+        }
         let asserted = ctx.const_bool_of(rty, true);
         return Ok(Some(vec![Instruction::new(
             Op::CopyObject,
@@ -1149,6 +1164,11 @@ pub(in crate::passes) fn lower_simd_op(
     }
     if name == "air.simd_ballot.i64" && args.len() == 1 {
         return lower_simd_ballot(ctx, res, rty, args[0]).map(Some);
+    }
+    if name == "air.simd_active_threads_mask.i64" && args.is_empty() {
+        let bool_ty = ctx.ty_bool();
+        let active = ctx.const_bool_of(bool_ty, true);
+        return lower_simd_ballot(ctx, res, rty, active).map(Some);
     }
     if name == "air.quad_active_threads_mask" && args.is_empty() {
         return lower_quad_active_threads_mask(ctx, res, rty).map(Some);
@@ -1258,10 +1278,13 @@ pub(in crate::passes) fn lower_simd_op(
     if name.starts_with("air.simd_shuffle_rotate_down.") && args.len() == 2 {
         return lower_simd_shuffle_rotate_down(ctx, res, rty, args).map(Some);
     }
-    if name.starts_with("air.simd_shuffle_and_fill_down.") && args.len() == 4 {
+    if name.starts_with("air.simd_shuffle_rotate_up.") && args.len() == 2 {
+        return lower_simd_shuffle_rotate_up(ctx, res, rty, args).map(Some);
+    }
+    if name.starts_with("air.simd_shuffle_and_fill_down.") && matches!(args.len(), 3 | 4) {
         return lower_simd_shuffle_and_fill_down(ctx, res, rty, args).map(Some);
     }
-    if name.starts_with("air.simd_shuffle_and_fill_up.") && args.len() == 4 {
+    if name.starts_with("air.simd_shuffle_and_fill_up.") && matches!(args.len(), 3 | 4) {
         return lower_simd_shuffle_and_fill_up(ctx, res, rty, args).map(Some);
     }
     if name.starts_with("air.simd_shuffle_up.") && args.len() == 2 {
@@ -1319,6 +1342,9 @@ pub(in crate::passes) fn lower_simd_op(
     }
     if name.starts_with("air.quad_shuffle_rotate_down.") && args.len() == 2 {
         return lower_quad_shuffle_rotate_down(ctx, res, rty, args).map(Some);
+    }
+    if name.starts_with("air.quad_shuffle_rotate_up.") && args.len() == 2 {
+        return lower_quad_shuffle_rotate_up(ctx, res, rty, args).map(Some);
     }
     if name.starts_with("air.quad_shuffle_up.") && args.len() == 2 {
         return lower_quad_shuffle_up(ctx, res, rty, args).map(Some);
@@ -1508,8 +1534,11 @@ pub(in crate::passes) fn lower_one(
     if name.starts_with("air.gather_texture") {
         return lower_gather(ctx, name, res, rty, args, v4);
     }
-    // `air.gather_depth_<dim>.<ret>`: depth texture gather. The synthesized private capture harness backs
-    // captured depth textures through color-image fixtures, so gather their component zero.
+    // `air.gather_compare_depth_<dim>.<ret>`: comparison gather on a depth texture.
+    if name.starts_with("air.gather_compare_depth") {
+        return lower_gather_compare_depth(ctx, name, res, rty, args, v4);
+    }
+    // `air.gather_depth_<dim>.<ret>`: gather the depth image's scalar component.
     if name.starts_with("air.gather_depth") {
         return lower_gather_depth(ctx, name, res, rty, args, v4);
     }
@@ -1539,8 +1568,11 @@ pub(in crate::passes) fn lower_one(
     if name.starts_with("air.write_texture") {
         return lower_write(ctx, name, args, v4);
     }
-    if name.starts_with("air.atomic_fetch_max_explicit_texture_") {
-        return lower_atomic_texture_fetch_max(ctx, name, res, rty, args);
+    if crate::air_intrinsics::is_texture_atomic_intrinsic(name) {
+        return lower_atomic_texture(ctx, name, res, rty, args);
+    }
+    if crate::air_intrinsics::is_interpolate_at_intrinsic(name) {
+        return lower_interpolate_at(ctx, name, res, rty, args);
     }
     if name == "air.calculate_unclamped_lod_texture_2d" {
         return lower_calculate_lod_texture_2d(ctx, name, res, rty, args, 1);
@@ -1611,7 +1643,7 @@ pub(in crate::passes) fn lower_one(
     // AIR exposes optional texture presence through this intrinsic. Real bound interface textures are
     // non-null in the conformance harness; values synthesized by `air.get_null_texture_*` are tracked
     // explicitly below.
-    if name.starts_with("air.is_null_texture") {
+    if crate::air_intrinsics::is_null_texture_intrinsic(name) {
         return lower_is_null_texture(ctx, name, res, rty, args);
     }
     // `air.get_num_mip_levels_{texture,depth}_<dim>(texture)` -> OpImageQueryLevels for sampled images.
@@ -1624,7 +1656,9 @@ pub(in crate::passes) fn lower_one(
     }
     // `air.get_num_samples_texture*` reads the bound image's sample count, so it lowers to
     // OpImageQuerySamples whenever the operand really is a multisample image.
-    if name.starts_with("air.get_num_samples_texture") {
+    if name.starts_with("air.get_num_samples_texture")
+        || name.starts_with("air.get_num_samples_depth")
+    {
         return lower_get_num_samples_texture(ctx, name, res, rty, args);
     }
     if name == "air.get_num_samples.i32" {
@@ -1799,6 +1833,203 @@ pub(in crate::passes) fn lower_one(
         return Ok(insts);
     }
     lower_float_math(ctx, name, res, rty, args)
+}
+
+fn lower_interpolate_at(
+    ctx: &mut Ctx,
+    name: &str,
+    res: Option<Word>,
+    rty: Option<Word>,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    let res = res.ok_or_else(|| format!("{name} has no result"))?;
+    let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
+    if args.is_empty() {
+        return Err(format!("{name} expects at least 1 operand"));
+    }
+    // Unwrap OpCopyObject chains to recover the Input OpVariable.
+    let mut var = args[0];
+    while let Some(inst) = value_inst(ctx, var) {
+        if inst.class.opcode == Op::CopyObject {
+            if let Some(Operand::IdRef(src)) = inst.operands.first() {
+                var = *src;
+                continue;
+            }
+        }
+        break;
+    }
+    let var_inst = ctx
+        .new_globals
+        .iter()
+        .chain(ctx.module.types_global_values.iter())
+        .find(|i| i.result_id == Some(var) && i.class.opcode == Op::Variable)
+        .cloned()
+        .ok_or_else(|| format!("{name}: interpolant operand {var} is not an Input variable"))?;
+    if var_inst.operands.first() != Some(&Operand::StorageClass(StorageClass::Input)) {
+        return Err(format!("{name}: interpolant variable {var} is not in Input storage class"));
+    }
+    let ptr_ty = var_inst
+        .result_type
+        .ok_or_else(|| format!("{name}: interpolant variable {var} has no pointer type"))?;
+    let var_ty = match type_def_of(ctx, ptr_ty) {
+        Some(def) if def.class.opcode == Op::TypePointer => match def.operands.get(1) {
+            Some(Operand::IdRef(pt)) => *pt,
+            _ => return Err(format!("{name}: malformed Input pointer type")),
+        },
+        _ => return Err(format!("{name}: interpolant pointer type missing")),
+    };
+    let is_valid_ret = is_f32_scalar_or_vector(ctx, rty) || is_half_scalar_or_vector(ctx, rty);
+    if !is_valid_ret || vector_len(ctx, rty) != vector_len(ctx, var_ty) {
+        return Err(format!("{name}: result type does not match interpolant variable shape"));
+    }
+    let parsed = crate::air_intrinsics::parse_interpolate_at_intrinsic(name)
+        .ok_or_else(|| format!("unhandled pull-model interpolation intrinsic: {name}"))?;
+    if parsed.no_perspective {
+        let already = ctx.module.annotations.iter().any(|a| {
+            a.class.opcode == Op::Decorate
+                && a.operands.as_slice()
+                    == [
+                        Operand::IdRef(var),
+                        Operand::Decoration(Decoration::NoPerspective),
+                    ]
+        });
+        if !already {
+            ctx.module.annotations.push(Instruction::new(
+                Op::Decorate,
+                None,
+                None,
+                vec![
+                    Operand::IdRef(var),
+                    Operand::Decoration(Decoration::NoPerspective),
+                ],
+            ));
+        }
+    }
+
+    let mut out = Vec::new();
+    let eval_id = if rty == var_ty {
+        res
+    } else {
+        ctx.module.fresh_id()
+    };
+    match parsed.mode {
+        crate::air_intrinsics::InterpolateAtMode::Center => {
+            if args.len() != 1 {
+                return Err(format!("{name} expects 1 operand"));
+            }
+            out.push(Instruction::new(
+                Op::Load,
+                Some(var_ty),
+                Some(eval_id),
+                vec![Operand::IdRef(var)],
+            ));
+        }
+        crate::air_intrinsics::InterpolateAtMode::Centroid => {
+            if args.len() != 1 {
+                return Err(format!("{name} expects 1 operand"));
+            }
+            let glsl = ctx.glsl();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(var_ty),
+                Some(eval_id),
+                vec![
+                    Operand::IdRef(glsl),
+                    Operand::LiteralExtInstInteger(GLSLstd450::InterpolateAtCentroid as u32),
+                    Operand::IdRef(var),
+                ],
+            ));
+        }
+        crate::air_intrinsics::InterpolateAtMode::Sample => {
+            if args.len() != 2 {
+                return Err(format!("{name} expects 2 operands"));
+            }
+            let sample_ty = value_result_type(ctx, args[1])
+                .ok_or_else(|| format!("{name}: sample operand has no type"))?;
+            let width = int_scalar_width(ctx, sample_ty)
+                .ok_or_else(|| format!("{name}: sample operand must be a scalar integer"))?;
+            let sample_id = if width == 32 {
+                args[1]
+            } else {
+                let uint = ctx.ty_uint();
+                let converted = ctx.module.fresh_id();
+                out.push(Instruction::new(
+                    Op::UConvert,
+                    Some(uint),
+                    Some(converted),
+                    vec![Operand::IdRef(args[1])],
+                ));
+                converted
+            };
+            let glsl = ctx.glsl();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(var_ty),
+                Some(eval_id),
+                vec![
+                    Operand::IdRef(glsl),
+                    Operand::LiteralExtInstInteger(GLSLstd450::InterpolateAtSample as u32),
+                    Operand::IdRef(var),
+                    Operand::IdRef(sample_id),
+                ],
+            ));
+        }
+        crate::air_intrinsics::InterpolateAtMode::Offset => {
+            if args.len() != 2 {
+                return Err(format!("{name} expects 2 operands"));
+            }
+            let v2f32 = ctx.ty_vecf(2);
+            let off_ty = value_result_type(ctx, args[1])
+                .ok_or_else(|| format!("{name}: offset operand has no type"))?;
+            let off_f32 = if off_ty == v2f32 {
+                args[1]
+            } else if is_half_scalar_or_vector(ctx, off_ty) && vector_len(ctx, off_ty) == 2 {
+                let converted = ctx.module.fresh_id();
+                out.push(Instruction::new(
+                    Op::FConvert,
+                    Some(v2f32),
+                    Some(converted),
+                    vec![Operand::IdRef(args[1])],
+                ));
+                converted
+            } else {
+                return Err(format!("{name}: offset operand must be float2 or half2"));
+            };
+            // Metal interpolate_at_offset uses [0, 1) from pixel top-left; SPIR-V InterpolateAtOffset
+            // uses [-0.5, +0.5) from pixel center.
+            let half_c = ctx.const_float(0.5);
+            let half2 = splat(ctx, v2f32, half_c, 2);
+            let vk_off = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::FSub,
+                Some(v2f32),
+                Some(vk_off),
+                vec![Operand::IdRef(off_f32), Operand::IdRef(half2)],
+            ));
+            let glsl = ctx.glsl();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(var_ty),
+                Some(eval_id),
+                vec![
+                    Operand::IdRef(glsl),
+                    Operand::LiteralExtInstInteger(GLSLstd450::InterpolateAtOffset as u32),
+                    Operand::IdRef(var),
+                    Operand::IdRef(vk_off),
+                ],
+            ));
+        }
+    }
+
+    if eval_id != res {
+        out.push(Instruction::new(
+            Op::FConvert,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(eval_id)],
+        ));
+    }
+    Ok(out)
 }
 
 fn lower_dot(

@@ -73,7 +73,7 @@ metal2vulkan = { version = "0.1", features = ["serde"] }
 ```
 
 `ShaderReflection` and its nested types derive `Serialize`/`Deserialize` under that feature. The
-current `REFLECTION_VERSION` is `49`. Serialized Rust enums use serde's externally tagged default:
+current `REFLECTION_VERSION` is `66`. Serialized Rust enums use serde's externally tagged default:
 unit variants are strings (for example `"Unbounded"`), while data variants are objects (for example
 `{ "Object": { "bytes": 288 } }`). Optional fields serialize as `null`.
 
@@ -82,7 +82,137 @@ cache may contain older schemas, inspect `reflection_version` as generic JSON—
 cache envelope—before deserializing the strongly typed current structure, because a newly required
 field can make old JSON fail deserialization.
 
+`normalized_sampler_coordinates` records whether translation selected the ABI 8 coordinate
+contract. It is `true` only for an opt-in ABI 8 translation, and is `false` for the legacy Rust
+entry points. ABI 8 argument table version 8 requires both this flag and
+`trimmed_from_reflection_version: 64`; table version 7 requires the flag to be absent or false.
+Consumers reject non-boolean markers. Reflection 65 pairs the same option with table version 9 as
+described in the next section.
+
+## ABI 9 null descriptors
+
+Reflection 65 uses table version 9 for normalized-coordinate GPU tables and for stages carrying
+null descriptors or runtime sampler flags. `normalized_sampler_coordinates` remains the exact
+translation option: false retains the ABI 7 token/query layout, while true retains the ABI 8
+sampler-flag tail. ABI 9 does not imply normalized coordinates. Historical reflection 64/table 8
+continues to use the 128-byte `SamplerCoordinateFlags` row described below.
+
+ABI 9 uses one readonly `StageResourceMetadata` buffer at binding 674 with an exact 384-byte object
+extent. Words 0..31 preserve the sampler flags. Words 32..95 contain 64 null-shape remap entries.
+The buffer and its version 9 metadata envelope may exist without binding 672 for static-null or
+direct-sampler stages. Empty `null_shapes` lists are valid.
+
+`argument_resource_tables.null_shapes` is strictly ascending, duplicate-free and limited to 64
+canonical words. A word encodes dimension in bits 0..2 (1D, 2D, 3D, cube, buffer), arrayedness in bit 3,
+component in bits 4..5 (float, uint, sint), depth in bit 6, multisampling in bit 7 and access in bits 8..9
+(sampled,storage,uniform texel,storage texel). Reserved bits and invalid combinations are rejected.
+The current legal matrix contains 60 shapes: 33 sampled, 21 storage (including cube and cube-array
+storage images whose integer coordinates pack `(x, y, slice * 6 + face)`, while sampled cubes retain
+direction coordinates), and 3 per texel-buffer access class.
+
+Each stage remap entry corresponds to that stage's globally sorted shape-list position. Native
+pipeline assembly maps it into the shared descriptor arrays. Image descriptors use sets 2/3
+binding 0; a stage reading binding 672 adds its category token count to the remap value. A static
+stage loads an absolute shared tail index. Texel buffers use sets 2/3 binding 1, each with three
+slots, and load their merged dense per-access ordinal from the remap. The sets remain 0..4.
+Typed SPIR-V arrays keep component, depth, multisample and access distinctions even when several
+variables share a descriptor binding. Live dynamic texel tokens remain unsupported.
+
+Embedded fixed textures and texture-handle arrays retain the multisample bit
+from AIR's declared element shape through materialization. Their `read` sample
+index is emitted as `Sample`, not a single-sample `Lod`; reflected image shape
+and the GPU token table retain that same distinction.
+
+The final registry is collected after lowering and liveness. Cached argument lowering merges new
+shapes and relocates existing references against that final sorted list before serializing.
+Registration order does not define descriptor indices. Null texel reads and writes use guarded
+helpers; null sampling preserves the sample operation and selects a zero result from its original
+null predicate. `air.is_null_texture` follows known null/bound values, token zero pairs and the
+corresponding select or phi predicate.
+
+The cached argument postpass can also carry a SPIR-V-hash-bound `uniform_control_proof`.
+It records source uniformity assertions and values proved uniform from constant-buffer roots,
+readonly runtime address-table rows, uniform pointer arithmetic and loop induction. Readonly
+data provenance remains separate from address equality: a varying index or a writable data
+root does not make its load uniform. The consumer must match the proof to the exact SPIR-V
+bytes and fragment entry identities before use. A value proof does not establish uniform
+control flow at its use site; derivative lowering checks the CFG dynamic instance separately.
+
 ## Descriptor ABI (binding map)
+
+Nested texture/sampler graphs that cannot use a fixed root/field coordinate carry
+`argument_resource_tables: {version: 7|8|9, table_binding: 672, categories: [...],
+comparison_sampler: <bool>}`. They require the default descriptor layout. Binding 672 in set 0 is
+the read-only token table; categories 0, 1, 2 denote runtime sampled-image, storage-image and
+sampler arrays at binding 0 of sets 2, 3, 4. The first six table words contain each category's
+`(word_offset, count)`. ABI 6 stores the finite, nonnegative device maxSamplerLodBias as float32
+bits in word 6. ABI 7 preserves header words 0 through 6 unchanged and begins the sorted low/high
+token pairs at word 7.
+
+ABI 8 also preserves header words 0 through 6 and the token-pair order. It requires
+`normalized_sampler_coordinates: true` and `trimmed_from_reflection_version: 64`. After all three
+token lists, the consumer appends `N`
+u32 sampler-coordinate flags where `N = word[5]` (the sampler count including descriptor zero).
+Their base is `word[4] + 2*N`; bit zero is one for Metal pixel coordinates and zero for
+normalized coordinates. Ordinary and comparison uses share one flag word. Set 4 still reserves
+`N` ordinary samplers followed by `N` comparison samplers, so comparison descriptor indices add
+`N` even in a compare-only shader.
+
+Direct and static runtime samplers do not use the token tail. ABI 8 may add one read-only storage
+buffer binding row:
+
+```json
+{"kind":"SamplerCoordinateFlags","metal_index":0,
+ "descriptor":{"set":0,"binding":674,"count":1},
+ "declared_size":128,"extent":{"Object":{"bytes":128}},"access":"ReadOnly"}
+```
+
+The descriptor is stage-local: render stages use their own reflected descriptor set. Its 32 flag
+words correspond to the ordinary sampler band and dummy slots; bit zero has the same meaning as
+the GPU-table flags. The row has no comparison descriptor. A consumer selects the normalized
+sampler representation only when `normalized_sampler_coordinates` is true, reflection is 64, and
+this exact row is present. Legacy translations report the flag as false and keep source-coordinate
+sampler lowering.
+
+`comparison_sampler` is a required JSON boolean for table ABI 7 and is forbidden in table versions
+1 through 6. It is true only when category 2 is present and the shader uses a comparison sampler
+operation. Each sampler token count `N` includes the reserved descriptor zero. Set 4 then contains
+`N` ordinary samplers when the field is false and `2N` samplers when it is true: ordinary at
+indices `0..N-1`, comparison at `N..2N-1`. Compare-only shaders still use this offset and
+therefore also request `2N`. Descriptor index 0 is reserved for texel guards or a default sampler.
+ABI 5 appends type-specific sampled image descriptors after the sampled token count, at
+`count + shape`, where
+`shape = 2 * Dim + Arrayed + 8 * Depth + 16 * Component` uses the SPIR-V image type fields
+(non-MS images with Dim 0..3; Component 0=float32, 1=uint32, 2=int32).
+Integer images require Depth=0. Float descriptors keep their ABI 4 offsets. Only shapes declared by the shader need
+bindings; intervening slots remain partially bound. These descriptors are not
+additional token rows and do not move the dimension data. A consumer may bind a
+Vulkan null image when `nullDescriptor` is enabled, otherwise it binds a matching
+image view. Sampling and gather select these descriptors for absent tokens and
+select a zero result afterwards. Nonuniform fragment samples compute spatial
+derivatives before sampling and use explicit gradients; shader bias scales those
+gradients after clamping to the runtime device limit. Sampler mipLodBias must be
+zero for this lowering. Texel reads/writes branch before descriptor access.
+Tokens are opaque identifiers, never GPU addresses. The shader
+loads them through its actual record/pointer graph, so this contract has no raw root
+descriptors. Consumers must bind these additional resources and enable the corresponding
+descriptor-indexing features. Unknown graph operations return an error. Flat resources
+with representable coordinates retain their existing static descriptor ABI.
+
+Graphs using image dimension queries also carry `image_query_binding: 673`.
+Bindings 672 and 673 alias the same read-only buffer. After the final token list, the
+consumer appends eight u32 words for every sampled-list entry (including index 0):
+width, height, depth, Metal array length, mip-level count, sample count, image shape, and image
+flags. The null row is all zero. For table ABI 7 the rows begin at `word[4] + 2*N` and words 6/7
+remain zero. For ABI 8 the sampler-coordinate flag tail precedes the rows, so they begin at
+`word[4] + 3*N`; word 6 is
+`2*Dim + Arrayed + 8*Depth + 16*Component` (component 0/1/2 is float/uint/sint) and word 7 bit
+zero marks multisampled images. Queries look up the actual token in the
+sampled list and apply the requested mip level to its base dimensions. These rows
+describe the texture view. A query replay may use the shape and flag words to reject incompatible
+views rather than issuing an instruction with the wrong image type. `categories` can be empty when
+the shader only queries dimensions; no image descriptor array or descriptor-indexing capability is
+needed in that case.
 
 By default, every descriptor-backed Metal-facing resource uses **descriptor set 0**
 (`RESOURCE_DESCRIPTOR_SET`). Most default bindings are a fixed base plus Metal resource index `n`:
@@ -104,11 +234,24 @@ By default, every descriptor-backed Metal-facing resource uses **descriptor set 
 | Authored visible/intersection function table | `VisibleFunctionTable` / `IntersectionFunctionTable` | **no descriptor** (`descriptor: None`); `metal_index` and `param_index` identify static linkage |
 | Texture embedded in argument buffer | `EmbeddedArgBufferTexture` | selected sampled- or storage-texture range at `synthetic_index` |
 | Device buffer embedded in argument buffer | `EmbeddedArgBufferBuffer` | **no descriptor**; owner field contains its Vulkan device address |
-| Synthesized direct-buffer address table | `BufferAddressTable` | first free binding in the selected synthetic range (default starts at `640`); one `u64` address per Metal buffer slot. Reflected translation reads it off the finished module; `reflect_sanitized` predicts it with the emitter's device-address predicate and can differ in either direction |
+| Synthesized buffer address table | `BufferAddressTable` | first free binding in the selected synthetic range (default starts at `640`); layout selected by `BufferAddressTableMode`. Reflected translation reads it off the finished module; `reflect_sanitized` predicts it with the emitter's device-address predicate and can differ in either direction |
 | Placeholder image for `air.get_null_texture_*()` | `SynthesizedNullTexture` | first binding in the sampled-texture band no Metal texture claims; reported only when the shader reads through the handle |
 | Placeholder sampler for `air.get_read_sampler()` | `SynthesizedReadSampler` | first binding in the sampler band no Metal sampler claims; reported only when something consumes the value |
 
 Constants live in `metal2vulkan::reflect`:
+
+`BufferAddressTableMode::RegistryV3` retains the 768-byte direct prefix (32 addresses,
+32 lengths, 32 access masks), followed by four `u64` words: row count, stride 24,
+exact descriptor byte extent, and reserved zero. Rows begin at byte 800 and contain
+`u64` base, length and access mask. The runtime publishes only immutable ranges of
+declared buffers and retains them through the consuming segment. GPU-loaded addresses
+must match a complete, nonoverflowing range with the required access bits. Unknown,
+out-of-range and readonly write accesses take the existing zero-load/discard-store
+guard path. Loaded constant-space pointers reject writes during translation.
+
+The wrapper reports table version 3, minimum bytes 800, row stride bytes 24 and
+`buffer_address_table_dynamic_extent: true`; the descriptor extent includes all rows.
+Version 2 remains sufficient for direct bounded accesses without registry lookups.
 
 ```text
 RESOURCE_DESCRIPTOR_SET = 0
@@ -223,12 +366,13 @@ binding them as ordinary vertex attributes.
 | `kind` | Choose descriptor type using the mapping above |
 | `metal_index` | Guest Metal slot `n`, or synthetic index for embedded textures |
 | `descriptor` | `{ set, binding, count }` or `None` if no descriptor (threadgroup / some locals) |
+| `comparison_descriptor` | For a sampler used by both ordinary and comparison operations: the comparison-enabled descriptor in the same set. The primary `descriptor` remains ordinary; a comparison-only sampler reports its `+576` binding as `descriptor` and omits this field. |
 | `param_index` | SPIR-V `OpFunctionParameter` order, if any |
 | `address_space` / `declared_size` / `type_layout` | Buffer address space, argument/pointee size, and aggregate layout. An argument-buffer member marked `air.indirect_argument` with any role but `air.indirect_constant` is a resource the buffer references, so it is reported at the handle size it occupies rather than as the pointee type AIR names it with (`char` for a `device char *`, `texture2d<...>` for a texture). A member AIR names without describing -- a user struct or class mentioned by name only -- is reported as `Opaque { size }` at its declared byte size, because that size is the whole of what the metadata states. A layout therefore reaches exactly as far as `declared_size`. |
 | `extent` | Buffer reachability: `Object { bytes }`, `Unbounded`, or `Unknown` |
 | `footprint` | Final-module static byte ranges, invocation-strided accesses, and an explicit unbounded-access flag |
 | `type_name` | AIR type string when metadata carried it |
-| `texture_shape` | Dim / arrayed / MS / component / writable / storage format, plus fixed handle-array length when present (`descriptor.count` is derived from it, so the two never disagree). Reflected translation corrects these to the `OpTypeImage` the module declares at the binding, so the view a consumer creates matches the image variable the descriptor is read through — a texel-read `texturecube` binds as a `D2` array, since SPIR-V has no cube texel fetch. A binding whose image variables do not all declare the same type (a function-constant-gated texture argument can produce that) keeps the type-name-derived shape, as does `reflect_sanitized`, which builds no module. |
+| `texture_shape` | Dim / arrayed / MS / depth / component / writable / storage format, plus fixed handle-array length when present (`descriptor.count` is derived from it, so the two never disagree). Reflected translation corrects these to the `OpTypeImage` the module declares at the binding, so the view a consumer creates matches the image variable the descriptor is read through — a texel-read `texturecube` binds as a `D2` array, since SPIR-V has no cube texel fetch. A binding whose image variables do not all declare the same type (a function-constant-gated texture argument can produce that) keeps the type-name-derived shape, as does `reflect_sanitized`, which builds no module. |
 | `embedded_source` | For arg-buffer textures: owning buffer index, field byte offset, and Metal `[[id(n)]]` argument-encoder index |
 | `access` | When known: `Unused` / `ReadOnly` / `WriteOnly` / `ReadWrite` / `Sampled` / `Storage`. For a descriptor-backed buffer, reflected translation widens the declared classification to cover the loads and stores the finished module performs through it, so it is safe to barrier and stage from. It only ever widens: the analysis follows the pointer graph it can attribute, so a buffer it saw no write through may still be written via a device address. `reflect_sanitized` builds no module and reports the declared classification alone. |
 | `static_sampler` | Decoded immutable state for `StaticSampler`; `None` for other kinds. A `StaticSampler` binding is invented by translation, not declared by Metal, so reflected translation reports only the ones the finished module binds -- a constexpr sampler state no sample reads is dropped rather than asked for. `reflect_sanitized` builds no module and reports every state the AIR declares. |
@@ -400,7 +544,16 @@ Successful reflected translation records the applied states in
 `None` for `Unknown`; the corresponding binding's `texture_shape.storage_format` reports the same
 choice. Create the image view and descriptor from the same runtime state used for translation.
 
-### Nil texture bindings are resolved at translation time
+### Nil texture bindings
+
+An argument-buffer resource with serialized token words checks `air.is_null_texture_*`
+at run time by comparing both words with zero. Version 3 dimension queries also return
+zero for null tokens. Token-backed texel reads and writes branch before loading an
+image descriptor: null reads return every component as zero, and null writes do
+nothing. The static-resource postpass applies the same rule. Unguarded sampling and
+gather operations still require separate null-resource handling.
+
+The following restriction remains for ordinary descriptor-backed texture arguments.
 
 Metal decides whether a texture slot is nil when the encoder binds, and `air.is_null_texture_*`
 observes that decision at run time. A Logical SPIR-V module has no equivalent query: a descriptor
@@ -480,6 +633,80 @@ separately).
   descriptor/type/value graph required for conservative buffer footprints.
 - Not a substitute for `spirv-val` or runtime pipeline creation.
 - Not populated for passthrough vertex generation (`translate_passthrough`).
-- Not a description of run-time binding choices. `air.is_null_texture_*` is resolved when the module
-  is built, not when the encoder binds — see *Nil texture bindings are resolved at translation
-  time*.
+- Ordinary descriptor-backed texture nullness remains fixed at translation time; serialized
+  argument-buffer tokens can be checked at run time — see *Nil texture bindings*.
+
+Reflection 66 adds `argument_buffer_roots`: sorted unique Metal buffer indices explicitly
+declared by AIR `air.indirect_buffer`. These survive opaque nested graph lowering even when
+`argument_buffer_fields` is empty. Each root must match a reflected entry buffer; ordinary
+storage buffers are not inferred to be roots. Runtime scanning uses existing typed spans when
+available and a conservative root span otherwise. Table ABI 9 and descriptor numbers are
+unchanged; reflection 65 remains readable without the new field. Native cache identities
+must change so old translations that lost roots are regenerated.
+
+Implicit argument sampling may recompute pure coordinate math at a legal uniform
+dominator. GLSL.std.450 arithmetic such as Fma is identified by its declared
+instruction-set import; pointer-output Modf/Frexp and invocation-dependent
+interpolation are not speculated. Source-coordinate facts still refer to the
+original coordinate at the original sample. This changes translation/cache
+semantics without changing reflection 66 or argument-table ABI 9.
+
+Numeric constant-buffer reads may precede a source branch when the entry's AIR parameter
+explicitly declares `readonly dereferenceable(n)` in constant address space 2. The entire
+load must fit that byte span, and its offset and parameter alignment must satisfy the
+load alignment. The native typed-IR transform moves the read and constant address path
+before interface construction; its dominating value therefore survives ordinary source
+proof serialization without additional safety metadata. Helper-only promises, volatile
+or atomic reads, loaded resource pointers, dynamic offsets and merely `NonWritable`
+storage loads do not authorize this transformation. Cache identities must change;
+reflection 66, source-proof version 2 and argument-table ABI 9 remain unchanged.
+
+An ordinary leaf helper may interpret an entry buffer through a different pointee
+type. For device/constant pointers rooted in the same descriptor parameter, typed
+inlining selects one shared raw byte layout for the caller root and helper proxy;
+each cloned load/store retains its source type and the argument retains its offset.
+This also keeps entry accessibility facts available to coordinate placement across
+linked helper expansion. Conflicting local/workgroup allocations and pointers with
+no single descriptor root retain their typed call boundary. No new reflection or
+source-proof fields are needed, but translation/cache identities must change.
+
+A branch-local numeric entry-buffer read without an unconditional accessible span
+can be evaluated under its original branch condition, then reconverged before the
+sampling selection. The native typed transform builds guarded address/read blocks
+and phi values with zero on inactive paths; the original descriptor operations
+and samples keep their source sites. This is conditional evaluation,
+not storage-load speculation. It follows unconditional source edges through
+single-predecessor blocks, retaining their original labels, terminators and sample sites.
+Joins, conditional edges and cycles end the region, so a read cannot move across a
+different predicate or loop instance. It requires
+entry-rooted address paths and a prefix free of unknown calls, barriers and ordered
+memory operations. Pure AIR numeric conversions are permitted. Ordinary numeric
+stores require moving the complete prefix, including every preceding numeric
+read, in source order under the original predicate. Reads return through phis
+so later source instructions see the original values; stores execute exactly once.
+Prefixes with opaque read/store values remain unsupported. Runtime GEP indices
+retain their integer width and source guard; their
+arm-local integer dependencies and numeric entry-buffer reads move with the
+coordinate read in source order. Physical-address bounds and permissions remain
+checked after interface lowering. Unconditional hoisting still requires static
+offsets inside the explicit accessible span. The CFG/derivative pass still proves
+uniformity and matching loop instances.
+Readonly provenance is copied to surviving descriptor aliases before dead-view
+cleanup removes the original variable and its binding decorations. Thus a
+constant-buffer early-return predicate remains provably uniform when another
+buffer needs checked dynamic addressing.
+Unsupported shapes remain visible refusals. Direct, linked and cached paths share
+the resulting dominating values without additional source-proof metadata.
+Single-predecessor identity phis are substituted using the existing typed-CFG
+canonicalizer before guarded address/read planning. Multi-predecessor, incomplete,
+conflicting and self-referential phis retain their normal analysis boundary.
+
+Depth comparison sampling participates in sampled-image discovery and dynamic
+texture-array handle materialization alongside ordinary depth sampling. A
+`sample_compare`-only argument array keeps its image descriptor and comparison
+sampler; the depth handle must not fall through to null-result protection.
+
+Sampled depth cube texel reads share the cube texel-center path with color
+reads. The depth AIR control operand precedes the integer coordinate; face,
+optional array slice and named mip remain separate until the shared lowering.
+The result extracts the sampled depth component and retains AIR's scalar ABI.

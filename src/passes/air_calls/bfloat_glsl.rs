@@ -6,6 +6,21 @@ pub(in crate::passes) fn is_llvm_bfloat_fmuladd(name: &str) -> bool {
     name.starts_with("llvm.fmuladd.") && name.contains("bf16")
 }
 
+fn bfloat_storage_lanes(ctx: &Ctx, ty: Word) -> Option<u32> {
+    if is_u16_scalar(ctx, ty) {
+        return Some(1);
+    }
+    let (elem, lanes) = vector_type_shape(ctx, ty)?;
+    (is_u16_scalar(ctx, elem) && (2..=4).contains(&lanes)).then_some(lanes)
+}
+
+pub(in crate::passes) fn is_bfloat_glsl_math(name: &str) -> bool {
+    name.contains("bf16")
+        && (glsl_extinst(name).is_some()
+            || name.contains("saturate")
+            || is_llvm_bfloat_fmuladd(name))
+}
+
 pub(in crate::passes) fn lower_bfloat_fmuladd(
     ctx: &mut Ctx,
     name: &str,
@@ -16,31 +31,28 @@ pub(in crate::passes) fn lower_bfloat_fmuladd(
     if args.len() != 3 {
         return Err(format!("{name} expects 3 operands"));
     }
-    if !is_u16_scalar(ctx, rty) {
-        return Err(format!(
-            "{name} currently expects a scalar u16 bfloat storage result"
-        ));
-    }
+    let n = bfloat_storage_lanes(ctx, rty)
+        .ok_or_else(|| format!("{name} expects scalar or v2..v4 u16 bfloat storage result"))?;
     for arg in args {
         let arg_ty = value_result_type(ctx, *arg)
             .ok_or_else(|| format!("{name} has an operand with no result type"))?;
-        if !is_u16_scalar(ctx, arg_ty) {
+        if bfloat_storage_lanes(ctx, arg_ty) != Some(n) {
             return Err(format!(
-                "{name} currently expects scalar u16 bfloat storage operands"
+                "{name} expects matching u16 bfloat storage operands"
             ));
         }
     }
 
     let mut out = vec![];
-    let a = widen_bf16_to_f32(ctx, &mut out, args[0], 1);
-    let b = widen_bf16_to_f32(ctx, &mut out, args[1], 1);
-    let c = widen_bf16_to_f32(ctx, &mut out, args[2], 1);
+    let a = widen_bf16_to_f32(ctx, &mut out, args[0], n);
+    let b = widen_bf16_to_f32(ctx, &mut out, args[1], n);
+    let c = widen_bf16_to_f32(ctx, &mut out, args[2], n);
     let fma = ctx.module.fresh_id();
     let ext = ctx.glsl();
-    let float = ctx.ty_float();
+    let f32_ty = ty_f32_shaped(ctx, n);
     out.push(Instruction::new(
         Op::ExtInst,
-        Some(float),
+        Some(f32_ty),
         Some(fma),
         vec![
             Operand::IdRef(ext),
@@ -50,7 +62,72 @@ pub(in crate::passes) fn lower_bfloat_fmuladd(
             Operand::IdRef(c),
         ],
     ));
-    narrow_f32_to_bf16(ctx, &mut out, fma, 1, rty, res);
+    narrow_f32_to_bf16(ctx, &mut out, fma, n, rty, res);
+    Ok(out)
+}
+
+pub(in crate::passes) fn lower_bfloat_glsl_math(
+    ctx: &mut Ctx,
+    name: &str,
+    res: Word,
+    rty: Word,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    if is_llvm_bfloat_fmuladd(name) {
+        return lower_bfloat_fmuladd(ctx, name, res, rty, args);
+    }
+    let n = bfloat_storage_lanes(ctx, rty)
+        .ok_or_else(|| format!("{name} expects scalar or v2..v4 u16 bfloat storage result"))?;
+    let f32_ty = ty_f32_shaped(ctx, n);
+    let mut out = Vec::new();
+    let mut widened_args = Vec::with_capacity(args.len());
+    for arg in args {
+        let arg_ty = value_result_type(ctx, *arg)
+            .ok_or_else(|| format!("{name} has an operand with no result type"))?;
+        if bfloat_storage_lanes(ctx, arg_ty) != Some(n) {
+            return Err(format!(
+                "{name} expects matching u16 bfloat storage operands"
+            ));
+        }
+        widened_args.push(widen_bf16_to_f32(ctx, &mut out, *arg, n));
+    }
+    let ext = ctx.glsl();
+    let f32_res = ctx.module.fresh_id();
+    if name.contains("saturate") && widened_args.len() == 1 {
+        let clamp = nan_aware_if_precise(name, GLSLstd450::FClamp);
+        let zero = ctx.const_float(0.0);
+        let one = ctx.const_float(1.0);
+        let (lo, hi) = clamp_edges(ctx, f32_ty, zero, one);
+        out.push(Instruction::new(
+            Op::ExtInst,
+            Some(f32_ty),
+            Some(f32_res),
+            vec![
+                Operand::IdRef(ext),
+                Operand::LiteralExtInstInteger(clamp as u32),
+                Operand::IdRef(widened_args[0]),
+                Operand::IdRef(lo),
+                Operand::IdRef(hi),
+            ],
+        ));
+    } else if let Some(glsl_op) = glsl_extinst(name) {
+        let mut ops = vec![
+            Operand::IdRef(ext),
+            Operand::LiteralExtInstInteger(glsl_op as u32),
+        ];
+        for a in widened_args {
+            ops.push(Operand::IdRef(a));
+        }
+        out.push(Instruction::new(
+            Op::ExtInst,
+            Some(f32_ty),
+            Some(f32_res),
+            ops,
+        ));
+    } else {
+        return Err(format!("unhandled bfloat math intrinsic: {name}"));
+    }
+    narrow_f32_to_bf16(ctx, &mut out, f32_res, n, rty, res);
     Ok(out)
 }
 

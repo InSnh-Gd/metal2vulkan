@@ -195,6 +195,10 @@ pub struct TextureShape {
     pub dimension: TextureDimension,
     pub arrayed: bool,
     pub multisampled: bool,
+    /// A Metal `depth...` texture. SPIR-V carries this on `OpTypeImage`'s Depth operand, and the
+    /// runtime uses that operand to choose the matching depth image format when a descriptor is
+    /// null.
+    pub depth: bool,
     pub component: TextureComponent,
     /// The access qualifier declares `write`/`read_write` — a storage image (vs `sample`/`read`).
     pub writable: bool,
@@ -264,6 +268,7 @@ pub fn texture_shape_from_name(name: &str) -> TextureShape {
     // either, so the suffix answers every spelling on its own.
     let arrayed = head.ends_with("_array");
     let multisampled = head.contains("_ms");
+    let depth = head.starts_with("depth");
     let component = texture_component_from_name(shape_name);
     let storage_format = if writable {
         Some(storage_format_from_name(name, component))
@@ -274,6 +279,7 @@ pub fn texture_shape_from_name(name: &str) -> TextureShape {
         dimension,
         arrayed,
         multisampled,
+        depth,
         component,
         writable,
         array_ref,

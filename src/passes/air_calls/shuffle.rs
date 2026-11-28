@@ -81,15 +81,15 @@ pub(in crate::passes) fn lower_quad_shuffle(
     Ok(insts)
 }
 
-/// `air.quad_shuffle_rotate_down(value, delta)` rotates values DOWN within the 4-lane quad, wrapping:
-/// result on lane L = `value` from lane `(L + delta) % 4`. Verified bit-exact on Apple Metal (lane L,
-/// delta d -> lane (L+d)%4 for all L,d in 0..3). Lowered as a masked `GroupNonUniformShuffle`:
-/// `source_lane = (quad_base) + ((lane & 3) + delta) % 4`.
-pub(in crate::passes) fn lower_quad_shuffle_rotate_down(
+/// `air.quad_shuffle_rotate_down(value, delta)` / `air.quad_shuffle_rotate_up(value, delta)` rotate
+/// values within the 4-lane quad, wrapping at quad boundaries:
+/// `source_lane = quad_base + ((lane & 3) +/- delta) & 3`.
+fn lower_quad_shuffle_rotate(
     ctx: &mut Ctx,
     result: Word,
     result_type: Word,
     args: &[Word],
+    up: bool,
 ) -> Result<Vec<Instruction>, String> {
     let scope = ctx.const_uint(Scope::Subgroup as u32);
     let mut insts = Vec::new();
@@ -116,21 +116,21 @@ pub(in crate::passes) fn lower_quad_shuffle_rotate_down(
             Operand::IdRef(ctx.const_uint(3)),
         ],
     ));
-    let local_plus_delta = ctx.module.fresh_id();
+    let shifted_local = ctx.module.fresh_id();
     insts.push(Instruction::new(
-        Op::IAdd,
+        if up { Op::ISub } else { Op::IAdd },
         Some(uint),
-        Some(local_plus_delta),
+        Some(shifted_local),
         vec![Operand::IdRef(local), Operand::IdRef(delta)],
     ));
-    // (local + delta) % 4 — the quad size is a power of two, so a bitwise AND is the modulo.
+    // (local +/- delta) % 4 — the quad size is a power of two, so a bitwise AND wraps mod 4.
     let source_local = ctx.module.fresh_id();
     insts.push(Instruction::new(
         Op::BitwiseAnd,
         Some(uint),
         Some(source_local),
         vec![
-            Operand::IdRef(local_plus_delta),
+            Operand::IdRef(shifted_local),
             Operand::IdRef(ctx.const_uint(3)),
         ],
     ));
@@ -154,13 +154,33 @@ pub(in crate::passes) fn lower_quad_shuffle_rotate_down(
     Ok(insts)
 }
 
-/// `air.simd_shuffle_rotate_down(value, delta)` rotates values down within Metal's 32-lane simdgroup,
-/// wrapping at the simdgroup boundary: source lane = `(lane + delta) & 31`.
-pub(in crate::passes) fn lower_simd_shuffle_rotate_down(
+pub(in crate::passes) fn lower_quad_shuffle_rotate_down(
     ctx: &mut Ctx,
     result: Word,
     result_type: Word,
     args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    lower_quad_shuffle_rotate(ctx, result, result_type, args, false)
+}
+
+pub(in crate::passes) fn lower_quad_shuffle_rotate_up(
+    ctx: &mut Ctx,
+    result: Word,
+    result_type: Word,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    lower_quad_shuffle_rotate(ctx, result, result_type, args, true)
+}
+
+/// `air.simd_shuffle_rotate_down(value, delta)` / `air.simd_shuffle_rotate_up(value, delta)` rotate
+/// values within Metal's 32-lane simdgroup, wrapping at the simdgroup boundary:
+/// `source_lane = simd_base + ((lane +/- delta) & 31)`.
+fn lower_simd_shuffle_rotate(
+    ctx: &mut Ctx,
+    result: Word,
+    result_type: Word,
+    args: &[Word],
+    up: bool,
 ) -> Result<Vec<Instruction>, String> {
     let scope = ctx.const_uint(Scope::Subgroup as u32);
     let mut insts = Vec::new();
@@ -169,11 +189,11 @@ pub(in crate::passes) fn lower_simd_shuffle_rotate_down(
     let subgroup_lane = subgroup_lane_index_u32(ctx, &mut insts);
     let simd_lane = metal_simd_lane_local_u32(ctx, subgroup_lane, &mut insts);
     let simd_base = metal_simd_lane_base_u32(ctx, subgroup_lane, simd_lane, &mut insts);
-    let local_plus_delta = ctx.module.fresh_id();
+    let shifted_local = ctx.module.fresh_id();
     insts.push(Instruction::new(
-        Op::IAdd,
+        if up { Op::ISub } else { Op::IAdd },
         Some(uint),
-        Some(local_plus_delta),
+        Some(shifted_local),
         vec![Operand::IdRef(simd_lane), Operand::IdRef(delta)],
     ));
     let source_local = ctx.module.fresh_id();
@@ -182,7 +202,7 @@ pub(in crate::passes) fn lower_simd_shuffle_rotate_down(
         Some(uint),
         Some(source_local),
         vec![
-            Operand::IdRef(local_plus_delta),
+            Operand::IdRef(shifted_local),
             Operand::IdRef(ctx.const_uint(31)),
         ],
     ));
@@ -204,6 +224,24 @@ pub(in crate::passes) fn lower_simd_shuffle_rotate_down(
         ],
     ));
     Ok(insts)
+}
+
+pub(in crate::passes) fn lower_simd_shuffle_rotate_down(
+    ctx: &mut Ctx,
+    result: Word,
+    result_type: Word,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    lower_simd_shuffle_rotate(ctx, result, result_type, args, false)
+}
+
+pub(in crate::passes) fn lower_simd_shuffle_rotate_up(
+    ctx: &mut Ctx,
+    result: Word,
+    result_type: Word,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    lower_simd_shuffle_rotate(ctx, result, result_type, args, true)
 }
 
 /// `air.simd_shuffle_down(value, delta)` reads `value` from lane `lane + delta` within Metal's
@@ -438,7 +476,11 @@ pub(in crate::passes) fn lower_simd_shuffle_and_fill_down(
     let scope = ctx.const_uint(Scope::Subgroup as u32);
     let mut insts = Vec::new();
     let delta = subgroup_shuffle_index_u32(ctx, args[2], &mut insts)?;
-    let modulo = subgroup_shuffle_index_u32(ctx, args[3], &mut insts)?;
+    let modulo = if let Some(&arg) = args.get(3) {
+        subgroup_shuffle_index_u32(ctx, arg, &mut insts)?
+    } else {
+        ctx.const_uint(32)
+    };
     let uint = ctx.ty_uint();
     let modulo_is_zero = ctx.module.fresh_id();
     insts.push(Instruction::new(
@@ -585,7 +627,11 @@ pub(in crate::passes) fn lower_simd_shuffle_and_fill_up(
     let bool_ty = ctx.ty_bool();
     let mut insts = Vec::new();
     let delta = subgroup_shuffle_index_u32(ctx, args[2], &mut insts)?;
-    let modulo = subgroup_shuffle_index_u32(ctx, args[3], &mut insts)?;
+    let modulo = if let Some(&arg) = args.get(3) {
+        subgroup_shuffle_index_u32(ctx, arg, &mut insts)?
+    } else {
+        ctx.const_uint(32)
+    };
     // safe_modulo = modulo == 0 ? 1 : modulo (avoid UMod-by-zero).
     let modulo_is_zero = ctx.module.fresh_id();
     insts.push(Instruction::new(

@@ -2,6 +2,12 @@
 
 use super::*;
 
+pub(in crate::native::emitter) struct RawWordPointer {
+    pub(in crate::native::emitter) ptr: Word,
+    pub(in crate::native::emitter) storage: StorageClass,
+    pub(in crate::native::emitter) device_address: Option<Word>,
+}
+
 impl Emitter {
     fn raw_index_const_u32(raw: &RawBufferOffset, off: i64, unit: &str) -> Result<u32, String> {
         if (0..=u32::MAX as i64).contains(&off) {
@@ -58,6 +64,9 @@ impl Emitter {
         extra_byte: u64,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
+        if raw.device_addr_base.is_some() {
+            return self.emit_raw_word_load_for_access(raw, extra_byte, None, instructions);
+        }
         let word_index = self.emit_raw_word_index(raw, extra_byte, instructions)?;
         self.emit_raw_word_load_at_index(raw, word_index, instructions)
     }
@@ -69,6 +78,18 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
+        if raw.device_addr_base.is_some() {
+            let value = self.fresh();
+            self.emit_raw_scalar_load(
+                value,
+                &LlType::Int(32),
+                raw,
+                extra_byte,
+                access_align,
+                instructions,
+            )?;
+            return Ok(value);
+        }
         if !self.raw_word_access_can_use_word_index(raw, extra_byte, access_align) {
             return self.emit_raw_u32_from_unaligned_bytes(raw, extra_byte, instructions);
         }
@@ -83,10 +104,19 @@ impl Emitter {
         word_index: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
-        let (ptr, storage) =
-            self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
+        let RawWordPointer {
+            ptr,
+            storage,
+            device_address,
+        } = self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
         let word_ty = self.type_id(&LlType::Int(32))?;
         let word = self.fresh();
+        if let Some(address) = device_address {
+            if let Some(guard) = self.bda_access_guard(raw, address, 4, 1, instructions)? {
+                self.emit_guarded_bda_load(word, &LlType::Int(32), ptr, 4, guard, instructions)?;
+                return Ok(word);
+            }
+        }
         let mut operands = vec![Operand::IdRef(ptr)];
         if storage == StorageClass::PhysicalStorageBuffer {
             operands.extend([
@@ -104,9 +134,9 @@ impl Emitter {
         word_index: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
-        let (ptr, _) =
-            self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
-        Ok(ptr)
+        Ok(self
+            .emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?
+            .ptr)
     }
 
     pub(in crate::native::emitter) fn emit_raw_word_pointer_for_access(
@@ -126,7 +156,7 @@ impl Emitter {
         raw: &RawBufferOffset,
         word_index: Word,
         instructions: &mut Vec<Instruction>,
-    ) -> Result<(Word, StorageClass), String> {
+    ) -> Result<RawWordPointer, String> {
         let storage = self.raw_access_storage(raw)?;
         let ptr_ty = self.ptr_type_id(storage, &LlType::Int(32))?;
         if let Some(base_address) = raw.device_addr_base {
@@ -160,7 +190,11 @@ impl Emitter {
                 Some(ptr),
                 vec![Operand::IdRef(address)],
             ));
-            return Ok((ptr, storage));
+            return Ok(RawWordPointer {
+                ptr,
+                storage,
+                device_address: Some(address),
+            });
         }
         let root_id = self.raw_root_value_id(raw)?;
         let ptr = self.fresh();
@@ -176,7 +210,11 @@ impl Emitter {
                 Some(ptr),
                 vec![Operand::IdRef(root_id)],
             ));
-            return Ok((ptr, storage));
+            return Ok(RawWordPointer {
+                ptr,
+                storage,
+                device_address: None,
+            });
         }
         let mut ops = vec![Operand::IdRef(root_id)];
         if storage != StorageClass::Workgroup {
@@ -189,7 +227,11 @@ impl Emitter {
             Some(ptr),
             ops,
         ));
-        Ok((ptr, storage))
+        Ok(RawWordPointer {
+            ptr,
+            storage,
+            device_address: None,
+        })
     }
 
     pub(in crate::native::emitter) fn raw_access_storage(
@@ -213,6 +255,9 @@ impl Emitter {
         value: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if raw.device_addr_base.is_some() {
+            return self.emit_raw_word_store_for_access(raw, extra_byte, value, None, instructions);
+        }
         let word_index = self.emit_raw_word_index(raw, extra_byte, instructions)?;
         self.emit_raw_word_store_at_index(raw, word_index, value, instructions)
     }
@@ -225,6 +270,16 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if raw.device_addr_base.is_some() {
+            return self.emit_raw_scalar_store(
+                &LlType::Int(32),
+                value,
+                raw,
+                extra_byte,
+                access_align,
+                instructions,
+            );
+        }
         if !self.raw_word_access_can_use_word_index(raw, extra_byte, access_align) {
             return self.emit_raw_word_store_unaligned_bytes(raw, extra_byte, value, instructions);
         }
@@ -240,8 +295,17 @@ impl Emitter {
         value: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        let (ptr, storage) =
-            self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
+        let RawWordPointer {
+            ptr,
+            storage,
+            device_address,
+        } = self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
+        if let Some(address) = device_address {
+            if let Some(guard) = self.bda_access_guard(raw, address, 4, 2, instructions)? {
+                self.emit_guarded_bda_store(ptr, value, 4, guard, instructions);
+                return Ok(());
+            }
+        }
         let mut operands = vec![Operand::IdRef(ptr), Operand::IdRef(value)];
         if storage == StorageClass::PhysicalStorageBuffer {
             operands.extend([

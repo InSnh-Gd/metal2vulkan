@@ -23,6 +23,7 @@ pub enum AirIntersectionResultField {
     InstanceLevel,
     Barycentrics,
     FrontFacing,
+    CurveParameter,
     WorldSpaceVector(u8),
 }
 
@@ -36,6 +37,7 @@ impl AirIntersectionResultField {
             Self::InstanceLevel => "i8",
             Self::Barycentrics => "<2 x float>",
             Self::FrontFacing => "i1",
+            Self::CurveParameter => "float",
             Self::WorldSpaceVector(_) => "<3 x float>",
         }
     }
@@ -46,6 +48,7 @@ pub struct AirIntersectionFamily {
     pub intersection_function_buffer: bool,
     pub instancing: AirIntersectionInstancing,
     pub triangle_data: bool,
+    pub curve_data: bool,
     pub world_space_data: bool,
     pub user_data: bool,
     pub primitive_motion: bool,
@@ -60,22 +63,26 @@ impl AirIntersectionFamily {
     /// `Ok(None)` means this is not an AIR intersection symbol. Unknown, duplicated, or
     /// structurally contradictory suffixes are errors rather than silently acquiring semantics.
     pub fn parse(callee: &str) -> Result<Option<Self>, String> {
-        let Some(suffix) = callee.strip_prefix("air.intersect.") else {
-            return Ok(None);
-        };
-        if suffix.is_empty() {
-            return Err("AIR intersection symbol has an empty family suffix".into());
-        }
         let mut family = Self {
             intersection_function_buffer: false,
             instancing: AirIntersectionInstancing::None,
             triangle_data: false,
+            curve_data: false,
             world_space_data: false,
             user_data: false,
             primitive_motion: false,
             instance_motion: false,
             extended_limits: false,
         };
+        if callee == "air.intersect" {
+            return Ok(Some(family));
+        }
+        let Some(suffix) = callee.strip_prefix("air.intersect.") else {
+            return Ok(None);
+        };
+        if suffix.is_empty() {
+            return Err("AIR intersection symbol has an empty family suffix".into());
+        }
         for token in suffix.split('.') {
             match token {
                 "intersection_function_buffer" if !family.intersection_function_buffer => {
@@ -90,6 +97,7 @@ impl AirIntersectionFamily {
                     family.instancing = AirIntersectionInstancing::MultiLevel;
                 }
                 "triangle_data" if !family.triangle_data => family.triangle_data = true,
+                "curve_data" if !family.curve_data => family.curve_data = true,
                 "world_space_data" if !family.world_space_data => {
                     family.world_space_data = true;
                 }
@@ -141,6 +149,9 @@ impl AirIntersectionFamily {
         if self.triangle_data {
             fields.extend([Field::Barycentrics, Field::FrontFacing]);
         }
+        if self.curve_data {
+            fields.push(Field::CurveParameter);
+        }
         if self.world_space_data {
             fields.extend((0..8).map(Field::WorldSpaceVector));
         }
@@ -159,7 +170,7 @@ impl AirIntersectionFamily {
     }
 
     /// AIR's base query has eighteen operands. Feature operands are compositional; result-only
-    /// features (`triangle_data`, `world_space_data`, `extended_limits`) add no operand.
+    /// features (`triangle_data`, `curve_data`, `world_space_data`, `extended_limits`) add no operand.
     pub fn argument_count(&self) -> usize {
         18 + match self.instancing {
             AirIntersectionInstancing::None => 0,
@@ -247,5 +258,46 @@ mod tests {
         assert!(AirIntersectionFamily::parse("air.intersect.world_space_data").is_err());
         assert!(AirIntersectionFamily::parse("air.intersect.triangle_data.mystery").is_err());
         assert_eq!(AirIntersectionFamily::parse("air.foo").unwrap(), None);
+    }
+
+    #[test]
+    fn parses_bare_air_intersect_without_template_tags() {
+        let bare = AirIntersectionFamily::parse("air.intersect")
+            .expect("bare air.intersect must parse")
+            .expect("bare air.intersect must return Some");
+        assert!(!bare.intersection_function_buffer);
+        assert_eq!(bare.instancing, AirIntersectionInstancing::None);
+        assert!(!bare.triangle_data);
+        assert!(!bare.world_space_data);
+        assert_eq!(bare.argument_count(), 18);
+        assert_eq!(bare.intersection_table_argument_index(), 5);
+        assert_eq!(bare.result_fields().len(), 5);
+        assert_eq!(
+            bare.llvm_result_type(),
+            "{ i32, float, i32, i32, ptr addrspace(1) }"
+        );
+    }
+
+    #[test]
+    fn parses_triangle_and_curve_data_extended_limits() {
+        let family = AirIntersectionFamily::parse(
+            "air.intersect.intersection_function_buffer.instancing.triangle_data.curve_data.user_data.extended_limits",
+        )
+        .expect("curve_data + extended_limits family must parse")
+        .expect("must return Some");
+        assert!(family.intersection_function_buffer);
+        assert_eq!(family.instancing, AirIntersectionInstancing::SingleLevel);
+        assert!(family.triangle_data);
+        assert!(family.curve_data);
+        assert!(family.user_data);
+        assert!(family.extended_limits);
+        assert_eq!(family.argument_count(), 25);
+        let fields = family.result_fields();
+        assert_eq!(fields.len(), 10);
+        assert_eq!(fields[9], AirIntersectionResultField::CurveParameter);
+        assert_eq!(
+            family.llvm_result_type(),
+            "{ i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, float }"
+        );
     }
 }

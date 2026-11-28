@@ -1483,6 +1483,7 @@ fn owned_block_layout_error(
     definitions: &HashMap<Word, &Instruction>,
 ) -> Option<String> {
     let mut block_roots = HashSet::new();
+    let mut builtin_blocks = HashSet::new();
     let mut array_strides = HashSet::new();
     let mut member_offsets = HashSet::new();
     let mut matrix_strides = HashSet::new();
@@ -1505,6 +1506,9 @@ fn owned_block_layout_error(
             {
                 let key = (*target, *member);
                 match decoration {
+                    spirv::Decoration::BuiltIn => {
+                        builtin_blocks.insert(*target);
+                    }
                     spirv::Decoration::Offset => {
                         member_offsets.insert(key);
                     }
@@ -1625,6 +1629,7 @@ fn owned_block_layout_error(
     let mut checked = HashSet::new();
     block_roots
         .into_iter()
+        .filter(|root| !builtin_blocks.contains(root))
         .find_map(|root| check_type(root, definitions, &decorations, &mut checked))
 }
 
@@ -2082,9 +2087,14 @@ fn atomic_value_contract_error(
             instruction.class.opcode
         ));
     };
+    let allow_f32_scalar = matches!(
+        instruction.class.opcode,
+        Op::AtomicLoad | Op::AtomicStore | Op::AtomicExchange
+    );
     if !matches!(
         numeric_type_shape(pointee, definitions),
-        Some((opcode, _, 1)) if opcode == scalar_opcode
+        Some((opcode, width, 1))
+            if opcode == scalar_opcode || (allow_f32_scalar && opcode == Op::TypeFloat && width == 32)
     ) {
         return Some(format!(
             "native emitter: owned {:?} pointer does not target the required scalar type class",
@@ -2138,11 +2148,17 @@ enum GlslExtInstContract {
     Ldexp,
     Pack { lanes: u32 },
     Unpack { lanes: u32 },
+    InterpolateCentroid,
+    InterpolateSample,
+    InterpolateOffset,
 }
 
 fn glsl_ext_inst_contract(number: u32) -> Option<GlslExtInstContract> {
     use spirv::GlslStd450Op as Glsl;
-    use GlslExtInstContract::{FloatSame, IntegerShapeSame, Ldexp, Pack, Unpack};
+    use GlslExtInstContract::{
+        FloatSame, IntegerShapeSame, InterpolateCentroid, InterpolateOffset, InterpolateSample,
+        Ldexp, Pack, Unpack,
+    };
 
     match Glsl::from_u32(number)? {
         Glsl::Round
@@ -2212,6 +2228,9 @@ fn glsl_ext_inst_contract(number: u32) -> Option<GlslExtInstContract> {
             arity: 1,
             width_32: true,
         }),
+        Glsl::InterpolateAtCentroid => Some(InterpolateCentroid),
+        Glsl::InterpolateAtSample => Some(InterpolateSample),
+        Glsl::InterpolateAtOffset => Some(InterpolateOffset),
         _ => None,
     }
 }
@@ -2319,6 +2338,44 @@ fn owned_glsl_ext_inst_error(
                     numeric_type_shape(result_type, definitions),
                     Some((Op::TypeFloat, 32, result_lanes)) if result_lanes == lanes
                 )
+        }
+        GlslExtInstContract::InterpolateCentroid
+        | GlslExtInstContract::InterpolateSample
+        | GlslExtInstContract::InterpolateOffset => {
+            let input_ptr_ok = argument_types.first().and_then(|ty| definitions.get(ty)).is_some_and(
+                |def| {
+                    def.class.opcode == Op::TypePointer
+                        && def.operands.as_slice()
+                            == [
+                                Operand::StorageClass(spirv::StorageClass::Input),
+                                Operand::IdRef(result_type),
+                            ]
+                },
+            );
+            let res_ok = matches!(
+                numeric_type_shape(result_type, definitions),
+                Some((Op::TypeFloat, 32, 1..=4))
+            );
+            input_ptr_ok
+                && res_ok
+                && match contract {
+                    GlslExtInstContract::InterpolateCentroid => arguments.len() == 1,
+                    GlslExtInstContract::InterpolateSample => {
+                        arguments.len() == 2
+                            && matches!(
+                                numeric_type_shape(argument_types[1], definitions),
+                                Some((Op::TypeInt, 32, 1))
+                            )
+                    }
+                    GlslExtInstContract::InterpolateOffset => {
+                        arguments.len() == 2
+                            && matches!(
+                                numeric_type_shape(argument_types[1], definitions),
+                                Some((Op::TypeFloat, 32, 2))
+                            )
+                    }
+                    _ => false,
+                }
         }
     };
     (!valid).then(|| {
@@ -3225,13 +3282,20 @@ fn owned_texel_access_error(
     };
     let image = image_operand_shape(instruction.operands.first(), definitions, value_types);
     let coordinate_lanes = |image: ImageTypeShape| {
+        // SPIR-V cube storage integer coordinates are always 3-wide (x, y, face_or_combined_layer).
+        let extra_layer = if image.dim == spirv::Dim::DimCube {
+            0
+        } else {
+            u32::from(image.arrayed)
+        };
         match image.dim {
-            spirv::Dim::Dim1D | spirv::Dim::DimBuffer => Some(1),
-            spirv::Dim::Dim2D | spirv::Dim::DimRect | spirv::Dim::DimSubpassData => Some(2),
-            spirv::Dim::Dim3D | spirv::Dim::DimCube => Some(3),
+            spirv::Dim::Dim1D | spirv::Dim::DimBuffer => Some(1 + extra_layer),
+            spirv::Dim::Dim2D | spirv::Dim::DimRect | spirv::Dim::DimSubpassData => {
+                Some(2 + extra_layer)
+            }
+            spirv::Dim::Dim3D | spirv::Dim::DimCube => Some(3 + extra_layer),
             _ => None,
         }
-        .map(|lanes| lanes + u32::from(image.arrayed))
     };
     let coordinate_valid = image.is_some_and(|image| {
         matches!(
@@ -4947,6 +5011,8 @@ fn owned_module_linkage_error(
                         *model,
                         spirv::ExecutionModel::TessellationControl
                             | spirv::ExecutionModel::GLCompute
+                            | spirv::ExecutionModel::TaskEXT
+                            | spirv::ExecutionModel::MeshEXT
                     )
                 {
                     return Err(

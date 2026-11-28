@@ -113,16 +113,19 @@ fn unary_op_dispatch(opcode: &str) -> Option<UnaryKind> {
 
 /// Which resolved conversion emitter a single-operand type-conversion opcode routes to under the graph
 /// walk. The variants distinguish integer resize (`zext`/`sext`/`trunc`, carrying the SPIR-V `Op`),
-/// float resize (`fptrunc`/`fpext`), and integer→float (`sitofp`/`uitofp`, carrying the `Op`).
+/// float resize (`fptrunc`/`fpext`), integer→float (`sitofp`/`uitofp`, carrying the `Op`), and
+/// float→integer (`fptoui`/`fptosi`, carrying the `Op`).
 #[derive(Clone, Copy)]
 enum ConvertKind {
     Int(Op),
     Float,
     IntToFloat(Op),
+    FloatToInt(Op),
 }
 
-/// The conversion emitter a `zext`/`sext`/`trunc`/`fptrunc`/`fpext`/`sitofp`/`uitofp` opcode dispatches
-/// to, or `None` for any other opcode (`"zext" => Int(Op::UConvert)`, etc.).
+/// The conversion emitter a `zext`/`sext`/`trunc`/`fptrunc`/`fpext`/`sitofp`/`uitofp`/`fptoui`/
+/// `fptosi` opcode dispatches to, or `None` for any other opcode (`"zext" => Int(Op::UConvert)`,
+/// etc.).
 fn convert_op_dispatch(opcode: &str) -> Option<ConvertKind> {
     let kind = match opcode {
         "zext" => ConvertKind::Int(Op::UConvert),
@@ -131,6 +134,8 @@ fn convert_op_dispatch(opcode: &str) -> Option<ConvertKind> {
         "fptrunc" | "fpext" => ConvertKind::Float,
         "sitofp" => ConvertKind::IntToFloat(Op::ConvertSToF),
         "uitofp" => ConvertKind::IntToFloat(Op::ConvertUToF),
+        "fptoui" => ConvertKind::FloatToInt(Op::ConvertFToU),
+        "fptosi" => ConvertKind::FloatToInt(Op::ConvertFToS),
         _ => return None,
     };
     Some(kind)
@@ -354,9 +359,10 @@ mod binary_dispatch_tests {
             Some(UnaryKind::Freeze)
         ));
         // Conversions are single-operand but NOT part of this family (they split src/dst); everything
-        // else must also decline so it stays on the text substrate.
+        // else must also decline so it reaches the typed unmigrated-opcode error.
         for opcode in [
-            "zext", "sext", "trunc", "fptrunc", "sitofp", "add", "load", "select", "",
+            "zext", "sext", "trunc", "fptrunc", "sitofp", "fptoui", "fptosi", "add", "load",
+            "select", "",
         ] {
             assert!(
                 unary_op_dispatch(opcode).is_none(),
@@ -395,11 +401,17 @@ mod binary_dispatch_tests {
             convert_op_dispatch("uitofp"),
             Some(ConvertKind::IntToFloat(Op::ConvertUToF))
         ));
-        // `fptoui`/`fptosi`/`ptrtoint`/`inttoptr` are conversions the text path handles elsewhere (or
-        // not at all) — they must NOT route through this family.
-        for opcode in [
-            "fptoui", "fptosi", "ptrtoint", "inttoptr", "add", "load", "",
-        ] {
+        assert!(matches!(
+            convert_op_dispatch("fptoui"),
+            Some(ConvertKind::FloatToInt(Op::ConvertFToU))
+        ));
+        assert!(matches!(
+            convert_op_dispatch("fptosi"),
+            Some(ConvertKind::FloatToInt(Op::ConvertFToS))
+        ));
+        // `ptrtoint`/`inttoptr` are conversions the text path handles elsewhere (or not at all) —
+        // they must NOT route through this family.
+        for opcode in ["ptrtoint", "inttoptr", "add", "load", ""] {
             assert!(
                 convert_op_dispatch(opcode).is_none(),
                 "{opcode} must not route through the conversion dispatch"

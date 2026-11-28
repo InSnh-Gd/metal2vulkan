@@ -124,6 +124,13 @@ impl Emitter {
                                 name,
                                 instructions,
                             ),
+                            ConvertKind::FloatToInt(op) => self.emit_float_to_int_convert_resolved(
+                                op,
+                                src,
+                                dst_ty,
+                                name,
+                                instructions,
+                            ),
                         };
                     }
                 }
@@ -241,6 +248,7 @@ impl Emitter {
                             ptr: ptr.clone(),
                             result_ty: result_ty.clone(),
                             align: inst.mem_align(),
+                            ordered: inst.load().as_ref().is_some_and(|load| load.ordered),
                         };
                         let name = name.clone();
                         return self.emit_load_resolved(name, load, result_ty, instructions);
@@ -529,6 +537,17 @@ impl Emitter {
         Ok(true)
     }
 
+    /// Whether `raw` is rooted at a helper parameter that `bind_inline_parameter` already rooted
+    /// at a descriptor (its `raw_offsets` entry names itself as the root). Such a root is a
+    /// forwarded descriptor cursor, not an arbitrary pointer.
+    fn raw_root_is_inline_param(&self, raw: &RawBufferOffset) -> bool {
+        self.direct_param_values.contains(&raw.root)
+            && self
+                .raw_offsets
+                .get(&raw.root)
+                .is_some_and(|root| root.root == raw.root)
+    }
+
     fn bind_inline_parameter(
         &mut self,
         name: &str,
@@ -579,6 +598,13 @@ impl Emitter {
         // to that placeholder silently turns helper writes into Private writes.  Root the inline
         // substitution at the descriptor instead and carry the cursor onto the parameter; the
         // callee's existing raw load/store lowering then reapplies the offset structurally.
+        //
+        // The cursor must also survive a SECOND hop: a helper that merely stores the pointer into
+        // an aggregate and returns it (e.g. `_ci_sampler_builder`) leaves the pointer rooted at
+        // that helper's own inline parameter, and the next helper receives it by extracting the
+        // field. The callee parameter's own use is only visible there as a typed access, so
+        // `is_raw_buffer_param(name)` cannot see it; instead the argument being rooted at an
+        // already-inlined raw parameter (which itself stands for a descriptor) is the evidence.
         let inline_raw = match (&argument.value, &resolved_ty) {
             (LlValue::Local(source), LlType::Ptr(addrspace)) => self
                 .raw_offsets
@@ -586,7 +612,9 @@ impl Emitter {
                 .cloned()
                 .filter(|raw| {
                     !raw.unmodelable
-                        && ((self.is_raw_buffer_param(name) && matches!(raw.addrspace, 1 | 2))
+                        && (((self.is_raw_buffer_param(name)
+                            || self.raw_root_is_inline_param(raw))
+                            && matches!(raw.addrspace, 1 | 2))
                             || (self.bda_device_pointers && raw.device_addr_base.is_some()))
                 })
                 .or_else(|| {
@@ -700,9 +728,11 @@ impl Emitter {
             if let Some(nullness) = nullness {
                 self.record_pointer_nullness(name.to_string(), nullness);
             }
-            if let Some(mut raw) = inline_raw
-                .filter(|raw| self.is_raw_buffer_param(name) || raw.device_addr_base.is_some())
-            {
+            if let Some(mut raw) = inline_raw.filter(|raw| {
+                self.is_raw_buffer_param(name)
+                    || self.raw_root_is_inline_param(raw)
+                    || raw.device_addr_base.is_some()
+            }) {
                 raw.root = name.to_string();
                 self.raw_offsets.insert(name.to_string(), raw);
                 if let Some(storage) = inline_raw_storage {
@@ -748,6 +778,7 @@ impl Emitter {
         ));
         self.pointer_storage
             .insert(name.clone(), StorageClass::Function);
+        self.emit_local_bda_bounds_allocation(result, &effective_pointee)?;
         self.pointer_pointees
             .insert(name.clone(), effective_pointee);
         // LLVM `alloca` always produces a non-null local pointer. Record that fact unconditionally:
@@ -1397,11 +1428,60 @@ impl Emitter {
             ));
         };
         let src_id = self.value_id(&src.value, &src.ty)?;
-        if self.bda_device_pointers && addrspace == 1 {
+        if self.opaque_resource_pointers.contains(&name) {
+            if src_ty != LlType::Int(64) {
+                return Err("native emitter: opaque resource token must contain 64 bits".into());
+            }
+            let uint = self.type_id(&LlType::Int(32))?;
+            let ulong = self.type_id(&src_ty)?;
+            let low = self.module.fresh_id();
+            let shifted = self.module.fresh_id();
+            let high = self.module.fresh_id();
+            let shift = self.const_signed_int(64, 32)?;
+            _instructions.extend([
+                Self::inst(
+                    Op::UConvert,
+                    Some(uint),
+                    Some(low),
+                    vec![Operand::IdRef(src_id)],
+                ),
+                Self::inst(
+                    Op::ShiftRightLogical,
+                    Some(ulong),
+                    Some(shifted),
+                    vec![Operand::IdRef(src_id), Operand::IdRef(shift)],
+                ),
+                Self::inst(
+                    Op::UConvert,
+                    Some(uint),
+                    Some(high),
+                    vec![Operand::IdRef(shifted)],
+                ),
+            ]);
+            self.define_unmodeled_pointer_value(&name, addrspace, &LlType::Int(8))?;
+            self.pointer_payload_words.insert(name, (low, high));
+            return Ok(());
+        }
+        if self.bda_device_pointers && matches!(addrspace, 1 | 2) {
             self.used_device_address = true;
             self.emit_device_address_nullness(&name, src_id, _instructions)?;
-            let mut dev = RawBufferOffset::root(format!(".bda_inttoptr_{src_id}"), 1);
+            let mut dev = RawBufferOffset::root(format!(".bda_inttoptr_{src_id}"), addrspace);
             dev.device_addr_base = Some(src_id);
+            if self.current_function == "__m2v.rq.query.lookup_prim_data"
+                || self.current_function == "__m2v.rq.query.probe_prim_slot"
+                || self.current_function == "__m2v.rq.query.lookup_blas_slot"
+                || self.current_function == "__m2v.rq.query.check_curve_hdr"
+                || self.current_function == "__m2v.rq.query.curve_intersect"
+                || self.current_function.starts_with("__m2v.rq.query.motion_")
+            {
+                dev.trusted_ro_bda = true;
+            }
+            if let LlValue::Local(src_name) = &src.value {
+                dev.table_bounds = self.bda_integer_bounds.get(src_name).cloned();
+                if src_name.contains("__m2v.rq.prim_data") {
+                    dev.trusted_ro_bda = true;
+                }
+            }
             self.raw_offsets.insert(name.clone(), dev);
             self.pointer_storage
                 .insert(name.clone(), StorageClass::PhysicalStorageBuffer);
@@ -1529,6 +1609,55 @@ impl Emitter {
                 "native emitter: ptrtoint destination is not integer: {dst_ty:?}"
             ));
         };
+        if let LlValue::Local(src_name) = &src.value {
+            if let Some(raw) = self
+                .raw_offsets
+                .get(src_name)
+                .filter(|raw| !raw.unmodelable && raw.device_addr_base.is_some())
+                .cloned()
+            {
+                let LlType::Int(bits) = dst_ty else {
+                    unreachable!()
+                };
+                if bits != 64 && raw.table_bounds.is_some() {
+                    return Err(format!(
+                        "native emitter: checked large-buffer ptrtoint cannot narrow a physical \
+                         address to i{bits} without losing its bounds"
+                    ));
+                }
+                let address = self.materialize_device_address(&raw, instructions)?;
+                let result_type = self.type_id(&dst_ty)?;
+                let result = self.result_id(&name, &dst_ty)?;
+                if bits == 64 {
+                    if address != result {
+                        instructions.push(Self::inst(
+                            Op::CopyObject,
+                            Some(result_type),
+                            Some(result),
+                            vec![Operand::IdRef(address)],
+                        ));
+                    }
+                    self.bda_address_values.insert(result);
+                    if let Some(bounds) = raw.table_bounds {
+                        self.bda_integer_bounds.insert(name.clone(), bounds);
+                    }
+                    return Ok(());
+                }
+                if bits < 64 {
+                    instructions.push(Self::inst(
+                        Op::UConvert,
+                        Some(result_type),
+                        Some(result),
+                        vec![Operand::IdRef(address)],
+                    ));
+                    self.bda_address_values.insert(result);
+                    return Ok(());
+                }
+                return Err(format!(
+                    "native emitter: physical pointer cannot widen to i{bits} in ptrtoint"
+                ));
+            }
+        }
         if let LlValue::Local(src_name) = &src.value {
             if let Some((low, high)) = self.pointer_payload_words.get(src_name).copied() {
                 let LlType::Int(bits) = dst_ty else {
@@ -1685,11 +1814,9 @@ impl Emitter {
                         }
                     }
                 }
-                // BDA mode: storing a DEVICE pointer VALUE (`store ptr addrspace(1) %p, %dst`) is a
-                // verbatim 8-byte copy of the loaded address. `%p` is tracked as a device-address
-                // offset (no plain value id); materialize its 64-bit address and store it as an
-                // `Int(64)` word at the target offset. Byte-exact (the exact loaded address bits).
-                if self.bda_device_pointers && matches!(object.ty, LlType::Ptr(1)) {
+                // Device and constant-space pointers share the same 64-bit payload. Copying a
+                // constant-space pointer (including an encoded sampler) must preserve both words.
+                if self.bda_device_pointers && matches!(object.ty, LlType::Ptr(1 | 2)) {
                     if let LlValue::Local(obj_name) = &object.value {
                         if let Some(src) = self.raw_offsets.get(obj_name).cloned() {
                             if src.device_addr_base.is_some() {
@@ -1766,7 +1893,9 @@ impl Emitter {
         if let Some(pointee) = self.pointer_pointee_for_value(&ptr.value)? {
             let pointee = self.resolve_type(&pointee)?;
             let object_ty = self.resolve_type(&object.ty)?;
-            if self.bda_device_pointers && pointee == LlType::Int(64) && object_ty == LlType::Ptr(1)
+            if self.bda_device_pointers
+                && pointee == LlType::Int(64)
+                && matches!(object_ty, LlType::Ptr(1 | 2))
             {
                 if let LlValue::Local(object_name) = &object.value {
                     let address = if let Some(address) =
@@ -2015,7 +2144,9 @@ impl Emitter {
                 }
                 if let Some(raw) = self.raw_offsets.get(src_name).cloned() {
                     self.alias_pointer_facts(src_name, &name);
-                    if !self.pointer_phi_values.is_empty() {
+                    if raw.device_addr_base.is_some() {
+                        self.materialize_reserved_bda_address(&name, &raw, instructions)?;
+                    } else if !self.pointer_phi_values.is_empty() {
                         self.materialize_raw_byte_index(&name, &raw, true, instructions)?;
                         if self.raw_pointer_word_aligned(&raw) {
                             self.materialize_raw_word_index(&name, &raw, true, instructions)?;
@@ -2025,9 +2156,6 @@ impl Emitter {
                         if self.raw_pointer_word_aligned(&raw) {
                             self.materialize_reserved_raw_word_index(&name, &raw, instructions)?;
                         }
-                    }
-                    if raw.device_addr_base.is_some() {
-                        self.materialize_reserved_bda_address(&name, &raw, instructions)?;
                     }
                     self.raw_offsets.insert(name.clone(), raw);
                     let addrspace = match dst_ty {
@@ -2302,7 +2430,10 @@ impl Emitter {
                         self.bda_address_values.insert(addr);
                         self.emit_device_address_nullness(&name, addr, instructions)?;
                         self.used_device_address = true;
-                        let mut dev = RawBufferOffset::root(format!(".bda_{addr}"), 1);
+                        let LlType::Ptr(addrspace) = result_ty else {
+                            unreachable!()
+                        };
+                        let mut dev = RawBufferOffset::root(format!(".bda_{addr}"), addrspace);
                         dev.device_addr_base = Some(addr);
                         self.raw_offsets.insert(name.clone(), dev);
                         // A GEP through this pointer (`emit_gep_result`) reads `pointer_storage` for
@@ -2682,6 +2813,45 @@ impl Emitter {
                     vec![Operand::IdRef(loaded)],
                 ));
                 return Ok(());
+            }
+        }
+        if self.bda_device_pointers && !self.opaque_resource_pointers.contains(&name) {
+            if let LlType::Ptr(1 | 2) = result_ty {
+                if let LlValue::Local(ptr_name) = &load.ptr.value {
+                    let stored_in_nested_aggregate =
+                        self.gep_provenance.get(ptr_name).is_some_and(|prov| {
+                            prov.indices.len() > 1
+                                || matches!(
+                                    self.resolve_type(&prov.source_ty).ok(),
+                                    Some(LlType::Struct(_) | LlType::Array(_, _))
+                                )
+                        });
+                    let psb = self.pointer_storage.get(ptr_name)
+                        == Some(&StorageClass::PhysicalStorageBuffer);
+                    if stored_in_nested_aggregate || psb {
+                        let i64_type = self.type_id(&LlType::Int(64))?;
+                        let addr = self.result_id(&bda_address_name(&name), &LlType::Int(64))?;
+                        let mut ops = vec![Operand::IdRef(ptr)];
+                        if psb {
+                            let align = load.align.map(|a| a.min(8) as u32).unwrap_or(8);
+                            ops.push(Operand::MemoryAccess(spirv::MemoryAccess::ALIGNED));
+                            ops.push(Operand::LiteralBit32(align));
+                        }
+                        instructions.push(Self::inst(Op::Load, Some(i64_type), Some(addr), ops));
+                        self.bda_address_values.insert(addr);
+                        self.emit_device_address_nullness(&name, addr, instructions)?;
+                        self.used_device_address = true;
+                        let LlType::Ptr(addrspace) = result_ty else {
+                            unreachable!()
+                        };
+                        let mut dev = RawBufferOffset::root(format!(".bda_{addr}"), addrspace);
+                        dev.device_addr_base = Some(addr);
+                        self.raw_offsets.insert(name.clone(), dev);
+                        self.pointer_storage
+                            .insert(name.clone(), StorageClass::PhysicalStorageBuffer);
+                        return Ok(());
+                    }
+                }
             }
         }
         instructions.push(Self::inst(

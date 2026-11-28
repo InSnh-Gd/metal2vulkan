@@ -231,11 +231,67 @@ impl Emitter {
         if !local_pointer_field_pointee(pointee) || !matches!(object_ty, LlType::Ptr(_)) {
             return Ok(false);
         }
+        if self.large_buffer_addressing && self.bda_phi_value_is_addressable(&object.value) {
+            if let Some(slots) = self.local_bda_bounds_slots_for_pointer(ptr, instructions)? {
+                let address = self.bda_phi_address_id(&object.value, instructions)?;
+                self.emit_local_bda_bounds_slots_store(slots, object, instructions)?;
+                let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+                instructions.push(Self::inst(
+                    Op::Store,
+                    None,
+                    None,
+                    vec![Operand::IdRef(pointer), Operand::IdRef(address)],
+                ));
+                if let Some(key) = self.local_pointer_field_key(ptr)? {
+                    self.local_pointer_fields.insert(key, object.clone());
+                }
+                return Ok(true);
+            }
+        }
         let Some(key) = self.local_pointer_field_key(ptr)? else {
             return Ok(false);
         };
 
         let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
+        let object_has_concrete_bda = match &object.value {
+            LlValue::Local(name) => {
+                self.bda_direct_addresses.contains_key(name)
+                    || self.raw_offsets.get(name).is_some_and(|raw| {
+                        !raw.unmodelable
+                            && (raw.device_addr_base.is_some()
+                                || self.bda_direct_addresses.contains_key(&raw.root))
+                    })
+            }
+            _ => false,
+        };
+        if self.bda_device_pointers
+            && ((*pointee == LlType::Int(64)
+                && self.bda_phi_value_is_addressable(&object.value))
+                || (matches!(pointee, LlType::Ptr(1 | 2))
+                    && matches!(object_ty, LlType::Ptr(1 | 2))
+                    && object_has_concrete_bda))
+        {
+            let address = self.bda_phi_address_id(&object.value, instructions)?;
+            if self.large_buffer_addressing {
+                self.emit_local_bda_bounds_store(&key, object, instructions)?;
+            }
+            self.emit_sidecar.local_pointer_field_stores.push(
+                crate::emit_sidecar::LocalPointerFieldStore {
+                    id: address,
+                    source: address,
+                    root: key.root,
+                    indices: key.indices.clone(),
+                },
+            );
+            instructions.push(Self::inst(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(ptr_id), Operand::IdRef(address)],
+            ));
+            self.local_pointer_fields.insert(key, object.clone());
+            return Ok(true);
+        }
         if self.bda_device_pointers && *pointee == LlType::Int(64) {
             if let LlValue::Local(object_name) = &object.value {
                 if let Some(address) = self.bda_direct_addresses.get(object_name).copied() {
@@ -311,9 +367,18 @@ impl Emitter {
         let Some(key) = self.local_pointer_field_key(ptr)? else {
             return Ok(false);
         };
-        if self.bda_forwards_local_pointer_field(result_name, result_ty) {
+        let stored_addressable = self
+            .local_pointer_fields
+            .get(&key)
+            .is_some_and(|stored| self.bda_phi_value_is_addressable(&stored.value));
+        if !self.opaque_resource_pointers.contains(result_name)
+            && (self.bda_forwards_local_pointer_field(result_name, result_ty)
+                || (self.large_buffer_addressing
+                    && matches!(result_ty, LlType::Ptr(1 | 2))
+                    && stored_addressable))
+        {
             let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
-            self.emit_bda_address_from_field(result_name, pointer, instructions)?;
+            self.emit_bda_address_from_field(result_name, result_ty, pointer, &key, instructions)?;
             return Ok(true);
         }
         self.emit_pointer_from_local_field_key(result_name, result, result_ty, &key, instructions)?;
@@ -331,19 +396,52 @@ impl Emitter {
         result_ty: &LlType,
     ) -> bool {
         self.bda_device_pointers
-            && matches!(result_ty, LlType::Ptr(1))
+            && !self.opaque_resource_pointers.contains(result_name)
+            && matches!(result_ty, LlType::Ptr(1 | 2))
             && self.bda_forward_addresses.contains(result_name)
     }
 
     /// Read the 64-bit device address a local aggregate field holds and register the result as an
     /// address-rooted pointer. `field_pointer` must already point AT the field (an `i64` payload),
     /// not at the aggregate containing it.
+    fn is_trusted_ro_bda_value(&self, name: &str) -> bool {
+        self.ir
+            .trusted_ro_bda_values
+            .contains(&(self.current_function.clone(), name.to_string()))
+    }
+
     pub(in crate::native::emitter) fn emit_bda_address_from_field(
         &mut self,
         result_name: &str,
+        result_ty: &LlType,
         field_pointer: Word,
+        key: &LocalPointerField,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        let bounds = self.emit_local_bda_bounds_load(key, instructions)?;
+        let trusted_ro = self.is_trusted_ro_bda_value(result_name);
+        self.emit_local_bda_pointer_load(
+            result_name,
+            result_ty,
+            field_pointer,
+            bounds,
+            trusted_ro,
+            instructions,
+        )
+    }
+
+    fn emit_local_bda_pointer_load(
+        &mut self,
+        result_name: &str,
+        result_ty: &LlType,
+        field_pointer: Word,
+        bounds: Option<RawBufferBounds>,
+        trusted_ro: bool,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let LlType::Ptr(addrspace) = result_ty else {
+            return Err("native emitter: local BDA field load is not a pointer".into());
+        };
         let address_type = self.type_id(&LlType::Int(64))?;
         let address = self.result_id(&bda_address_name(result_name), &LlType::Int(64))?;
         instructions.push(Self::inst(
@@ -355,8 +453,10 @@ impl Emitter {
         self.bda_address_values.insert(address);
         self.bda_direct_addresses
             .insert(result_name.to_string(), address);
-        let mut raw = RawBufferOffset::root(format!(".bda_{address}"), 1);
+        let mut raw = RawBufferOffset::root(format!(".bda_{address}"), *addrspace);
         raw.device_addr_base = Some(address);
+        raw.table_bounds = bounds;
+        raw.trusted_ro_bda = trusted_ro;
         self.raw_offsets.insert(result_name.to_string(), raw);
         self.pointer_storage
             .insert(result_name.to_string(), StorageClass::PhysicalStorageBuffer);
@@ -365,6 +465,252 @@ impl Emitter {
         self.emit_device_address_nullness(result_name, address, instructions)?;
         self.used_device_address = true;
         Ok(())
+    }
+
+    fn local_bda_bounds_type(&self, ty: &LlType) -> Result<(LlType, bool), String> {
+        Ok(match self.resolve_type(ty)? {
+            LlType::Ptr(1 | 2) => (
+                LlType::Struct(vec![
+                    LlType::Int(64),
+                    LlType::Int(64),
+                    LlType::Int(64),
+                    LlType::Bool,
+                ]),
+                true,
+            ),
+            LlType::Ptr(_) => (LlType::Int(64), false),
+            LlType::Struct(fields) => {
+                let mut shadow = Vec::with_capacity(fields.len());
+                let mut contains_device_pointer = false;
+                for field in fields {
+                    let (ty, contains) = self.local_bda_bounds_type(&field)?;
+                    shadow.push(ty);
+                    contains_device_pointer |= contains;
+                }
+                (LlType::Struct(shadow), contains_device_pointer)
+            }
+            LlType::Array(element, count) => {
+                let (ty, contains) = self.local_bda_bounds_type(&element)?;
+                (LlType::Array(Box::new(ty), count), contains)
+            }
+            ty => (ty, false),
+        })
+    }
+
+    pub(in crate::native::emitter) fn emit_local_bda_bounds_allocation(
+        &mut self,
+        root: Word,
+        ty: &LlType,
+    ) -> Result<(), String> {
+        if !self.large_buffer_addressing {
+            return Ok(());
+        }
+        let (ty, contains) = self.local_bda_bounds_type(ty)?;
+        if contains {
+            let pointer_ty = self.ptr_type_id(StorageClass::Function, &ty)?;
+            let zero = self.const_null(&ty)?;
+            let shadow = self.fresh();
+            self.bda_local_variables.push(Self::inst(
+                Op::Variable,
+                Some(pointer_ty),
+                Some(shadow),
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(zero),
+                ],
+            ));
+            self.bda_local_bounds_roots.insert(root, shadow);
+        }
+        Ok(())
+    }
+
+    fn emit_local_bda_shadow_slots(
+        &mut self,
+        shadow: Word,
+        indices: &[Word],
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<[Word; 4], String> {
+        let mut slots = [0; 4];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let ty = if index == 3 {
+                LlType::Bool
+            } else {
+                LlType::Int(64)
+            };
+            let pointer_ty = self.ptr_type_id(StorageClass::Function, &ty)?;
+            let mut operands = vec![Operand::IdRef(shadow)];
+            operands.extend(indices.iter().copied().map(Operand::IdRef));
+            operands.push(Operand::IdRef(self.const_uint(index as u32)?));
+            *slot = self.fresh();
+            instructions.push(Self::inst(
+                Op::InBoundsAccessChain,
+                Some(pointer_ty),
+                Some(*slot),
+                operands,
+            ));
+        }
+        Ok(slots)
+    }
+
+    fn local_bda_bounds_slots_for_pointer(
+        &mut self,
+        pointer: &TypedValue,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<[Word; 4]>, String> {
+        let LlValue::Local(name) = &pointer.value else {
+            return Ok(None);
+        };
+        let (root, indices) = if let Some(provenance) = self.gep_provenance.get(name).cloned() {
+            if !self.bda_local_bounds_roots.contains_key(&provenance.root)
+                || !matches!(
+                    self.resolve_type(&gep_pointee(&provenance.source_ty, &provenance.indices)?)?,
+                    LlType::Ptr(1 | 2)
+                )
+            {
+                return Ok(None);
+            }
+            let indices = gep_spirv_indices(&provenance.indices)?
+                .iter()
+                .map(|index| self.value_id_in(&index.value, &index.ty, instructions))
+                .collect::<Result<Vec<_>, _>>()?;
+            (provenance.root, indices)
+        } else if let Some((id, _)) = self.values.get(name) {
+            (*id, Vec::new())
+        } else {
+            return Ok(None);
+        };
+        let Some(shadow) = self.bda_local_bounds_roots.get(&root).copied() else {
+            return Ok(None);
+        };
+        self.emit_local_bda_shadow_slots(shadow, &indices, instructions)
+            .map(Some)
+    }
+
+    fn local_bda_bounds_slots(
+        &mut self,
+        key: &LocalPointerField,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<[Word; 4], String> {
+        if let Some(shadow) = self.bda_local_bounds_roots.get(&key.root).copied() {
+            let indices = key
+                .indices
+                .iter()
+                .map(|&index| self.const_uint(index))
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.emit_local_bda_shadow_slots(shadow, &indices, instructions);
+        }
+        if let Some(slots) = self.bda_local_field_bounds.get(key) {
+            return Ok(*slots);
+        }
+        let mut slots = [0; 4];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let ty = if index == 3 {
+                LlType::Bool
+            } else {
+                LlType::Int(64)
+            };
+            let pointer_ty = self.ptr_type_id(StorageClass::Function, &ty)?;
+            let zero = self.const_null(&ty)?;
+            *slot = self.fresh();
+            self.bda_local_variables.push(Self::inst(
+                Op::Variable,
+                Some(pointer_ty),
+                Some(*slot),
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(zero),
+                ],
+            ));
+        }
+        self.bda_local_field_bounds.insert(key.clone(), slots);
+        Ok(slots)
+    }
+
+    fn emit_local_bda_bounds_store(
+        &mut self,
+        key: &LocalPointerField,
+        object: &TypedValue,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let slots = self.local_bda_bounds_slots(key, instructions)?;
+        self.emit_local_bda_bounds_slots_store(slots, object, instructions)
+    }
+
+    fn emit_local_bda_bounds_slots_store(
+        &mut self,
+        slots: [Word; 4],
+        object: &TypedValue,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let bounds = match &object.value {
+            LlValue::Local(source) => self
+                .raw_offsets
+                .get(source)
+                .and_then(|raw| raw.table_bounds.clone()),
+            _ => None,
+        };
+        let values = match bounds {
+            Some(bounds) => [
+                bounds.address,
+                bounds.length,
+                bounds.access,
+                bounds.when.unwrap_or(self.const_bool(true)?),
+            ],
+            None => {
+                let zero = self.const_int(64, 0)?;
+                [zero, zero, zero, self.const_bool(false)?]
+            }
+        };
+        for (slot, value) in slots.into_iter().zip(values) {
+            instructions.push(Self::inst(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(slot), Operand::IdRef(value)],
+            ));
+        }
+        Ok(())
+    }
+
+    fn emit_local_bda_bounds_load(
+        &mut self,
+        key: &LocalPointerField,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<RawBufferBounds>, String> {
+        if !self.large_buffer_addressing {
+            return Ok(None);
+        }
+        let slots = self.local_bda_bounds_slots(key, instructions)?;
+        self.emit_local_bda_bounds_slots_load(slots, instructions)
+            .map(Some)
+    }
+
+    fn emit_local_bda_bounds_slots_load(
+        &mut self,
+        slots: [Word; 4],
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<RawBufferBounds, String> {
+        let mut values = [0; 4];
+        for (index, slot) in slots.into_iter().enumerate() {
+            let ty = self.type_id(&if index == 3 {
+                LlType::Bool
+            } else {
+                LlType::Int(64)
+            })?;
+            values[index] = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(ty),
+                Some(values[index]),
+                vec![Operand::IdRef(slot)],
+            ));
+        }
+        Ok(RawBufferBounds {
+            address: values[0],
+            length: values[1],
+            access: values[2],
+            when: Some(values[3]),
+        })
     }
 
     pub(in crate::native::emitter) fn emit_pointer_from_local_field_key(
@@ -454,29 +800,25 @@ impl Emitter {
         let pointee = self
             .pointer_pointee_for_value(&stored.value)?
             .unwrap_or(LlType::Int(8));
-        let address = if self.bda_device_pointers {
-            match &stored.value {
-                LlValue::Local(source_name) => self
-                    .bda_direct_addresses
-                    .get(source_name)
-                    .copied()
-                    .or_else(|| {
-                        self.raw_offsets.get(source_name).and_then(|raw| {
-                            raw.device_addr_base
-                                .or_else(|| self.bda_direct_addresses.get(&raw.root).copied())
-                        })
-                    }),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let address =
+            if self.bda_device_pointers && self.bda_phi_value_is_addressable(&stored.value) {
+                Some(self.bda_phi_address_id(&stored.value, instructions)?)
+            } else {
+                None
+            };
         let (result_type, source) = if let Some(address) = address {
             self.bda_direct_addresses
                 .insert(result_name.to_string(), result);
             let mut raw = RawBufferOffset::root(format!(".bda_{result}"), *addrspace);
             raw.device_addr_base = Some(result);
+            if let LlValue::Local(source) = &stored.value {
+                if let Some(src_raw) = self.raw_offsets.get(source) {
+                    raw.table_bounds = src_raw.table_bounds.clone();
+                }
+            }
+            raw.trusted_ro_bda = self.is_trusted_ro_bda_value(result_name);
             self.raw_offsets.insert(result_name.to_string(), raw);
+            self.bda_address_values.insert(result);
             (self.type_id(&LlType::Int(64))?, address)
         } else {
             (
@@ -535,6 +877,30 @@ impl Emitter {
         ptr: &TypedValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        let static_non_addressable = self
+            .local_pointer_field_key(ptr)?
+            .and_then(|key| self.local_pointer_fields.get(&key))
+            .is_some_and(|stored| !self.bda_phi_value_is_addressable(&stored.value));
+        if self.large_buffer_addressing
+            && matches!(result_ty, LlType::Ptr(1 | 2))
+            && !self.opaque_resource_pointers.contains(result_name)
+            && !static_non_addressable
+        {
+            if let Some(slots) = self.local_bda_bounds_slots_for_pointer(ptr, instructions)? {
+                let bounds = self.emit_local_bda_bounds_slots_load(slots, instructions)?;
+                let trusted_ro = self.is_trusted_ro_bda_value(result_name);
+                let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+                self.emit_local_bda_pointer_load(
+                    result_name,
+                    result_ty,
+                    pointer,
+                    Some(bounds),
+                    trusted_ro,
+                    instructions,
+                )?;
+                return Ok(true);
+            }
+        }
         staged_emit(instructions, |instructions| {
             let LlType::Ptr(_) = result_ty else {
                 return Ok(false);
@@ -575,6 +941,21 @@ impl Emitter {
                 suffix: suffix.clone(),
             };
             if values.is_empty() {
+                if !self.opaque_resource_pointers.contains(result_name)
+                    && self.bda_forwards_local_pointer_field(result_name, result_ty)
+                {
+                    let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+                    let trusted_ro = self.is_trusted_ro_bda_value(result_name);
+                    self.emit_local_bda_pointer_load(
+                        result_name,
+                        result_ty,
+                        pointer,
+                        None,
+                        trusted_ro,
+                        instructions,
+                    )?;
+                    return Ok(true);
+                }
                 let LlType::Ptr(addrspace) = result_ty else {
                     return Ok(false);
                 };
@@ -591,6 +972,45 @@ impl Emitter {
             }
             let mut values = values;
             values.sort_by_key(|(idx, _)| *idx);
+
+            if self.bda_device_pointers
+                && values
+                    .iter()
+                    .all(|(_, value)| self.bda_phi_value_is_addressable(&value.value))
+            {
+                let LlType::Int(bits) = self.resolve_type(&index.ty)? else {
+                    return Ok(false);
+                };
+                let bool_ty = self.type_id(&LlType::Bool)?;
+                let mut choices = Vec::with_capacity(values.len());
+                for (position, (stored_index, _)) in values.iter().enumerate() {
+                    let condition = if position == 0 {
+                        None
+                    } else {
+                        let expected = self.const_int(bits, u64::from(*stored_index))?;
+                        let condition = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::IEqual,
+                            Some(bool_ty),
+                            Some(condition),
+                            vec![Operand::IdRef(index_id), Operand::IdRef(expected)],
+                        ));
+                        Some(condition)
+                    };
+                    let mut indices = prefix.clone();
+                    indices.push(*stored_index);
+                    indices.extend_from_slice(&suffix);
+                    choices.push((condition, LocalPointerField { root, indices }));
+                }
+                self.emit_local_bda_pointer_choice(
+                    result_name,
+                    result,
+                    result_ty,
+                    &choices,
+                    instructions,
+                )?;
+                return Ok(true);
+            }
 
             let value_refs = values
                 .iter()
@@ -677,6 +1097,96 @@ impl Emitter {
         })
     }
 
+    fn emit_local_bda_pointer_choice(
+        &mut self,
+        name: &str,
+        result: Word,
+        result_ty: &LlType,
+        choices: &[(Option<Word>, LocalPointerField)],
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let LlType::Ptr(addrspace) = result_ty else {
+            return Err("native emitter: local BDA choice is not a pointer".into());
+        };
+        let ty = self.type_id(&LlType::Int(64))?;
+        let mut current = None;
+        let mut bounds = None;
+        for (condition, key) in choices {
+            let pointer = if key.indices.is_empty() {
+                key.root
+            } else {
+                let pointer_ty = self.ptr_type_id(StorageClass::Function, &LlType::Int(64))?;
+                let pointer = self.fresh();
+                let mut operands = vec![Operand::IdRef(key.root)];
+                for &index in &key.indices {
+                    operands.push(Operand::IdRef(self.const_uint(index)?));
+                }
+                instructions.push(Self::inst(
+                    Op::InBoundsAccessChain,
+                    Some(pointer_ty),
+                    Some(pointer),
+                    operands,
+                ));
+                pointer
+            };
+            let address = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(ty),
+                Some(address),
+                vec![Operand::IdRef(pointer)],
+            ));
+            let arm_bounds = self.emit_local_bda_bounds_load(key, instructions)?;
+            current = Some(match (current, condition) {
+                (Some(previous), Some(condition)) => {
+                    bounds = self.emit_selected_raw_table_bounds(
+                        arm_bounds.as_ref(),
+                        bounds.as_ref(),
+                        *condition,
+                        instructions,
+                    )?;
+                    let selected = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::Select,
+                        Some(ty),
+                        Some(selected),
+                        vec![
+                            Operand::IdRef(*condition),
+                            Operand::IdRef(address),
+                            Operand::IdRef(previous),
+                        ],
+                    ));
+                    selected
+                }
+                (None, None) => {
+                    bounds = arm_bounds;
+                    address
+                }
+                _ => return Err("native emitter: malformed local BDA choices".into()),
+            });
+        }
+        let address = current.ok_or("native emitter: empty local BDA choices")?;
+        instructions.push(Self::inst(
+            Op::CopyObject,
+            Some(ty),
+            Some(result),
+            vec![Operand::IdRef(address)],
+        ));
+        let mut raw = RawBufferOffset::root(format!(".bda_local_{name}"), *addrspace);
+        raw.device_addr_base = Some(result);
+        raw.table_bounds = bounds;
+        raw.trusted_ro_bda = self.is_trusted_ro_bda_value(name);
+        self.raw_offsets.insert(name.to_string(), raw);
+        self.bda_address_values.insert(result);
+        self.pointer_storage
+            .insert(name.to_string(), StorageClass::PhysicalStorageBuffer);
+        self.pointer_pointees
+            .insert(name.to_string(), LlType::Int(8));
+        self.emit_device_address_nullness(name, result, instructions)?;
+        self.used_device_address = true;
+        Ok(())
+    }
+
     /// Load from a local pointer table addressed by two or more dynamic aggregate indices. Each
     /// concrete stored field is selected by the conjunction of its per-dimension index comparisons.
     /// This is the multidimensional counterpart of `emit_pointer_from_local_dynamic_field_load`:
@@ -736,20 +1246,6 @@ impl Emitter {
         }
         values.sort_by(|(left, _), (right, _)| left.cmp(right));
 
-        let value_refs = values
-            .iter()
-            .map(|(_, value)| &value.value)
-            .collect::<Vec<_>>();
-        let Some(pointer_meta) = self.pointer_merge_meta(&value_refs, result_ty)? else {
-            return Ok(false);
-        };
-        if !matches!(
-            pointer_meta.storage,
-            StorageClass::StorageBuffer | StorageClass::UniformConstant | StorageClass::Workgroup
-        ) {
-            return Ok(false);
-        }
-
         let mut dynamic_ids = Vec::with_capacity(dynamic_positions.len());
         for &position in &dynamic_positions {
             let index = &indices[position];
@@ -759,16 +1255,9 @@ impl Emitter {
             let id = self.value_id_in(&index.value, &index.ty, instructions)?;
             dynamic_ids.push((position, id, bits));
         }
-        let result_type = self.pointer_aware_type_id(result_ty, Some(&pointer_meta))?;
         let bool_type = self.type_id(&LlType::Bool)?;
-        let selector_bits = 32;
-        let selector_type = self.type_id(&LlType::Int(selector_bits))?;
-        let mut current = self.value_id_in(&values[0].1.value, &values[0].1.ty, instructions)?;
-        let mut selector = self.const_int(selector_bits, 0)?;
-
-        for (ordinal, (stored_key, stored_value)) in values.iter().enumerate().skip(1) {
-            let stored_id =
-                self.value_id_in(&stored_value.value, &stored_value.ty, instructions)?;
+        let mut choices = vec![(None, values[0].1.clone())];
+        for (stored_key, stored_value) in values.iter().skip(1) {
             let mut condition = None;
             for &(position, index_id, index_bits) in &dynamic_ids {
                 let expected = self.const_int(index_bits, stored_key[position] as u64)?;
@@ -794,6 +1283,57 @@ impl Emitter {
                 });
             }
             let condition = condition.expect("multidynamic field load has at least two indices");
+            choices.push((Some(condition), stored_value.clone()));
+        }
+        if self.bda_device_pointers
+            && values
+                .iter()
+                .all(|(_, value)| self.bda_phi_value_is_addressable(&value.value))
+        {
+            let field_choices = choices
+                .iter()
+                .zip(&values)
+                .map(|((condition, _), (indices, _))| {
+                    (
+                        *condition,
+                        LocalPointerField {
+                            root: provenance.root,
+                            indices: indices.clone(),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            self.emit_local_bda_pointer_choice(
+                result_name,
+                result,
+                result_ty,
+                &field_choices,
+                instructions,
+            )?;
+            return Ok(true);
+        }
+        let value_refs = values
+            .iter()
+            .map(|(_, value)| &value.value)
+            .collect::<Vec<_>>();
+        let Some(pointer_meta) = self.pointer_merge_meta(&value_refs, result_ty)? else {
+            return Ok(false);
+        };
+        if !matches!(
+            pointer_meta.storage,
+            StorageClass::StorageBuffer | StorageClass::UniformConstant | StorageClass::Workgroup
+        ) {
+            return Ok(false);
+        }
+        let result_type = self.pointer_aware_type_id(result_ty, Some(&pointer_meta))?;
+        let selector_bits = 32;
+        let selector_type = self.type_id(&LlType::Int(selector_bits))?;
+        let mut current = self.value_id_in(&values[0].1.value, &values[0].1.ty, instructions)?;
+        let mut selector = self.const_int(selector_bits, 0)?;
+        for (ordinal, (condition, stored_value)) in choices.iter().enumerate().skip(1) {
+            let condition = condition.expect("noninitial pointer choice has a condition");
+            let stored_id =
+                self.value_id_in(&stored_value.value, &stored_value.ty, instructions)?;
             let selected = if ordinal + 1 == values.len() {
                 result
             } else {

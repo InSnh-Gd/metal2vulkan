@@ -1269,6 +1269,24 @@ fn inline_one_call(
                 .filter(|fact| callee_params.contains(&fact.root))
                 .map(|fact| fact.id),
         )
+        .chain(
+            ctx.emit_sidecar
+                .opaque_resource_merges
+                .iter()
+                .filter(|fact| match &fact.kind {
+                    crate::emit_sidecar::OpaqueResourceMergeKind::Select {
+                        condition,
+                        true_value,
+                        false_value,
+                    } => [*condition, *true_value, *false_value]
+                        .into_iter()
+                        .any(|id| callee_params.contains(&id)),
+                    crate::emit_sidecar::OpaqueResourceMergeKind::Phi { incoming } => incoming
+                        .iter()
+                        .any(|(value, _)| callee_params.contains(value)),
+                })
+                .map(|fact| fact.result),
+        )
         .collect::<HashSet<_>>();
     for placeholder in pointer_placeholders {
         let Some(mut cloned) = ctx

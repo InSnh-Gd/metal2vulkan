@@ -559,6 +559,11 @@ pub(in crate::native) fn push_inst_line(
             rest: icmp_rest,
         },
         "load" | "store" => TirInstData::Memory {
+            ordered: rhs_of(line).split(',').next().is_some_and(|prefix| {
+                prefix
+                    .split_whitespace()
+                    .any(|token| matches!(token, "volatile" | "atomic"))
+            }),
             align: mem_align,
             load,
             store,

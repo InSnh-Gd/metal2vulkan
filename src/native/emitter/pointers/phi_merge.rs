@@ -39,6 +39,31 @@ impl Emitter {
             ops.push(Operand::IdRef(label_id));
         }
         instructions.push(Self::inst(Op::Phi, Some(result_type), Some(result), ops));
+        let table_bounds = self.emit_phi_raw_table_bounds(name, incoming, instructions)?;
+        let mut any_trusted = false;
+        let mut all_trusted_or_null = true;
+        for (value, _) in incoming {
+            match value {
+                LlValue::Zero | LlValue::Undef => {}
+                LlValue::Local(v)
+                    if self.raw_offsets.get(v).is_some_and(|r| r.trusted_ro_bda) =>
+                {
+                    any_trusted = true;
+                }
+                _ => {
+                    all_trusted_or_null = false;
+                    break;
+                }
+            }
+        }
+        let trusted_from_ir = self
+            .ir
+            .trusted_ro_bda_values
+            .contains(&(self.current_function.clone(), name.to_string()));
+        if let Some(raw) = self.raw_offsets.get_mut(name) {
+            raw.table_bounds = table_bounds;
+            raw.trusted_ro_bda = trusted_from_ir || (any_trusted && all_trusted_or_null);
+        }
         self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions)?;
         self.used_device_address = true;
         Ok(true)
@@ -91,12 +116,14 @@ impl Emitter {
         match value {
             LlValue::Zero | LlValue::Undef => true,
             LlValue::Local(name) => {
+                if self.opaque_resource_pointers.contains(name) {
+                    return false;
+                }
                 if self.bda_inttoptr_sources.contains_key(name)
                     || self.bda_forward_addresses.contains(name)
                     || self.bda_direct_addresses.contains_key(name)
                     || self.raw_offsets.get(name).is_some_and(|raw| {
-                        raw.const_off == 0
-                            && raw.dyn_terms.is_empty()
+                        !raw.unmodelable
                             && (raw.device_addr_base.is_some()
                                 || self.bda_direct_addresses.contains_key(&raw.root))
                     })
@@ -124,7 +151,7 @@ impl Emitter {
         }
     }
 
-    fn bda_phi_address_id(
+    pub(in crate::native::emitter) fn bda_phi_address_id(
         &mut self,
         value: &LlValue,
         instructions: &mut Vec<Instruction>,
@@ -207,7 +234,6 @@ impl Emitter {
                         ],
                     ));
                     self.bda_address_values.insert(address);
-                    self.bda_direct_addresses.insert(name.clone(), address);
                     return Ok(address);
                 }
                 if let Some(gep) = self.forward_geps.get(name).cloned() {
@@ -765,6 +791,7 @@ impl Emitter {
         for (predecessor, edge_instructions) in pending_edges {
             self.record_phi_edge_instructions(predecessor, edge_instructions);
         }
+        let table_bounds = self.emit_phi_raw_table_bounds(name, incoming, instructions)?;
         instructions.push(Self::inst(Op::Phi, Some(result_type), Some(result), ops));
         if incoming
             .iter()
@@ -791,6 +818,8 @@ impl Emitter {
                 addrspace: template.addrspace,
                 unmodelable: false,
                 device_addr_base: template.device_addr_base,
+                table_bounds,
+                trusted_ro_bda: template.trusted_ro_bda,
             },
         );
         self.define_unmodeled_pointer_value(name, *addrspace, &LlType::Int(8))?;
@@ -817,6 +846,65 @@ impl Emitter {
             return Ok(false);
         }
         self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions)?;
+        // If every non-self incoming arm is a recoverable local-pointer-field load from the exact
+        // same `(root, indices)` slot (e.g. repeated loads of `context->launch_params_metal`
+        // merged across a diamond), preserve that exact field-load identity on the phi result so
+        // downstream GEPs stay recoverable and `recover_inlined_local_pointer_fields` forwards
+        // the merged pointer to the same bound buffer.
+        let mut shared_field: Option<(Word, Vec<u32>)> = None;
+        let mut all_same_field = true;
+        for (value, _) in incoming {
+            let LlValue::Local(arm_name) = value else {
+                all_same_field = false;
+                break;
+            };
+            if arm_name == name {
+                continue;
+            }
+            let Some((arm_id, _)) = self.values.get(arm_name) else {
+                all_same_field = false;
+                break;
+            };
+            let Some(fact) = self
+                .emit_sidecar
+                .local_pointer_field_loads
+                .iter()
+                .find(|fact| fact.id == *arm_id)
+            else {
+                all_same_field = false;
+                break;
+            };
+            match &shared_field {
+                None => shared_field = Some((fact.root, fact.indices.clone())),
+                Some((root, indices)) if *root == fact.root && *indices == fact.indices => {}
+                Some(_) => {
+                    all_same_field = false;
+                    break;
+                }
+            }
+        }
+        if all_same_field {
+            if let Some((root, indices)) = shared_field {
+                let prior_nullness = self.pointer_nullness.get(name).copied();
+                let result = self.result_id(name, result_ty)?;
+                let mut post_phi = Vec::new();
+                self.emit_unmodeled_byte_pointer_copy(name, result, *addrspace, &mut post_phi)?;
+                self.phi_result_instructions.extend(post_phi);
+                self.pointer_pointees
+                    .insert(name.to_string(), LlType::Int(8));
+                if let Some(nullness) = prior_nullness {
+                    self.record_pointer_nullness(name.to_string(), nullness);
+                }
+                self.emit_sidecar.local_pointer_field_loads.push(
+                    crate::emit_sidecar::LocalPointerFieldLoad {
+                        id: result,
+                        root,
+                        indices,
+                    },
+                );
+                return Ok(true);
+            }
+        }
         self.define_unmodeled_pointer_value(name, *addrspace, &LlType::Int(8))?;
         Ok(true)
     }

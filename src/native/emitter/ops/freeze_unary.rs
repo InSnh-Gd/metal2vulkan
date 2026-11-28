@@ -45,6 +45,9 @@ impl Emitter {
         let LlValue::Local(src_name) = value else {
             return Ok(());
         };
+        if let Some(bounds) = self.bda_integer_bounds.get(src_name).cloned() {
+            self.bda_integer_bounds.insert(name.to_string(), bounds);
+        }
         if let Some(is_null) = self.pointer_nullness.get(src_name).copied() {
             self.record_pointer_nullness(name.to_string(), is_null);
         }

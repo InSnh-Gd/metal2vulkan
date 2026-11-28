@@ -2,10 +2,7 @@
 
 use super::*;
 
-/// Lower `air.sample_depth_<dim>.f32`: sample through the existing color-image path and return the
-/// first component as the depth scalar. The harness currently seeds captured depth textures as
-/// RGBA8_UNORM images, so this intentionally preserves the sampled-image contract instead of
-/// introducing true depth-image formats before the cross-host evidence needs them.
+/// Lower `air.sample_depth_<dim>.f32` without comparison and return its depth component.
 pub(in crate::passes) fn lower_sample_depth(
     ctx: &mut Ctx,
     name: &str,
@@ -21,6 +18,7 @@ pub(in crate::passes) fn lower_sample_depth(
     if args.len() < 4 {
         return Err("air.sample_depth missing texture/sampler/coord".into());
     }
+    let sparse = is_sparse_texture_call(ctx, name, res, rty);
     let (mut img, samp, coord) = (resolve_image_value(ctx, args[0]), args[1], args[3]);
     if texture_operand_is_absent(ctx, img) {
         if let Some(sampled_img) =
@@ -28,7 +26,7 @@ pub(in crate::passes) fn lower_sample_depth(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result_with_sparse(ctx, res, rty, sparse);
         }
     }
     let mut out = vec![];
@@ -39,6 +37,9 @@ pub(in crate::passes) fn lower_sample_depth(
     if comp != crate::passes::ImageComp::Float {
         return Err("air.sample_depth on non-float texture".into());
     }
+    let zero_lod = ctx.const_uint(0);
+    let coord =
+        normalize_sampler_coordinate(ctx, samp, img, dim, arrayed, coord, zero_lod, &mut out)?;
     let mut sample_args = vec![args[0], args[1], coord];
     if arrayed {
         sample_args.push(
@@ -50,12 +51,22 @@ pub(in crate::passes) fn lower_sample_depth(
     } else {
         sample_args.extend_from_slice(&args[4..]);
     }
-    let pixel_state = ctx
-        .sampler_states
-        .get(&samp)
-        .copied()
+    validate_cube_sample_operands(ctx, dim, arrayed, &sample_args)?;
+    let derivative_dims = if dim == Dim::DimCube {
+        3
+    } else {
+        sample_spatial_dims(dim).unwrap_or(0)
+    };
+    let grad = sample_gradient_pair(ctx, name, arrayed, &sample_args, derivative_dims)?;
+    let pixel_state = (!ctx.normalized_sampler_coordinates)
+        .then(|| ctx.sampler_states.get(&samp).copied())
+        .flatten()
         .filter(|state| state.uses_pixel_coordinates());
+    let resident_bool;
     let color = if let Some(state) = pixel_state {
+        if grad.is_some() {
+            return Err("pixel-coordinate depth gradients are unsupported".into());
+        }
         // These emulations fetch one mip level, so the level the call names is the one to fetch.
         // The base level is the fallback for a call that names none, not the answer for all of
         // them -- this is the same read the colour pixel-coordinate path makes.
@@ -64,7 +75,7 @@ pub(in crate::passes) fn lower_sample_depth(
             None => ctx.const_uint(0),
         };
         if state.uses_linear_filter() && matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D) {
-            lower_pixel_linear_sample(
+            let (fetched, res_b) = lower_pixel_linear_sample_maybe_sparse(
                 ctx,
                 state,
                 img,
@@ -74,8 +85,11 @@ pub(in crate::passes) fn lower_sample_depth(
                 &sample_args,
                 lod,
                 v4,
+                sparse,
                 &mut out,
-            )?
+            )?;
+            resident_bool = res_b;
+            fetched
         } else if state.uses_pixel_nearest() {
             let fetch = build_pixel_fetch_coord(
                 ctx,
@@ -88,9 +102,10 @@ pub(in crate::passes) fn lower_sample_depth(
                 lod,
                 &mut out,
             )?;
-            let fetched = ctx.module.fresh_id();
-            push_image_read_or_fetch(ctx, &mut out, img, fetch.coord, Some(lod), v4, fetched)?;
+            let (fetched, res_b) =
+                push_image_read_or_fetch_maybe_sparse(ctx, &mut out, img, fetch.coord, Some(lod), v4, sparse)?;
             if let Some(in_bounds) = fetch.in_bounds {
+                resident_bool = guard_residency_in_bounds(ctx, &mut out, res_b, in_bounds);
                 let guarded = ctx.module.fresh_id();
                 let zero = const_null_of(ctx, v4);
                 out.push(Instruction::new(
@@ -105,6 +120,7 @@ pub(in crate::passes) fn lower_sample_depth(
                 ));
                 guarded
             } else {
+                resident_bool = res_b;
                 fetched
             }
         } else {
@@ -116,7 +132,6 @@ pub(in crate::passes) fn lower_sample_depth(
     } else {
         let si_ty = ctx.ty_sampled_image(img_ty);
         let si = ctx.module.fresh_id();
-        let color = ctx.module.fresh_id();
         let samp = valid_sampler_value(ctx, samp, &mut out)?;
         out.push(Instruction::new(
             Op::SampledImage,
@@ -144,7 +159,11 @@ pub(in crate::passes) fn lower_sample_depth(
         // the layer, which is exactly where the depth ABI's control operand has been dropped. A
         // depth `sample()` that names `level(n)` or a pixel offset means them, so read them here
         // rather than sampling implicitly at the untouched coordinate.
-        let level = find_sample_level(ctx, arrayed, &sample_args, &mut out);
+        let level = if grad.is_some() {
+            None
+        } else {
+            find_sample_level(ctx, arrayed, &sample_args, &mut out)
+        };
         let spatial = sample_spatial_dims(dim);
         let (const_offset, dynamic_offset) = match spatial {
             Some(spatial) => {
@@ -172,18 +191,21 @@ pub(in crate::passes) fn lower_sample_depth(
                 &mut out,
             )?;
         }
-        push_image_sample(
+        let (color, sample_inst_id, res_b) = push_image_sample_maybe_sparse(
             ctx,
             &mut out,
             v4,
-            color,
             si,
             coord_for_sample,
+            None,
             level,
             false,
             const_offset,
-            None,
+            grad,
+            sparse,
         );
+        resident_bool = res_b;
+        record_source_sample_coordinate(ctx, &out, sample_inst_id, args[3]);
         color
     };
     let depth = ctx.module.fresh_id();
@@ -200,14 +222,12 @@ pub(in crate::passes) fn lower_sample_depth(
         .map(|d| d.class.opcode == Op::TypeStruct)
         .unwrap_or(false);
     if is_struct {
-        let i8u = ctx.ty_int8();
-        let undef8 = ctx.module.fresh_id();
-        out.push(Instruction::new(Op::Undef, Some(i8u), Some(undef8), vec![]));
+        let res_field = encode_residency_member(ctx, &mut out, rdef.as_ref(), resident_bool);
         out.push(Instruction::new(
             Op::CompositeConstruct,
             Some(rty),
             Some(res),
-            vec![Operand::IdRef(depth), Operand::IdRef(undef8)],
+            vec![Operand::IdRef(depth), Operand::IdRef(res_field)],
         ));
     } else {
         out.push(Instruction::new(
@@ -220,10 +240,8 @@ pub(in crate::passes) fn lower_sample_depth(
     Ok(out)
 }
 
-/// Lower `air.sample_compare_depth_<dim>.f32`: sample the RGBA8-backed depth fixture, extract
-/// component 0, compare it against the AIR reference value, and return 1.0 or 0.0 in the AIR
-/// `{float, i8}` shape. This mirrors `lower_sample_depth`'s current harness contract; it is not a
-/// Vulkan Dref/comparison-sampler lowering.
+/// Lower normalized depth comparison through the sampler's actual comparison operation.
+/// Pixel-coordinate samplers retain the fetch-based coordinate emulation.
 pub(in crate::passes) fn lower_sample_compare_depth(
     ctx: &mut Ctx,
     name: &str,
@@ -239,6 +257,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
     if args.len() < 5 {
         return Err("air.sample_compare_depth missing texture/sampler/coord/reference".into());
     }
+    let sparse = is_sparse_texture_call(ctx, name, res, rty);
     let (mut img, samp, coord) = (resolve_image_value(ctx, args[0]), args[1], args[3]);
     if texture_operand_is_absent(ctx, img) {
         if let Some(sampled_img) =
@@ -246,7 +265,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result_with_sparse(ctx, res, rty, sparse);
         }
     }
     let mut out = vec![];
@@ -257,6 +276,9 @@ pub(in crate::passes) fn lower_sample_compare_depth(
     if comp != crate::passes::ImageComp::Float {
         return Err("air.sample_compare_depth on non-float texture".into());
     }
+    let zero_lod = ctx.const_uint(0);
+    let coord =
+        normalize_sampler_coordinate(ctx, samp, img, dim, arrayed, coord, zero_lod, &mut out)?;
     // Compare-depth uses the depth-sample ABI, not the ordinary color-sample ABI:
     // texture, sampler, control, spatial coord, [array layer], reference, flags...
     let (mut coord_for_sample, reference) = if arrayed {
@@ -283,17 +305,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
     };
     let float_ty = ctx.ty_float();
     let bool_ty = ctx.ty_bool();
-    let depth = ctx.module.fresh_id();
-    let shadow = ctx.module.fresh_id();
-    let one = ctx.const_float(1.0);
-    let zero = ctx.const_float(0.0);
     let sampler_state = ctx.sampler_states.get(&samp).copied();
-    if sampler_state
-        .map(|state| state.compare_function == crate::reflect::SamplerCompareFunction::None)
-        .unwrap_or(false)
-    {
-        return Err("air.sample_compare_depth requires a sampler with comparison enabled".into());
-    }
     // The flag operands past the reference are the colour ABI's, so restate them in the colour
     // shape once and let both arms below read them the way the colour path does.
     let mut sample_args = vec![args[0], args[1], coord];
@@ -304,13 +316,31 @@ pub(in crate::passes) fn lower_sample_compare_depth(
         args.get(5..).unwrap_or_default()
     };
     sample_args.extend_from_slice(trailing);
-    let color = if let Some(state) = sampler_state.filter(|state| state.uses_pixel_coordinates()) {
+    if name.split('.').any(|token| token.ends_with("_grad")) {
+        return Err("macOS depth comparison does not support gradients".into());
+    }
+    match classify_sample_level(ctx, arrayed, &sample_args) {
+        Some(SampleLevel::Explicit(lod)) if !float_operand_is_constant_zero(ctx, lod) => {
+            return Err("macOS depth comparison requires level(0)".into());
+        }
+        Some(SampleLevel::Bias(_)) => {
+            return Err("macOS depth comparison does not support bias".into());
+        }
+        _ => {}
+    }
+    validate_cube_sample_operands(ctx, dim, arrayed, &sample_args)?;
+    let pixel_state = (!ctx.normalized_sampler_coordinates)
+        .then_some(sampler_state)
+        .flatten()
+        .filter(|state| state.uses_pixel_coordinates());
+    let resident_bool;
+    let sampled = if let Some(state) = pixel_state {
         let lod = match find_sample_lod(ctx, arrayed, &sample_args, &mut out) {
             Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
             None => ctx.const_uint(0),
         };
         if state.uses_linear_filter() && matches!(dim, Dim::Dim2D | Dim::Dim3D) {
-            lower_pixel_linear_sample(
+            let (fetched, res_b) = lower_pixel_linear_sample_maybe_sparse(
                 ctx,
                 state,
                 img,
@@ -320,8 +350,11 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 &sample_args,
                 lod,
                 v4,
+                sparse,
                 &mut out,
-            )?
+            )?;
+            resident_bool = res_b;
+            fetched
         } else if state.uses_pixel_nearest() {
             let fetch = build_pixel_fetch_coord(
                 ctx,
@@ -334,9 +367,17 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 lod,
                 &mut out,
             )?;
-            let fetched = ctx.module.fresh_id();
-            push_image_read_or_fetch(ctx, &mut out, img, fetch.coord, Some(lod), v4, fetched)?;
+            let (fetched, res_b) = push_image_read_or_fetch_maybe_sparse(
+                ctx,
+                &mut out,
+                img,
+                fetch.coord,
+                Some(lod),
+                v4,
+                sparse,
+            )?;
             if let Some(in_bounds) = fetch.in_bounds {
+                resident_bool = guard_residency_in_bounds(ctx, &mut out, res_b, in_bounds);
                 let guarded = ctx.module.fresh_id();
                 let zero_color = const_null_of(ctx, v4);
                 out.push(Instruction::new(
@@ -351,6 +392,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 ));
                 guarded
             } else {
+                resident_bool = res_b;
                 fetched
             }
         } else {
@@ -362,7 +404,6 @@ pub(in crate::passes) fn lower_sample_compare_depth(
     } else {
         let si_ty = ctx.ty_sampled_image(img_ty);
         let si = ctx.module.fresh_id();
-        let color = ctx.module.fresh_id();
         let valid_sampler = valid_sampler_value(ctx, samp, &mut out)?;
         out.push(Instruction::new(
             Op::SampledImage,
@@ -400,69 +441,78 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 &mut out,
             )?;
         }
-        push_image_sample(
+        let (shadow, sample_inst_id, res_b) = push_image_sample_maybe_sparse(
             ctx,
             &mut out,
-            v4,
-            color,
+            float_ty,
             si,
             coord_for_sample,
+            Some(reference),
             level,
             false,
             const_offset,
             None,
+            sparse,
         );
-        color
+        resident_bool = res_b;
+        record_source_sample_coordinate(ctx, &out, sample_inst_id, args[3]);
+        shadow
     };
-    out.push(Instruction::new(
-        Op::CompositeExtract,
-        Some(float_ty),
-        Some(depth),
-        vec![Operand::IdRef(color), Operand::LiteralBit32(0)],
-    ));
-    let compare = sampler_state
-        .map(|state| state.compare_function)
-        // Unspecialized runtime/selected samplers do not carry exact state through the AIR value
-        // graph; preserve the pre-existing depth <= reference relation for that path.
-        .unwrap_or(crate::reflect::SamplerCompareFunction::GreaterEqual);
-    let passed = match compare {
-        crate::reflect::SamplerCompareFunction::None
-        | crate::reflect::SamplerCompareFunction::Never => ctx.const_bool_of(bool_ty, false),
-        crate::reflect::SamplerCompareFunction::Always => ctx.const_bool_of(bool_ty, true),
-        compare => {
-            let passed = ctx.module.fresh_id();
-            let opcode = match compare {
-                crate::reflect::SamplerCompareFunction::Less => Op::FOrdLessThan,
-                crate::reflect::SamplerCompareFunction::LessEqual => Op::FOrdLessThanEqual,
-                crate::reflect::SamplerCompareFunction::Greater => Op::FOrdGreaterThan,
-                crate::reflect::SamplerCompareFunction::GreaterEqual => Op::FOrdGreaterThanEqual,
-                crate::reflect::SamplerCompareFunction::Equal => Op::FOrdEqual,
-                crate::reflect::SamplerCompareFunction::NotEqual => Op::FOrdNotEqual,
-                crate::reflect::SamplerCompareFunction::None
-                | crate::reflect::SamplerCompareFunction::Always
-                | crate::reflect::SamplerCompareFunction::Never => unreachable!(),
-            };
-            // Metal compares the incoming reference (the new value) against the sampled depth
-            // (the existing value), matching MTLCompareFunction's ordering contract.
-            out.push(Instruction::new(
-                opcode,
-                Some(bool_ty),
-                Some(passed),
-                vec![Operand::IdRef(reference), Operand::IdRef(depth)],
-            ));
-            passed
-        }
+    let shadow = if let Some(state) = pixel_state {
+        let depth = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::CompositeExtract,
+            Some(float_ty),
+            Some(depth),
+            vec![Operand::IdRef(sampled), Operand::LiteralBit32(0)],
+        ));
+        let passed = match state.compare_function {
+            crate::reflect::SamplerCompareFunction::None
+            | crate::reflect::SamplerCompareFunction::Never => ctx.const_bool_of(bool_ty, false),
+            crate::reflect::SamplerCompareFunction::Always => ctx.const_bool_of(bool_ty, true),
+            compare => {
+                let passed = ctx.module.fresh_id();
+                let opcode = match compare {
+                    crate::reflect::SamplerCompareFunction::Less => Op::FOrdLessThan,
+                    crate::reflect::SamplerCompareFunction::LessEqual => Op::FOrdLessThanEqual,
+                    crate::reflect::SamplerCompareFunction::Greater => Op::FOrdGreaterThan,
+                    crate::reflect::SamplerCompareFunction::GreaterEqual => {
+                        Op::FOrdGreaterThanEqual
+                    }
+                    crate::reflect::SamplerCompareFunction::Equal => Op::FOrdEqual,
+                    crate::reflect::SamplerCompareFunction::NotEqual => Op::FOrdNotEqual,
+                    crate::reflect::SamplerCompareFunction::None
+                    | crate::reflect::SamplerCompareFunction::Always
+                    | crate::reflect::SamplerCompareFunction::Never => unreachable!(),
+                };
+                // Metal compares the incoming reference (the new value) against the sampled depth
+                // (the existing value), matching MTLCompareFunction's ordering contract.
+                out.push(Instruction::new(
+                    opcode,
+                    Some(bool_ty),
+                    Some(passed),
+                    vec![Operand::IdRef(reference), Operand::IdRef(depth)],
+                ));
+                passed
+            }
+        };
+        let shadow = ctx.module.fresh_id();
+        let one = ctx.const_float(1.0);
+        let zero = ctx.const_float(0.0);
+        out.push(Instruction::new(
+            Op::Select,
+            Some(float_ty),
+            Some(shadow),
+            vec![
+                Operand::IdRef(passed),
+                Operand::IdRef(one),
+                Operand::IdRef(zero),
+            ],
+        ));
+        shadow
+    } else {
+        sampled
     };
-    out.push(Instruction::new(
-        Op::Select,
-        Some(float_ty),
-        Some(shadow),
-        vec![
-            Operand::IdRef(passed),
-            Operand::IdRef(one),
-            Operand::IdRef(zero),
-        ],
-    ));
 
     let rdef = type_def_of(ctx, rty);
     let is_struct = rdef
@@ -470,14 +520,12 @@ pub(in crate::passes) fn lower_sample_compare_depth(
         .map(|d| d.class.opcode == Op::TypeStruct)
         .unwrap_or(false);
     if is_struct {
-        let i8u = ctx.ty_int8();
-        let undef8 = ctx.module.fresh_id();
-        out.push(Instruction::new(Op::Undef, Some(i8u), Some(undef8), vec![]));
+        let res_field = encode_residency_member(ctx, &mut out, rdef.as_ref(), resident_bool);
         out.push(Instruction::new(
             Op::CompositeConstruct,
             Some(rty),
             Some(res),
-            vec![Operand::IdRef(shadow), Operand::IdRef(undef8)],
+            vec![Operand::IdRef(shadow), Operand::IdRef(res_field)],
         ));
     } else {
         out.push(Instruction::new(
@@ -621,22 +669,43 @@ pub(in crate::passes) fn sample_spatial_dims(dim: Dim) -> Option<usize> {
     }
 }
 
-/// Emit the sample. `grad` is Metal's `gradient2d(dPdx, dPdy)`: it selects the mip level the same
-/// way an explicit level does, so it takes the place of one rather than joining it -- SPIR-V forbids
-/// `Lod` and `Grad` on the same instruction.
+pub(in crate::passes) fn validate_cube_sample_operands(
+    ctx: &Ctx,
+    dim: Dim,
+    arrayed: bool,
+    args: &[Word],
+) -> Result<(), String> {
+    if dim == Dim::DimCube {
+        let start = if arrayed { 4 } else { 3 };
+        if args.iter().skip(start).any(|arg| {
+            value_result_type(ctx, *arg)
+                .and_then(|ty| vector_type_shape(ctx, ty))
+                .is_some_and(|(element, _)| {
+                    type_def_of(ctx, element).is_some_and(|ty| ty.class.opcode == Op::TypeInt)
+                })
+        }) {
+            return Err("cube sample has no offset overload".into());
+        }
+    }
+    Ok(())
+}
+
+/// Emit a regular or sparse sample (`OpImageSample*` or `OpImageSparseSample*` +
+/// `OpImageSparseTexelsResident`). Returns `(texel_id, sample_inst_id, Option<resident_bool>)`.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::passes) fn push_image_sample(
+pub(in crate::passes) fn push_image_sample_maybe_sparse(
     ctx: &mut Ctx,
     out: &mut Vec<Instruction>,
     result_ty: Word,
-    result: Word,
     sampled_image: Word,
     coord: Word,
+    dref: Option<Word>,
     level: Option<SampleLevel>,
     force_lod0: bool,
     const_offset: Option<Word>,
     grad: Option<(Word, Word)>,
-) {
+    sparse: bool,
+) -> (Word, Word, Option<Word>) {
     let lod = if grad.is_some() {
         None
     } else {
@@ -649,14 +718,14 @@ pub(in crate::passes) fn push_image_sample(
             }
         }
     };
-    // A bias shifts the level the derivatives give, so it survives only where they are what picks
-    // the level: a gradient sample, an explicit level, and the forced base level above each choose
-    // one without them, and SPIR-V accepts `Bias` on implicit-LOD instructions alone.
     let bias = match level {
         Some(SampleLevel::Bias(bias)) if lod.is_none() && grad.is_none() => Some(bias),
         _ => None,
     };
     let mut operands = vec![Operand::IdRef(sampled_image), Operand::IdRef(coord)];
+    if let Some(reference) = dref {
+        operands.push(Operand::IdRef(reference));
+    }
     let mut image_operands = spirv::ImageOperands::empty();
     if bias.is_some() {
         image_operands |= spirv::ImageOperands::BIAS;
@@ -672,7 +741,6 @@ pub(in crate::passes) fn push_image_sample(
     }
     if !image_operands.is_empty() {
         operands.push(Operand::ImageOperands(image_operands));
-        // Image operands are written in increasing bit order: Bias, Lod, Grad, then ConstOffset.
         if let Some(bias) = bias {
             operands.push(Operand::IdRef(bias));
         }
@@ -687,16 +755,38 @@ pub(in crate::passes) fn push_image_sample(
             operands.push(Operand::IdRef(offset));
         }
     }
-    out.push(Instruction::new(
-        if lod.is_some() || grad.is_some() {
-            Op::ImageSampleExplicitLod
-        } else {
-            Op::ImageSampleImplicitLod
-        },
-        Some(result_ty),
-        Some(result),
-        operands,
-    ));
+    let explicit = lod.is_some() || grad.is_some();
+    if sparse {
+        let sparse_ty = ctx.ty_sparse_result(result_ty);
+        let sparse_id = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            match (dref.is_some(), explicit) {
+                (true, true) => Op::ImageSparseSampleDrefExplicitLod,
+                (true, false) => Op::ImageSparseSampleDrefImplicitLod,
+                (false, true) => Op::ImageSparseSampleExplicitLod,
+                (false, false) => Op::ImageSparseSampleImplicitLod,
+            },
+            Some(sparse_ty),
+            Some(sparse_id),
+            operands,
+        ));
+        let (texel, resident_bool) = emit_sparse_unpack(ctx, out, sparse_id, result_ty);
+        (texel, sparse_id, Some(resident_bool))
+    } else {
+        let result = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            match (dref.is_some(), explicit) {
+                (true, true) => Op::ImageSampleDrefExplicitLod,
+                (true, false) => Op::ImageSampleDrefImplicitLod,
+                (false, true) => Op::ImageSampleExplicitLod,
+                (false, false) => Op::ImageSampleImplicitLod,
+            },
+            Some(result_ty),
+            Some(result),
+            operands,
+        ));
+        (result, result, None)
+    }
 }
 
 pub(in crate::passes) fn sample_lod_as_f32(

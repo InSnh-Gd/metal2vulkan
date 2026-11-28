@@ -13,10 +13,14 @@ mod samplers;
 mod textures;
 mod types;
 use embedded::{
-    body_uses_texture_intrinsic, detect_embedded_arguments, detect_embedded_textures,
+    body_uses_texture_intrinsic, detect_embedded_acceleration_structures,
+    detect_embedded_arguments, detect_embedded_samplers, detect_embedded_textures,
     unsurfaced_embedded_resources, ArgumentBuffers,
 };
-pub use embedded::{embedded_synthetic_texture_index, EmbeddedArgument, EmbeddedTexture};
+pub use embedded::{
+    embedded_synthetic_texture_index, EmbeddedAccelerationStructure, EmbeddedArgument,
+    EmbeddedSampler, EmbeddedTexture,
+};
 pub(crate) use function_constants::function_constants_without_a_supplied_value;
 pub use function_constants::{parse_function_constants, FunctionConstant};
 use globals::{location_index_with_static, static_init_int_global_values};
@@ -91,6 +95,10 @@ pub enum FragRole {
     VisibleFunctionTable(u32),
     /// A Metal intersection-function table resolved during authored dependency linking.
     IntersectionFunctionTable(u32),
+    /// A Metal instance acceleration structure (`[[buffer(n)]]`) bound as `OpTypeAccelerationStructureKHR`.
+    InstanceAccelerationStructure(u32),
+    /// A Metal primitive acceleration structure (`[[buffer(n)]]`) bound as `OpTypeAccelerationStructureKHR`.
+    PrimitiveAccelerationStructure(u32),
     /// `[[buffer(n)]]` -> Uniform/StorageBuffer block.
     Buffer(u32),
     /// `[[color(n)]]` framebuffer-fetch input -> Vulkan input attachment (out of scope this milestone).
@@ -107,7 +115,7 @@ pub enum FragRole {
     /// A texture argument the variant this module describes declares no slot for, so no descriptor
     /// exists for it. Metal reads zero through such a resource and stores nowhere; naming the role
     /// is what lets the lowering tell that operand apart from a handle it merely lost track of.
-    /// See [`variant_texture_slot`].
+    /// See the internal `variant_texture_slot` helper.
     VariantAbsentTexture,
     /// Anything we don't model.
     Other,
@@ -157,14 +165,22 @@ pub struct VaryingInterpolation {
     pub no_perspective: bool,
     /// Where in the pixel the interpolated value is taken from.
     pub sampling: VaryingSampling,
+    /// `air.pull_mode` / `air.interpolant` — pull-model fragment input evaluated explicitly via
+    /// `air.interpolate_at_{center,centroid,sample,offset}`.
+    pub pull_mode: bool,
+    /// `air.per_primitive` / `air.primitive_data` / `air.primitive_input` — per-primitive fragment
+    /// input from a Metal 3 mesh shader (`PerPrimitiveEXT` + `Flat`).
+    pub per_primitive: bool,
 }
 
 impl VaryingInterpolation {
     /// Decode the interpolation attribute from an argument node's `air.*` marker list.
     fn from_role_strings(strs: &[String]) -> Self {
         let has = |marker: &str| strs.iter().any(|s| s == marker);
+        let per_primitive =
+            has("per_primitive") || has("primitive_data") || has("primitive_input");
         Self {
-            flat: has("flat"),
+            flat: has("flat") || per_primitive,
             no_perspective: has("no_perspective"),
             sampling: if has("centroid") {
                 VaryingSampling::Centroid
@@ -173,6 +189,8 @@ impl VaryingInterpolation {
             } else {
                 VaryingSampling::Center
             },
+            pull_mode: has("pull_mode") || has("interpolant"),
+            per_primitive,
         }
     }
 }
@@ -224,8 +242,12 @@ pub struct FragMeta {
     /// Return-struct member index -> color attachment Location for actual `air.render_target`
     /// outputs. Non-color outputs such as `air.stencil` are deliberately absent.
     pub render_target_members: Vec<(u32, u32)>,
+    /// Return-struct member index -> dual-source blend index (`[[index(n)]]`), defaulting to `0`.
+    pub render_target_blend_indices: HashMap<u32, u32>,
     /// Return-struct member index -> AIR render-target type name (`float4`, `int4`, ...).
     pub render_target_type_names: HashMap<u32, String>,
+    /// Sorted deduplicated `[[raster_order_group(n)]]` ids declared on fragment resources.
+    pub raster_order_groups: Vec<u32>,
     /// Return-struct member indices tagged as `air.depth` (`[[depth(...)]]`).
     pub depth_members: Vec<u32>,
     /// Conservative depth-test relation declared by `[[depth(...)]]`.
@@ -258,6 +280,11 @@ pub struct FragMeta {
     /// `param_idx -> declared AIR buffer byte size` (`air.arg_type_size` / `air.buffer_size`), when
     /// the AIR node carries it. Mirrors [`KernMeta::buffer_type_sizes`] for the fragment stage.
     pub buffer_type_sizes: HashMap<u32, u32>,
+    /// Parameter indices declared with `air.indirect_buffer`.
+    ///
+    /// These are argument buffers, whose device handles are descriptor tokens, not byte-addressable
+    /// `PhysicalStorageBuffer` roots.
+    pub argument_buffer_params: Vec<u32>,
     /// `param_idx -> air.buffer_size` for reference-like arguments whose metadata bounds the
     /// reachable object to exactly that many bytes. Kept separate from `buffer_type_sizes`, which
     /// may only be an unbounded pointer's element/pointee size.
@@ -277,7 +304,9 @@ pub struct FragMeta {
     /// Framebuffer-fetch color input Location -> AIR render-target type name, e.g. `float4`.
     pub color_input_type_names: HashMap<u32, String>,
     pub embedded_textures: Vec<EmbeddedTexture>,
+    pub embedded_samplers: Vec<EmbeddedSampler>,
     pub embedded_arguments: Vec<EmbeddedArgument>,
+    pub embedded_acceleration_structures: Vec<EmbeddedAccelerationStructure>,
     /// Resource handles an argument buffer declares inside a nested `air.struct_type_info` member,
     /// which the embedded-argument walk does not surface. Non-empty means every texture operation on
     /// an unrecovered handle has to refuse rather than take the "resource is absent" path -- see
@@ -375,6 +404,15 @@ impl FragMeta {
             .iter()
             .find_map(|(member, location)| (*member == member_idx).then_some(*location))
     }
+    pub fn render_target_blend_index_for_member(&self, member_idx: u32) -> u32 {
+        self.render_target_blend_indices
+            .get(&member_idx)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub fn uses_raster_order_groups(&self) -> bool {
+        !self.raster_order_groups.is_empty()
+    }
     pub fn render_target_type_name(&self, member_idx: u32) -> Option<&str> {
         self.render_target_type_names
             .get(&member_idx)
@@ -407,6 +445,10 @@ pub enum VertRole {
     VisibleFunctionTable(u32),
     /// A Metal intersection-function table resolved during authored dependency linking.
     IntersectionFunctionTable(u32),
+    /// A Metal instance acceleration structure (`[[buffer(n)]]`) bound as `OpTypeAccelerationStructureKHR`.
+    InstanceAccelerationStructure(u32),
+    /// A Metal primitive acceleration structure (`[[buffer(n)]]`) bound as `OpTypeAccelerationStructureKHR`.
+    PrimitiveAccelerationStructure(u32),
     /// `[[vertex_id]]` -> Input BuiltIn VertexIndex (32-bit uint).
     VertexId,
     /// `[[instance_id]]` -> Input BuiltIn InstanceIndex (32-bit uint).
@@ -432,7 +474,7 @@ pub enum VertRole {
     /// A texture argument the variant this module describes declares no slot for, so no descriptor
     /// exists for it. Metal reads zero through such a resource and stores nowhere; naming the role
     /// is what lets the lowering tell that operand apart from a handle it merely lost track of.
-    /// See [`variant_texture_slot`].
+    /// See the internal `variant_texture_slot` helper.
     VariantAbsentTexture,
     Other,
 }
@@ -539,6 +581,9 @@ pub struct VertMeta {
     /// `param_idx -> declared AIR buffer byte size` for buffer args, when the AIR carries it (see
     /// [`FragMeta::buffer_type_sizes`]).
     pub buffer_type_sizes: HashMap<u32, u32>,
+    /// Parameter indices declared with `air.indirect_buffer`; see
+    /// [`FragMeta::argument_buffer_params`].
+    pub argument_buffer_params: Vec<u32>,
     pub buffer_object_sizes: HashMap<u32, u32>,
     pub buffer_type_names: HashMap<u32, String>,
     pub buffer_accesses: HashMap<u32, BufferAccess>,
@@ -551,7 +596,9 @@ pub struct VertMeta {
     /// a function-constant global.
     pub declared_descriptor_counts: HashMap<u32, u32>,
     pub embedded_textures: Vec<EmbeddedTexture>,
+    pub embedded_samplers: Vec<EmbeddedSampler>,
     pub embedded_arguments: Vec<EmbeddedArgument>,
+    pub embedded_acceleration_structures: Vec<EmbeddedAccelerationStructure>,
     /// Resource handles an argument buffer declares inside a nested `air.struct_type_info` member,
     /// which the embedded-argument walk does not surface. Non-empty means every texture operation on
     /// an unrecovered handle has to refuse rather than take the "resource is absent" path -- see
@@ -654,6 +701,9 @@ pub enum KernRole {
     /// Host-populated StorageBuffer shadow for an opaque Metal acceleration structure used by AIR
     /// introspection intrinsics. Bound at the resource's `air.location_index`; see `as_shadow`.
     AccelerationStructureShadow(u32),
+    /// A Metal instance acceleration structure (`[[buffer(n)]]`) bound as `OpTypeAccelerationStructureKHR`
+    /// under hardware ray query.
+    InstanceAccelerationStructure(u32),
     /// An AIR primitive acceleration structure that is not consumed by an AIR intersection
     /// intrinsic. Metal still binds the native object; Vulkan needs no descriptor.
     PrimitiveAccelerationStructure(u32),
@@ -714,9 +764,101 @@ pub enum KernRole {
     /// A texture argument the variant this module describes declares no slot for, so no descriptor
     /// exists for it. Metal reads zero through such a resource and stores nowhere; naming the role
     /// is what lets the lowering tell that operand apart from a handle it merely lost track of.
-    /// See [`variant_texture_slot`].
+    /// See the internal `variant_texture_slot` helper.
     VariantAbsentTexture,
+    /// Metal 3 `[[payload]]` (`object_data T&`) shared between Object (`TaskEXT`) and Mesh
+    /// (`MeshEXT`) stages -> `TaskPayloadWorkgroupEXT` storage class.
+    Payload { byte_size: u32 },
+    /// Metal 3 `mesh_grid_properties` object-shader handle parameter consumed by
+    /// `air.set_mesh_properties` / `set_threadgroups_per_grid`.
+    MeshGridProperties,
+    /// Metal 3 `metal::mesh<V, P, MaxV, MaxP, Topo>` mesh-shader handle parameter consumed by
+    /// `air.set_mesh_*` output intrinsics.
+    MeshOutput,
     Other,
+}
+
+/// Output primitive topology declared by a Metal 3 mesh shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum MeshTopology {
+    Point,
+    Line,
+    #[default]
+    Triangle,
+}
+
+impl MeshTopology {
+    pub fn vertices_per_primitive(self) -> u32 {
+        match self {
+            Self::Point => 1,
+            Self::Line => 2,
+            Self::Triangle => 3,
+        }
+    }
+}
+
+/// Role of one output member declared by a Metal 3 mesh shader (`!air.mesh` output list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshOutputKind {
+    Position,
+    PointSize,
+    ClipDistance,
+    VertexVarying(u32),
+    CullPrimitive,
+    Layer,
+    ViewportIndex,
+    PrimitiveId,
+    PrimitiveVarying(u32),
+}
+
+/// One decoded vertex or primitive output member of a Metal 3 mesh shader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshOutputMember {
+    /// Struct field index within `VertexOut` or `PrimOut` (for whole-struct `air.set_mesh_vertex`
+    /// / `air.set_mesh_primitive`), or Apple AIR `attrIdx` (for `air.set_vertex_data_mesh.*` /
+    /// `air.set_primitive_data_mesh.*`).
+    pub member_index: u32,
+    pub kind: MeshOutputKind,
+    pub type_name: Option<String>,
+    pub name: Option<String>,
+    pub user_semantic: Option<String>,
+    pub interpolation: VaryingInterpolation,
+}
+
+/// Stage-level metadata decoded from `!air.object`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectStageMeta {
+    pub has_payload: bool,
+    pub payload_size: u32,
+    pub object_grid_dims: Option<[u32; 3]>,
+    pub max_total_threadgroups_per_mesh_grid: Option<u32>,
+}
+
+/// Stage-level metadata decoded from `!air.mesh`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshStageMeta {
+    pub topology: MeshTopology,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub has_payload: bool,
+    pub payload_size: u32,
+    pub vertex_outputs: Vec<MeshOutputMember>,
+    pub primitive_outputs: Vec<MeshOutputMember>,
+}
+
+impl Default for MeshStageMeta {
+    fn default() -> Self {
+        Self {
+            topology: MeshTopology::Triangle,
+            max_vertices: 256,
+            max_primitives: 256,
+            has_payload: false,
+            payload_size: 0,
+            vertex_outputs: Vec::new(),
+            primitive_outputs: Vec::new(),
+        }
+    }
 }
 
 /// A compute kernel's decoded parameter roles. The body has no return value (a `void` kernel that
@@ -724,6 +866,11 @@ pub enum KernRole {
 #[derive(Clone, Debug, Default)]
 pub struct KernMeta {
     pub roles: Vec<(u32, KernRole)>,
+    /// Parameter indices declared as `air.indirect_buffer`.
+    ///
+    /// Argument buffers are descriptor aggregates. Their GEPs select resource slots and are lowered
+    /// through the embedded-resource paths, not as ordinary large data-buffer roots.
+    pub argument_buffer_params: Vec<u32>,
     /// `(parameter index, AIR role)` for every enabled entry parameter whose role has no
     /// lowering. See [`FragMeta::unmodelled_input_params`].
     pub unmodelled_input_params: Vec<(u32, String)>,
@@ -782,14 +929,20 @@ pub struct KernMeta {
     /// surfaced as a standalone image resource so the read/write lowers to a real descriptor instead of a
     /// private placeholder. See [`EmbeddedTexture`].
     pub embedded_textures: Vec<EmbeddedTexture>,
+    pub embedded_samplers: Vec<EmbeddedSampler>,
     /// Every resource-handle member carried by an `air.indirect_buffer`, including handles whose
     /// concrete kind is supplied by an authored manifest and verified from its AIR use.
     pub embedded_arguments: Vec<EmbeddedArgument>,
+    pub embedded_acceleration_structures: Vec<EmbeddedAccelerationStructure>,
     /// Resource handles an argument buffer declares inside a nested `air.struct_type_info` member,
     /// which the embedded-argument walk does not surface. Non-empty means every texture operation on
     /// an unrecovered handle has to refuse rather than take the "resource is absent" path -- see
     /// `embedded::unsurfaced_embedded_resources`.
     pub unsurfaced_embedded_resources: Vec<String>,
+    /// Stage-level metadata when this `KernMeta` was parsed from `!air.object`.
+    pub object_meta: Option<ObjectStageMeta>,
+    /// Stage-level metadata when this `KernMeta` was parsed from `!air.mesh`.
+    pub mesh_meta: Option<MeshStageMeta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -891,6 +1044,7 @@ impl KernRole {
         match self {
             Self::Buffer(slot)
             | Self::AccelerationStructureShadow(slot)
+            | Self::InstanceAccelerationStructure(slot)
             | Self::PrimitiveAccelerationStructure(slot)
             | Self::PrimitiveAccelerationStructureShadow(slot)
             | Self::VisibleFunctionTable(slot)
@@ -908,6 +1062,9 @@ impl KernRole {
             | Self::ExecutionGroup { .. }
             | Self::ThreadPositionInGrid
             | Self::VariantAbsentTexture
+            | Self::Payload { .. }
+            | Self::MeshGridProperties
+            | Self::MeshOutput
             | Self::Other => None,
         }
     }
@@ -1002,13 +1159,63 @@ pub fn parse_air_kernel_meta_with(ll: &str, promote_fc_buffers: bool) -> Option<
 /// retry cascade needs both projections, but their only difference is how a stable
 /// `air.function_constant` wrapper classifies a wrapped buffer; collecting and decoding the AIR
 /// metadata twice is unnecessary.
+pub fn parse_air_object_meta(ll: &str) -> Option<KernMeta> {
+    parse_air_object_meta_with_entry(ll).0
+}
+
+pub fn parse_air_object_meta_with_entry(ll: &str) -> (Option<KernMeta>, Option<String>) {
+    let nodes = collect_nodes(ll);
+    let entry = entry_name_from_nodes(ll, "object", &nodes);
+    let meta = parse_air_threadgroup_stage_meta_with_nodes(
+        ll,
+        "object",
+        Stage::Object,
+        false,
+        &nodes,
+        entry.as_deref(),
+    );
+    (meta, entry)
+}
+
+pub fn parse_air_mesh_meta(ll: &str) -> Option<KernMeta> {
+    parse_air_mesh_meta_with_entry(ll).0
+}
+
+pub fn parse_air_mesh_meta_with_entry(ll: &str) -> (Option<KernMeta>, Option<String>) {
+    let nodes = collect_nodes(ll);
+    let entry = entry_name_from_nodes(ll, "mesh", &nodes);
+    let meta = parse_air_threadgroup_stage_meta_with_nodes(
+        ll,
+        "mesh",
+        Stage::Mesh,
+        false,
+        &nodes,
+        entry.as_deref(),
+    );
+    (meta, entry)
+}
+
 pub(crate) fn parse_air_kernel_meta_variants(
     ll: &str,
 ) -> (Option<KernMeta>, Option<KernMeta>, Option<String>) {
     let nodes = collect_nodes(ll);
     let entry = entry_name_from_nodes(ll, "kernel", &nodes);
-    let default = parse_air_kernel_meta_with_nodes(ll, false, &nodes, entry.as_deref());
-    let promoted = parse_air_kernel_meta_with_nodes(ll, true, &nodes, entry.as_deref());
+    let default = parse_air_threadgroup_stage_meta_with_nodes(
+        ll,
+        "kernel",
+        Stage::Kernel,
+        false,
+        &nodes,
+        entry.as_deref(),
+    );
+    let promoted = parse_air_threadgroup_stage_meta_with_nodes(
+        ll,
+        "kernel",
+        Stage::Kernel,
+        true,
+        &nodes,
+        entry.as_deref(),
+    );
     (default, promoted, entry)
 }
 
@@ -1018,7 +1225,275 @@ fn parse_air_kernel_meta_with_nodes(
     nodes: &HashMap<u32, String>,
     entry: Option<&str>,
 ) -> Option<KernMeta> {
-    let root = stage_root(ll, "kernel")?;
+    parse_air_threadgroup_stage_meta_with_nodes(
+        ll,
+        "kernel",
+        Stage::Kernel,
+        promote_fc_buffers,
+        nodes,
+        entry,
+    )
+}
+
+fn parse_mesh_topology_str(s: &str) -> Option<MeshTopology> {
+    let lower = s.trim().to_ascii_lowercase();
+    let lower = lower.strip_prefix("air.").unwrap_or(&lower);
+    let lower = lower.strip_prefix("topology::").unwrap_or(lower);
+    let lower = lower.strip_prefix("metal::topology::").unwrap_or(lower);
+    match lower {
+        "point" | "points" => Some(MeshTopology::Point),
+        "line" | "lines" => Some(MeshTopology::Line),
+        "triangle" | "triangles" => Some(MeshTopology::Triangle),
+        _ => None,
+    }
+}
+
+fn parse_mesh_type_info(
+    body: &str,
+) -> (
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    Option<MeshTopology>,
+) {
+    let ops = split_top_level_commas(body);
+    let parse_ref = |s: &str| {
+        s.trim()
+            .strip_prefix('!')
+            .and_then(|d| d.parse::<u32>().ok())
+    };
+    let vert_ref = ops.get(1).and_then(|s| parse_ref(s));
+    let prim_ref = ops.get(2).and_then(|s| parse_ref(s));
+    let mut nums = Vec::new();
+    let mut topo = None;
+    for op in ops.iter().skip(1) {
+        let t = op.trim();
+        if let Some(n) = t.strip_prefix("i32 ").and_then(|v| v.trim().parse::<u32>().ok()) {
+            nums.push(n);
+        } else if let Some(s) = t.strip_prefix("!\"").and_then(|v| v.strip_suffix('"')) {
+            if topo.is_none() {
+                topo = parse_mesh_topology_str(s);
+            }
+        }
+    }
+    (
+        vert_ref,
+        prim_ref,
+        nums.first().copied(),
+        nums.get(1).copied(),
+        topo,
+    )
+}
+
+fn mesh_user_semantic(node: &str) -> Option<String> {
+    for op in split_top_level_commas(node) {
+        let t = op.trim();
+        if let Some(s) = t.strip_prefix("!\"").and_then(|v| v.strip_suffix('"')) {
+            if s.starts_with("user(") || s.starts_with("generated") {
+                return Some(s.to_string());
+            }
+        }
+    }
+    string_after_marker(node, "air.vertex_output")
+        .or_else(|| string_after_marker(node, "air.primitive_output"))
+}
+
+/// Parse `mesh<VertexOut, PrimOut, MaxV, MaxP, topology::triangle>` parameter type names.
+fn parse_mesh_type_name(name: &str) -> (Option<u32>, Option<u32>, Option<MeshTopology>) {
+    let Some(start) = name.find('<') else {
+        return (None, None, None);
+    };
+    let Some(end) = name.rfind('>') else {
+        return (None, None, None);
+    };
+    let inner = &name[start + 1..end];
+    let parts = split_top_level_commas(inner);
+    let mut nums = Vec::new();
+    let mut topo = None;
+    for part in parts {
+        let p = part.trim();
+        if let Ok(v) = p.parse::<u32>() {
+            nums.push(v);
+        } else if let Some(t) = parse_mesh_topology_str(p) {
+            topo = Some(t);
+        }
+    }
+    (nums.first().copied(), nums.get(1).copied(), topo)
+}
+
+fn parse_three_i32_after_marker(body: &str, marker: &str) -> Option<[u32; 3]> {
+    let needle = format!("!\"{marker}\"");
+    let pos = body.find(&needle)?;
+    let rest = &body[pos + needle.len()..];
+    let mut vals = Vec::new();
+    let mut it = rest.split_whitespace();
+    while let Some(tok) = it.next() {
+        if tok == "i32" {
+            if let Some(n) = it.next() {
+                if let Ok(v) = n.trim_end_matches(',').parse::<u32>() {
+                    vals.push(v);
+                    if vals.len() == 3 {
+                        return Some([vals[0], vals[1], vals[2]]);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_mesh_output_list(
+    out_ref: Option<u32>,
+    mesh_vert_ref: Option<u32>,
+    mesh_prim_ref: Option<u32>,
+    nodes: &HashMap<u32, String>,
+    static_int_globals: &HashMap<String, u32>,
+) -> (Vec<MeshOutputMember>, Vec<MeshOutputMember>) {
+    let mut vertex_outputs = Vec::new();
+    let mut primitive_outputs = Vec::new();
+    let mut next_vert_loc = 0u32;
+    let mut next_prim_loc: Option<u32> = None;
+    let mut vert_member_idx = 0u32;
+    let mut prim_member_idx = 0u32;
+
+    let mut entries: Vec<(bool, u32)> = Vec::new();
+    if let Some(out_body) = out_ref.and_then(|r| nodes.get(&r)) {
+        for r in refs_in(out_body) {
+            let Some(node) = nodes.get(&r) else { continue };
+            let strs = role_strings(node);
+            if strs.first().map(String::as_str) == Some("mesh_vertex_outputs") {
+                for sub in refs_in(node) {
+                    entries.push((false, sub));
+                }
+            } else if strs.first().map(String::as_str) == Some("mesh_primitive_outputs") {
+                for sub in refs_in(node) {
+                    entries.push((true, sub));
+                }
+            } else {
+                entries.push((false, r));
+            }
+        }
+    }
+    if let Some(vert_body) = mesh_vert_ref.and_then(|r| nodes.get(&r)) {
+        for sub in refs_in(vert_body) {
+            entries.push((false, sub));
+        }
+    }
+    if let Some(prim_body) = mesh_prim_ref.and_then(|r| nodes.get(&r)) {
+        for sub in refs_in(prim_body) {
+            entries.push((true, sub));
+        }
+    }
+
+    // Two passes: vertex outputs first so implicit primitive locations start cleanly after them.
+    let mut pending_prim: Vec<(u32, String, Vec<String>)> = Vec::new();
+    for (forced_prim, r) in entries {
+        let Some(node) = nodes.get(&r) else { continue };
+        let strs = role_strings(node);
+        let Some(primary) = strs.first().cloned() else {
+            continue;
+        };
+        let is_prim = forced_prim
+            || matches!(
+                primary.as_str(),
+                "primitive_output"
+                    | "mesh_primitive_output"
+                    | "mesh_primitive_data"
+                    | "primitive_data"
+                    | "primitive_culled"
+                    | "cull_primitive"
+                    | "render_target_array_index"
+                    | "viewport_array_index"
+                    | "primitive_id"
+            )
+            || strs
+                .iter()
+                .any(|s| s == "per_primitive" || s == "primitive_data" || s == "mesh_primitive_data");
+        if is_prim {
+            pending_prim.push((r, primary, strs));
+            continue;
+        }
+        let kind = match primary.as_str() {
+            "position" => MeshOutputKind::Position,
+            "point_size" => MeshOutputKind::PointSize,
+            "clip_distance" => MeshOutputKind::ClipDistance,
+            "vertex_output" | "mesh_vertex_output" | "mesh_vertex_data" | "fragment_input" => {
+                let loc = if node.contains("!\"air.location_index\"") {
+                    location_index_with_static(node, next_vert_loc, static_int_globals)
+                } else {
+                    next_vert_loc
+                };
+                next_vert_loc = next_vert_loc.max(loc + 1);
+                MeshOutputKind::VertexVarying(loc)
+            }
+            _ => continue,
+        };
+        let member_index = i32_after_marker(node, "air.mesh_vertex_data")
+            .or_else(|| leading_i32(node))
+            .unwrap_or(vert_member_idx);
+        vert_member_idx = vert_member_idx.max(member_index + 1);
+        vertex_outputs.push(MeshOutputMember {
+            member_index,
+            kind,
+            type_name: arg_type_name(node),
+            name: arg_name(node),
+            user_semantic: mesh_user_semantic(node),
+            interpolation: VaryingInterpolation::from_role_strings(&strs),
+        });
+    }
+
+    for (r, primary, strs) in pending_prim {
+        let Some(node) = nodes.get(&r) else { continue };
+        let kind = match primary.as_str() {
+            "primitive_culled" | "cull_primitive" => MeshOutputKind::CullPrimitive,
+            "render_target_array_index" => MeshOutputKind::Layer,
+            "viewport_array_index" => MeshOutputKind::ViewportIndex,
+            "primitive_id" => MeshOutputKind::PrimitiveId,
+            "primitive_output"
+            | "mesh_primitive_output"
+            | "mesh_primitive_data"
+            | "primitive_data"
+            | "vertex_output" => {
+                let base = next_prim_loc.unwrap_or(next_vert_loc);
+                let loc = if node.contains("!\"air.location_index\"") {
+                    location_index_with_static(node, base, static_int_globals)
+                } else {
+                    base
+                };
+                next_prim_loc = Some(base.max(loc + 1));
+                MeshOutputKind::PrimitiveVarying(loc)
+            }
+            _ => continue,
+        };
+        let member_index = i32_after_marker(node, "air.mesh_primitive_data")
+            .or_else(|| leading_i32(node))
+            .unwrap_or(prim_member_idx);
+        prim_member_idx = prim_member_idx.max(member_index + 1);
+        let mut interp = VaryingInterpolation::from_role_strings(&strs);
+        interp.per_primitive = true;
+        interp.flat = true;
+        primitive_outputs.push(MeshOutputMember {
+            member_index,
+            kind,
+            type_name: arg_type_name(node),
+            name: arg_name(node),
+            user_semantic: mesh_user_semantic(node),
+            interpolation: interp,
+        });
+    }
+    (vertex_outputs, primitive_outputs)
+}
+
+fn parse_air_threadgroup_stage_meta_with_nodes(
+    ll: &str,
+    stage_name: &str,
+    stage: Stage,
+    promote_fc_buffers: bool,
+    nodes: &HashMap<u32, String>,
+    entry: Option<&str>,
+) -> Option<KernMeta> {
+    let root = stage_root(ll, stage_name)?;
     let rootc = nodes.get(&root)?;
     let static_int_globals = static_init_int_global_values(ll);
     let resource_location =
@@ -1027,13 +1502,55 @@ fn parse_air_kernel_meta_with_nodes(
         .and_then(|name| function_param_pointer_address_spaces(ll, name))
         .unwrap_or_default();
     let refs = refs_in(rootc);
-    // The argument-info list is the SECOND ref (`!EMPTY` is the first — an empty placeholder node).
+    let out_ref = refs.first().copied();
+    // The argument-info list is the SECOND ref (`!EMPTY` is the first — or mesh output metadata).
     let in_ref = *refs.get(1)?;
     let mut max_work_group_size = None;
+    let mut max_mesh_grid = None;
+    let mut object_grid_dims = None;
+    let mut mesh_topology = None;
+    let mut mesh_max_vertices = None;
+    let mut mesh_max_primitives = None;
+    let mut mesh_vertex_out_ref = None;
+    let mut mesh_prim_out_ref = None;
     let mut unmodelled_stage_attributes = vec![];
     for attribute in stage_root_attributes(rootc, nodes) {
         match attribute {
             StageAttribute::MaxWorkGroupSize(size) => max_work_group_size = Some(size),
+            StageAttribute::MaxMeshGrid(grid) if stage == Stage::Object => {
+                max_mesh_grid = Some(grid);
+            }
+            StageAttribute::ObjectGridDims(dims) if stage == Stage::Object => {
+                object_grid_dims = Some(dims);
+            }
+            StageAttribute::MeshTopology(topo) if stage == Stage::Mesh => {
+                mesh_topology = Some(topo);
+            }
+            StageAttribute::MaxVertices(v) if stage == Stage::Mesh => {
+                mesh_max_vertices = Some(v);
+            }
+            StageAttribute::MaxPrimitives(p) if stage == Stage::Mesh => {
+                mesh_max_primitives = Some(p);
+            }
+            StageAttribute::MeshProperties(ref body) if stage == Stage::Mesh => {
+                if let Some(s) = string_after_marker(body, "air.topology")
+                    .or_else(|| string_after_marker(body, "air.mesh_topology"))
+                {
+                    if let Some(t) = parse_mesh_topology_str(&s) {
+                        mesh_topology = Some(t);
+                    }
+                }
+                if let Some(v) = i32_after_marker(body, "air.max_vertices")
+                    .or_else(|| i32_after_marker(body, "air.max_vertex_count"))
+                {
+                    mesh_max_vertices = Some(v);
+                }
+                if let Some(p) = i32_after_marker(body, "air.max_primitives")
+                    .or_else(|| i32_after_marker(body, "air.max_primitive_count"))
+                {
+                    mesh_max_primitives = Some(p);
+                }
+            }
             other => unmodelled_stage_attributes.push(other.describe()),
         }
     }
@@ -1057,6 +1574,7 @@ fn parse_air_kernel_meta_with_nodes(
     let mut top_level_texture_locations: Vec<u32> = vec![];
     // `(buffer_param_index, struct_type_info_node_ref)` for each `air.indirect_buffer` arg, so
     // embedded-texture detection can run once K is known (after the whole arg list is scanned).
+    let mut argument_buffer_params = Vec::new();
     let mut indirect_buffer_struct_refs: Vec<(u32, u32, u32)> = vec![];
     for r in refs_in(nodes.get(&in_ref)?) {
         let Some(node) = nodes.get(&r) else { continue };
@@ -1083,7 +1601,7 @@ fn parse_air_kernel_meta_with_nodes(
         let first = present_gated_buffer_role(first, &strs, node, nodes, &static_int_globals);
         let first = present_system_value_role(first, node, nodes, &static_int_globals);
         if let Some(declared) = unmodelled_declared_role(
-            |role| air_input_role_is_modelled(Stage::Kernel, role),
+            |role| air_input_role_is_modelled(stage, role),
             node,
             nodes,
             &static_int_globals,
@@ -1091,8 +1609,89 @@ fn parse_air_kernel_meta_with_nodes(
             unmodelled_input_params.push((idx, declared));
         }
         let role = match first {
+            "payload" | "object_data" if matches!(stage, Stage::Object | Stage::Mesh) => {
+                if let Some(t) = layout.clone() {
+                    buffer_layouts.insert(idx, t);
+                }
+                if let Some(name) = arg_type_name(node) {
+                    buffer_type_names.insert(idx, name);
+                }
+                let declared_bytes = i32_after_marker(node, "air.arg_type_size")
+                    .or_else(|| i32_after_marker(node, "air.buffer_size"))
+                    .or_else(|| layout.as_ref().map(|ty| ty.byte_size()))
+                    .unwrap_or(0);
+                if declared_bytes > 0 {
+                    buffer_type_sizes.insert(idx, declared_bytes);
+                }
+                buffer_address_spaces.insert(idx, 6);
+                KernRole::Payload {
+                    byte_size: declared_bytes,
+                }
+            }
+            "mesh_grid_properties" if stage == Stage::Object => KernRole::MeshGridProperties,
+            "mesh" if stage == Stage::Mesh => {
+                if let Some(info_ref) = ref_after_marker(node, "air.mesh") {
+                    if let Some(info_body) = nodes.get(&info_ref) {
+                        if info_body.contains("!\"air.mesh_type_info\"") {
+                            let (vr, pr, mv, mp, topo) = parse_mesh_type_info(info_body);
+                            if mesh_vertex_out_ref.is_none() {
+                                mesh_vertex_out_ref = vr;
+                            }
+                            if mesh_prim_out_ref.is_none() {
+                                mesh_prim_out_ref = pr;
+                            }
+                            if mesh_max_vertices.is_none() {
+                                mesh_max_vertices = mv;
+                            }
+                            if mesh_max_primitives.is_none() {
+                                mesh_max_primitives = mp;
+                            }
+                            if mesh_topology.is_none() {
+                                mesh_topology = topo;
+                            }
+                        }
+                    }
+                }
+                if let Some(name) = arg_type_name(node) {
+                    let (mv, mp, topo) = parse_mesh_type_name(&name);
+                    if mesh_max_vertices.is_none() {
+                        mesh_max_vertices = mv;
+                    }
+                    if mesh_max_primitives.is_none() {
+                        mesh_max_primitives = mp;
+                    }
+                    if mesh_topology.is_none() {
+                        mesh_topology = topo;
+                    }
+                }
+                if mesh_max_vertices.is_none() {
+                    mesh_max_vertices = i32_after_marker(node, "air.max_vertices")
+                        .or_else(|| i32_after_marker(node, "air.max_vertex_count"));
+                }
+                if mesh_max_primitives.is_none() {
+                    mesh_max_primitives = i32_after_marker(node, "air.max_primitives")
+                        .or_else(|| i32_after_marker(node, "air.max_primitive_count"));
+                }
+                if mesh_topology.is_none() {
+                    if let Some(s) = string_after_marker(node, "air.topology")
+                        .or_else(|| string_after_marker(node, "air.mesh_topology"))
+                    {
+                        mesh_topology = parse_mesh_topology_str(&s);
+                    }
+                }
+                if mesh_vertex_out_ref.is_none() {
+                    mesh_vertex_out_ref = ref_after_marker(node, "air.vertex_output")
+                        .or_else(|| ref_after_marker(node, "air.mesh_vertex_outputs"));
+                }
+                if mesh_prim_out_ref.is_none() {
+                    mesh_prim_out_ref = ref_after_marker(node, "air.primitive_output")
+                        .or_else(|| ref_after_marker(node, "air.mesh_primitive_outputs"));
+                }
+                KernRole::MeshOutput
+            }
             "buffer" | "indirect_buffer" => {
                 if first == "indirect_buffer" {
+                    argument_buffer_params.push(idx);
                     if let Some(sref) = struct_info_ref(node) {
                         // Key by the buffer's `air.location_index` (the Metal `[[buffer(N)]]` slot the
                         // harness binds), NOT the AIR argument position — they differ (e.g. arg 2 but
@@ -1133,12 +1732,17 @@ fn parse_air_kernel_meta_with_nodes(
                 top_level_texture_locations.push(loc);
                 KernRole::Texture(loc)
             }
-            "instance_acceleration_structure" if body_uses_acceleration_structure_shadow(ll) => {
-                KernRole::AccelerationStructureShadow(resource_location(node, idx))
+            "instance_acceleration_structure" => {
+                let loc = resource_location(node, idx);
+                if body_uses_acceleration_structure_shadow(ll) {
+                    KernRole::AccelerationStructureShadow(loc)
+                } else {
+                    KernRole::InstanceAccelerationStructure(loc)
+                }
             }
             "primitive_acceleration_structure" => {
                 let binding = resource_location(node, idx);
-                if ll.contains("@air.intersect.") {
+                if ll.contains("@air.intersect.") || ll.contains("@air.intersect(") {
                     KernRole::PrimitiveAccelerationStructureShadow(binding)
                 } else {
                     KernRole::PrimitiveAccelerationStructure(binding)
@@ -1163,11 +1767,18 @@ fn parse_air_kernel_meta_with_nodes(
             "threads_per_threadgroup" => KernRole::ThreadsPerThreadgroup,
             "dispatch_threads_per_threadgroup" => KernRole::DispatchThreadsPerThreadgroup,
             "thread_position_in_threadgroup" => KernRole::ThreadPositionInThreadgroup,
-            "threadgroups_per_grid" => KernRole::ThreadgroupsPerGrid,
+            "threadgroups_per_grid"
+            | "object_threadgroups_per_grid"
+            | "mesh_threadgroups_per_grid" => KernRole::ThreadgroupsPerGrid,
             "threads_per_grid" => KernRole::ThreadsPerGrid,
-            "threadgroup_position_in_grid" => KernRole::ThreadgroupPositionInGrid,
+            "threadgroup_position_in_grid"
+            | "object_threadgroup_position_in_grid"
+            | "mesh_grid_position"
+            | "payload_index" => KernRole::ThreadgroupPositionInGrid,
             "thread_index_in_threadgroup" => KernRole::ThreadIndexInThreadgroup,
-            "thread_position_in_grid" => KernRole::ThreadPositionInGrid,
+            "thread_position_in_grid" | "object_thread_position_in_grid" => {
+                KernRole::ThreadPositionInGrid
+            }
             "stage_in" => {
                 if let Some(name) = arg_type_name(node) {
                     stage_input_type_names.insert(idx, name);
@@ -1180,7 +1791,7 @@ fn parse_air_kernel_meta_with_nodes(
             // that rewrite the wrapped role is unreadable -- so the demotion above never runs and
             // this is the only place the fact survives.
             _ if declares_disabled_texture(&strs) => KernRole::VariantAbsentTexture,
-            other => stage_execution_group_role(Stage::Kernel, other).map_or(
+            other => stage_execution_group_role(stage, other).map_or(
                 KernRole::Other,
                 |(fact, lanes)| KernRole::ExecutionGroup { fact, lanes },
             ),
@@ -1198,6 +1809,8 @@ fn parse_air_kernel_meta_with_nodes(
         vec![]
     };
     let embedded_arguments = detect_embedded_arguments(nodes, &argument_buffers);
+    let embedded_acceleration_structures =
+        detect_embedded_acceleration_structures(nodes, &argument_buffers);
     let unsurfaced = unsurfaced_embedded_resources(nodes, &argument_buffers);
     let mut implicit_imageblock_attachments = detect_implicit_imageblock_attachments(ll)?;
     // An aliased explicit imageblock reaches the same planes the implicit intrinsics do, and the
@@ -1224,8 +1837,51 @@ fn parse_air_kernel_meta_with_nodes(
         }
         aliased_implicit_imageblock_planes.insert(*param, planes);
     }
+    let top_level_sampler_locations = roles
+        .iter()
+        .filter_map(|(_, role)| match role {
+            KernRole::Sampler(location) => Some(*location),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let embedded_samplers = if body_uses_texture_intrinsic(ll) {
+        detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
+    } else {
+        Vec::new()
+    };
+    argument_buffer_params.sort_unstable();
+    argument_buffer_params.dedup();
+    let payload_info = roles.iter().find_map(|(_, role)| match role {
+        KernRole::Payload { byte_size } => Some(*byte_size),
+        _ => None,
+    });
+    let object_meta = (stage == Stage::Object).then(|| ObjectStageMeta {
+        has_payload: payload_info.is_some(),
+        payload_size: payload_info.unwrap_or(0),
+        object_grid_dims,
+        max_total_threadgroups_per_mesh_grid: max_mesh_grid,
+    });
+    let mesh_meta = (stage == Stage::Mesh).then(|| {
+        let (vertex_outputs, primitive_outputs) = parse_mesh_output_list(
+            out_ref,
+            mesh_vertex_out_ref,
+            mesh_prim_out_ref,
+            nodes,
+            &static_int_globals,
+        );
+        MeshStageMeta {
+            topology: mesh_topology.unwrap_or(MeshTopology::Triangle),
+            max_vertices: mesh_max_vertices.unwrap_or(256).max(1),
+            max_primitives: mesh_max_primitives.unwrap_or(256).max(1),
+            has_payload: payload_info.is_some(),
+            payload_size: payload_info.unwrap_or(0),
+            vertex_outputs,
+            primitive_outputs,
+        }
+    });
     Some(KernMeta {
         roles,
+        argument_buffer_params,
         unmodelled_input_params,
         aliased_implicit_imageblock_params,
         aliased_implicit_imageblock_planes,
@@ -1244,8 +1900,12 @@ fn parse_air_kernel_meta_with_nodes(
         declared_descriptor_counts,
         stage_input_type_names,
         embedded_textures,
+        embedded_samplers,
         embedded_arguments,
+        embedded_acceleration_structures,
         unsurfaced_embedded_resources: unsurfaced,
+        object_meta,
+        mesh_meta,
     })
 }
 
@@ -1341,7 +2001,10 @@ fn body_uses_acceleration_structure_shadow(ll: &str) -> bool {
     ll.contains("@air.get_instance_count_instance_acceleration_structure")
         || ll.contains("@air.get_primitive_acceleration_structure_instance_acceleration_structure")
         || ll.lines().any(|line| {
-            let Some(start) = line.find("@air.intersect.") else {
+            let Some(start) = line
+                .find("@air.intersect.")
+                .or_else(|| line.find("@air.intersect("))
+            else {
                 return false;
             };
             let Some(end) = line[start + 1..].find('(') else {
@@ -1588,6 +2251,18 @@ pub(crate) enum StageAttribute {
     /// `!{!"air.max_work_group_size", i32 N}` -- `[[max_total_threads_per_threadgroup(N)]]`. The
     /// largest threadgroup this entry was compiled to run.
     MaxWorkGroupSize(u32),
+    /// `!{!"air.max_total_threadgroups_per_mesh_grid", i32 N}` on an object shader.
+    MaxMeshGrid(u32),
+    /// `!{!"air.object_grid_dims", i32 X, i32 Y, i32 Z}` (or `air.mesh_grid_dims`).
+    ObjectGridDims([u32; 3]),
+    /// `!{!"air.topology", !"triangle"|"line"|"point"}` on a mesh shader.
+    MeshTopology(MeshTopology),
+    /// `!{!"air.max_vertices", i32 N}` on a mesh shader.
+    MaxVertices(u32),
+    /// `!{!"air.max_primitives", i32 N}` on a mesh shader.
+    MaxPrimitives(u32),
+    /// `!{!"air.mesh", ...}` combined mesh property tuple.
+    MeshProperties(String),
     /// A tail operand this translator has no model for. Carried out so a stage can refuse rather
     /// than emit a module that silently lacks whatever the attribute asked for.
     Unrecognized(String),
@@ -1600,6 +2275,12 @@ impl StageAttribute {
             StageAttribute::Patch(_) => "air.patch".to_string(),
             StageAttribute::EarlyFragmentTests => "early_fragment_tests".to_string(),
             StageAttribute::MaxWorkGroupSize(_) => "air.max_work_group_size".to_string(),
+            StageAttribute::MaxMeshGrid(_) => "air.max_total_threadgroups_per_mesh_grid".to_string(),
+            StageAttribute::ObjectGridDims(_) => "air.object_grid_dims".to_string(),
+            StageAttribute::MeshTopology(_) => "air.topology".to_string(),
+            StageAttribute::MaxVertices(_) => "air.max_vertices".to_string(),
+            StageAttribute::MaxPrimitives(_) => "air.max_primitives".to_string(),
+            StageAttribute::MeshProperties(_) => "air.mesh".to_string(),
             StageAttribute::Unrecognized(text) => text.clone(),
         }
     }
@@ -1624,12 +2305,76 @@ fn stage_root_attributes(rootc: &str, nodes: &HashMap<u32, String>) -> Vec<Stage
                 Some(node) if node.contains("!\"air.patch\"") => {
                     StageAttribute::Patch(node.clone())
                 }
-                Some(node) if node.contains("!\"air.max_work_group_size\"") => {
-                    match i32_after_marker(node, "air.max_work_group_size") {
+                Some(node)
+                    if node.contains("!\"air.max_work_group_size\"")
+                        || node.contains("!\"air.max_total_threads_per_threadgroup\"") =>
+                {
+                    match i32_after_marker(node, "air.max_work_group_size")
+                        .or_else(|| i32_after_marker(node, "air.max_total_threads_per_threadgroup"))
+                    {
                         Some(size) => StageAttribute::MaxWorkGroupSize(size),
                         None => StageAttribute::Unrecognized(
                             "air.max_work_group_size states no thread count".to_string(),
                         ),
+                    }
+                }
+                Some(node)
+                    if node.contains("!\"air.max_total_threadgroups_per_mesh_grid\"")
+                        || node.contains("!\"air.max_mesh_work_groups\"") =>
+                {
+                    match i32_after_marker(node, "air.max_total_threadgroups_per_mesh_grid")
+                        .or_else(|| i32_after_marker(node, "air.max_mesh_work_groups"))
+                    {
+                        Some(grid) => StageAttribute::MaxMeshGrid(grid),
+                        None => StageAttribute::Unrecognized(format!("!{{{node}}}")),
+                    }
+                }
+                Some(node)
+                    if node.contains("!\"air.object_grid_dims\"")
+                        || node.contains("!\"air.mesh_grid_dims\"") =>
+                {
+                    match parse_three_i32_after_marker(node, "air.object_grid_dims")
+                        .or_else(|| parse_three_i32_after_marker(node, "air.mesh_grid_dims"))
+                    {
+                        Some(dims) => StageAttribute::ObjectGridDims(dims),
+                        None => StageAttribute::Unrecognized(format!("!{{{node}}}")),
+                    }
+                }
+                Some(node) if node.contains("!\"air.mesh\"") => {
+                    StageAttribute::MeshProperties(node.clone())
+                }
+                Some(node)
+                    if node.contains("!\"air.topology\"")
+                        || node.contains("!\"air.mesh_topology\"") =>
+                {
+                    match string_after_marker(node, "air.topology")
+                        .or_else(|| string_after_marker(node, "air.mesh_topology"))
+                        .and_then(|s| parse_mesh_topology_str(&s))
+                    {
+                        Some(topo) => StageAttribute::MeshTopology(topo),
+                        None => StageAttribute::Unrecognized(format!("!{{{node}}}")),
+                    }
+                }
+                Some(node)
+                    if node.contains("!\"air.max_vertices\"")
+                        || node.contains("!\"air.max_vertex_count\"") =>
+                {
+                    match i32_after_marker(node, "air.max_vertices")
+                        .or_else(|| i32_after_marker(node, "air.max_vertex_count"))
+                    {
+                        Some(v) => StageAttribute::MaxVertices(v),
+                        None => StageAttribute::Unrecognized(format!("!{{{node}}}")),
+                    }
+                }
+                Some(node)
+                    if node.contains("!\"air.max_primitives\"")
+                        || node.contains("!\"air.max_primitive_count\"") =>
+                {
+                    match i32_after_marker(node, "air.max_primitives")
+                        .or_else(|| i32_after_marker(node, "air.max_primitive_count"))
+                    {
+                        Some(p) => StageAttribute::MaxPrimitives(p),
+                        None => StageAttribute::Unrecognized(format!("!{{{node}}}")),
                     }
                 }
                 // A node with no operands states nothing, so there is nothing here to model and
@@ -1670,6 +2415,12 @@ fn first_i32(body: &str) -> Option<u32> {
         }
     }
     None
+}
+
+fn leading_i32(body: &str) -> Option<u32> {
+    let rest = body.trim_start().strip_prefix("i32 ")?;
+    let tok = rest.split([',', ' ']).next()?;
+    tok.parse::<u32>().ok()
 }
 
 fn i32_after_marker(body: &str, marker: &str) -> Option<u32> {
@@ -1810,6 +2561,56 @@ fn render_target_location(
     static_int_globals: &HashMap<String, u32>,
 ) -> u32 {
     declared_slot(body, "air.render_target", fallback, static_int_globals)
+}
+
+fn render_target_blend_index(
+    body: &str,
+    static_int_globals: &HashMap<String, u32>,
+) -> u32 {
+    match marker_operands(body, "air.render_target")
+        .into_iter()
+        .nth(1)
+        .flatten()
+    {
+        Some(LocationOperand::Literal(index)) => index,
+        Some(LocationOperand::Global(global)) => {
+            static_int_globals.get(&global).copied().unwrap_or(0)
+        }
+        None => 0,
+    }
+}
+
+fn collect_raster_order_groups(
+    node: &str,
+    nodes: &HashMap<u32, String>,
+    groups: &mut Vec<u32>,
+) {
+    let scan_node = |text: &str, groups: &mut Vec<u32>| {
+        let toks = tokenize(text);
+        for pair in toks.windows(2) {
+            if let [Tok::Str(marker), Tok::Int(group)] = pair {
+                if marker == "air.raster_order_group" {
+                    groups.push(*group);
+                }
+            }
+        }
+    };
+    scan_node(node, groups);
+    let Some(sref) = struct_info_ref(node) else {
+        return;
+    };
+    let mut stack = vec![sref];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(sub) = nodes.get(&id) else { continue };
+        scan_node(sub, groups);
+        for child in refs_in(sub) {
+            stack.push(child);
+        }
+    }
 }
 
 fn address_space(body: &str) -> Option<u32> {
@@ -2509,10 +3310,15 @@ pub const FRAGMENT_INPUT_ROLES: &[&str] = &[
     "front_facing",
     "imageblock_data",
     "indirect_buffer",
+    "instance_acceleration_structure",
+    "interpolant",
     "intersection_function_table",
     "point_coord",
     "position",
+    "primitive_acceleration_structure",
+    "primitive_data",
     "primitive_id",
+    "primitive_input",
     "render_target",
     "render_target_array_index",
     "sample_id",
@@ -2529,12 +3335,14 @@ pub const VERTEX_INPUT_ROLES: &[&str] = &[
     "amplification_id",
     "buffer",
     "indirect_buffer",
+    "instance_acceleration_structure",
     "instance_id",
     "intersection_function_table",
     "patch_control_point_input",
     "patch_id",
     "patch_input",
     "position_in_patch",
+    "primitive_acceleration_structure",
     "sampler",
     "texture",
     "vertex_id",
@@ -2569,6 +3377,56 @@ pub const KERNEL_INPUT_ROLES: &[&str] = &[
     "visible_function_table",
 ];
 
+pub const OBJECT_INPUT_ROLES: &[&str] = &[
+    "buffer",
+    "dispatch_threads_per_threadgroup",
+    "indirect_buffer",
+    "instance_acceleration_structure",
+    "intersection_function_table",
+    "mesh_grid_properties",
+    "object_data",
+    "object_thread_position_in_grid",
+    "object_threadgroup_position_in_grid",
+    "object_threadgroups_per_grid",
+    "payload",
+    "primitive_acceleration_structure",
+    "sampler",
+    "texture",
+    "thread_index_in_threadgroup",
+    "thread_position_in_grid",
+    "thread_position_in_threadgroup",
+    "threadgroup_position_in_grid",
+    "threadgroups_per_grid",
+    "threads_per_grid",
+    "threads_per_threadgroup",
+    "visible_function_table",
+];
+
+pub const MESH_INPUT_ROLES: &[&str] = &[
+    "buffer",
+    "dispatch_threads_per_threadgroup",
+    "indirect_buffer",
+    "instance_acceleration_structure",
+    "intersection_function_table",
+    "mesh",
+    "mesh_grid_position",
+    "mesh_threadgroups_per_grid",
+    "object_data",
+    "payload",
+    "payload_index",
+    "primitive_acceleration_structure",
+    "sampler",
+    "texture",
+    "thread_index_in_threadgroup",
+    "thread_position_in_grid",
+    "thread_position_in_threadgroup",
+    "threadgroup_position_in_grid",
+    "threadgroups_per_grid",
+    "threads_per_grid",
+    "threads_per_threadgroup",
+    "visible_function_table",
+];
+
 /// Whether the emitter models `role` on an entry parameter of `stage`.
 ///
 /// The stage's own inventory, plus the execution-group facts that stage can answer. Those are read
@@ -2580,6 +3438,8 @@ pub fn air_input_role_is_modelled(stage: Stage, role: &str) -> bool {
         Stage::Fragment => FRAGMENT_INPUT_ROLES,
         Stage::Vertex => VERTEX_INPUT_ROLES,
         Stage::Kernel => KERNEL_INPUT_ROLES,
+        Stage::Object => OBJECT_INPUT_ROLES,
+        Stage::Mesh => MESH_INPUT_ROLES,
     };
     inventory.contains(&role) || stage_execution_group_role(stage, role).is_some()
 }
@@ -2652,10 +3512,9 @@ pub fn execution_group_role(marker: &str) -> Option<(ExecutionGroupFact, u32)> {
         (ExecutionGroupFact::GroupIndexInThreadgroup, group)
     } else if let Some(group) = marker.strip_suffix("s_per_threadgroup") {
         (ExecutionGroupFact::GroupsPerThreadgroup, group)
-    } else if let Some(group) = marker.strip_prefix("threads_per_") {
-        (ExecutionGroupFact::ThreadsPerGroup, group)
     } else {
-        return None;
+        let group = marker.strip_prefix("threads_per_")?;
+        (ExecutionGroupFact::ThreadsPerGroup, group)
     };
     let lanes = AIR_EXECUTION_GROUPS
         .iter()
@@ -2668,8 +3527,9 @@ pub fn execution_group_role(marker: &str) -> Option<(ExecutionGroupFact, u32)> {
 /// One statement of "does this stage lower that marker", shared by the inventory that decides what
 /// to refuse and by all three decodes. See [`ExecutionGroupFact::needs_a_threadgroup`].
 fn stage_execution_group_role(stage: Stage, marker: &str) -> Option<(ExecutionGroupFact, u32)> {
-    execution_group_role(marker)
-        .filter(|(fact, _)| stage == Stage::Kernel || !fact.needs_a_threadgroup())
+    execution_group_role(marker).filter(|(fact, _)| {
+        matches!(stage, Stage::Kernel | Stage::Object | Stage::Mesh) || !fact.needs_a_threadgroup()
+    })
 }
 
 /// The fragment return-member roles the emitter lowers.
@@ -2885,6 +3745,28 @@ fn parse_air_fragment_meta_with_nodes(
                 .collect()
         })
         .unwrap_or_default();
+    let render_target_blend_indices: HashMap<u32, u32> = nodes
+        .get(&out_ref)
+        .map(|c| {
+            refs_in(c)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, r)| {
+                    let node = nodes.get(&r)?;
+                    let roles = role_strings(node);
+                    let is_render_target = primary_role(&roles) == Some("render_target");
+                    (is_render_target
+                        && metadata_enabled_by_default(node, nodes, &static_int_globals))
+                    .then(|| {
+                        let idx = render_target_blend_index(node, &static_int_globals);
+                        (idx != 0).then_some((i as u32, idx))
+                    })
+                    .flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut raster_order_groups: Vec<u32> = Vec::new();
 
     let mut roles = vec![];
     let mut unmodelled_input_params: Vec<(u32, String)> = vec![];
@@ -2899,6 +3781,7 @@ fn parse_air_fragment_meta_with_nodes(
     let mut varying_loc = 0u32;
     let mut buffer_address_spaces = HashMap::new();
     let mut buffer_type_sizes = HashMap::new();
+    let mut argument_buffer_params = Vec::new();
     let mut buffer_object_sizes = HashMap::new();
     let mut buffer_type_names = HashMap::new();
     let mut buffer_accesses = HashMap::new();
@@ -2911,6 +3794,9 @@ fn parse_air_fragment_meta_with_nodes(
     for r in refs_in(nodes.get(&in_ref)?) {
         let Some(node) = nodes.get(&r) else { continue };
         let Some(idx) = first_i32(node) else { continue };
+        if metadata_enabled_by_default(node, nodes, &static_int_globals) {
+            collect_raster_order_groups(node, nodes, &mut raster_order_groups);
+        }
         // Reconstruct any buffer struct layout used when native emission produces a bare pointer.
         if let Some(sref) = struct_info_ref(node) {
             if let Some(t) = parse_struct_info(nodes, sref, 0) {
@@ -2949,19 +3835,37 @@ fn parse_air_fragment_meta_with_nodes(
                 "render_target_array_index" => FragRole::RenderTargetArrayIndex,
                 "amplification_id" => FragRole::AmplificationId,
                 "amplification_count" => FragRole::AmplificationCount,
-                "fragment_input" => {
-                    let l = varying_loc;
-                    varying_loc += 1;
+                "fragment_input" | "interpolant" | "primitive_input" | "primitive_data" => {
+                    let is_prim_role = matches!(role_str, "primitive_input" | "primitive_data");
+                    let l = if is_prim_role && node.contains("!\"air.location_index\"") {
+                        let explicit =
+                            location_index_with_static(node, varying_loc, &static_int_globals);
+                        varying_loc = varying_loc.max(explicit + 1);
+                        explicit
+                    } else {
+                        let next = varying_loc;
+                        varying_loc += 1;
+                        next
+                    };
                     if let Some(name) = arg_type_name(node) {
                         varying_types.insert(l, name);
                     }
                     if let Some(name) = arg_name(node) {
                         varying_names.insert(l, name);
                     }
-                    if let Some(semantic) = string_after_marker(node, "air.fragment_input") {
+                    if let Some(semantic) = string_after_marker(node, "air.fragment_input")
+                        .or_else(|| string_after_marker(node, "air.interpolant"))
+                        .or_else(|| string_after_marker(node, "air.primitive_input"))
+                        .or_else(|| string_after_marker(node, "air.primitive_data"))
+                    {
                         varying_user_semantics.insert(l, semantic);
                     }
-                    varying_interpolation.insert(l, VaryingInterpolation::from_role_strings(&strs));
+                    let mut interp = VaryingInterpolation::from_role_strings(&strs);
+                    if is_prim_role {
+                        interp.per_primitive = true;
+                        interp.flat = true;
+                    }
+                    varying_interpolation.insert(l, interp);
                     FragRole::Varying(l)
                 }
                 "texture" => match texture_slot {
@@ -2984,8 +3888,15 @@ fn parse_air_fragment_meta_with_nodes(
                 "intersection_function_table" => FragRole::IntersectionFunctionTable(
                     location_index_with_static(node, idx, &static_int_globals),
                 ),
+                "instance_acceleration_structure" => FragRole::InstanceAccelerationStructure(
+                    location_index_with_static(node, idx, &static_int_globals),
+                ),
+                "primitive_acceleration_structure" => FragRole::PrimitiveAccelerationStructure(
+                    location_index_with_static(node, idx, &static_int_globals),
+                ),
                 "buffer" | "indirect_buffer" => {
                     if role_str == "indirect_buffer" {
+                        argument_buffer_params.push(idx);
                         if let Some(sref) = struct_info_ref(node) {
                             indirect_buffer_struct_refs.push((
                                 idx,
@@ -3043,7 +3954,23 @@ fn parse_air_fragment_meta_with_nodes(
             _ => None,
         })
         .collect::<Vec<_>>();
+    argument_buffer_params.sort_unstable();
+    argument_buffer_params.dedup();
+    raster_order_groups.sort_unstable();
+    raster_order_groups.dedup();
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
+    let top_level_sampler_locations = roles
+        .iter()
+        .filter_map(|(_, role)| match role {
+            FragRole::Sampler(location) => Some(*location),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let embedded_samplers = if body_uses_texture_intrinsic(ll) {
+        detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
+    } else {
+        Vec::new()
+    };
     Some(FragMeta {
         roles,
         unmodelled_stage_attributes,
@@ -3056,7 +3983,9 @@ fn parse_air_fragment_meta_with_nodes(
         varying_interpolation,
         n_render_targets,
         render_target_members,
+        render_target_blend_indices,
         render_target_type_names,
+        raster_order_groups,
         depth_members,
         depth_qualifier,
         stencil_members,
@@ -3067,6 +3996,7 @@ fn parse_air_fragment_meta_with_nodes(
         buffer_layouts,
         buffer_address_spaces,
         buffer_type_sizes,
+        argument_buffer_params,
         buffer_object_sizes,
         buffer_type_names,
         buffer_accesses,
@@ -3078,7 +4008,12 @@ fn parse_air_fragment_meta_with_nodes(
         } else {
             Vec::new()
         },
+        embedded_samplers,
         embedded_arguments: detect_embedded_arguments(nodes, &argument_buffers),
+        embedded_acceleration_structures: detect_embedded_acceleration_structures(
+            nodes,
+            &argument_buffers,
+        ),
         unsurfaced_embedded_resources: unsurfaced_embedded_resources(nodes, &argument_buffers),
     })
 }
@@ -3214,6 +4149,7 @@ fn parse_air_vertex_meta_with_nodes(
     let mut buffer_layouts = HashMap::new();
     let mut buffer_address_spaces = HashMap::new();
     let mut buffer_type_sizes = HashMap::new();
+    let mut argument_buffer_params = Vec::new();
     let mut buffer_object_sizes = HashMap::new();
     let mut buffer_type_names = HashMap::new();
     let mut buffer_accesses = HashMap::new();
@@ -3274,6 +4210,7 @@ fn parse_air_vertex_meta_with_nodes(
                 }
                 "buffer" | "indirect_buffer" => {
                     if first == "indirect_buffer" {
+                        argument_buffer_params.push(idx);
                         if let Some(sref) = struct_info_ref(node) {
                             indirect_buffer_struct_refs.push((
                                 idx,
@@ -3318,6 +4255,12 @@ fn parse_air_vertex_meta_with_nodes(
                     location_index_with_static(node, idx, &static_int_globals),
                 ),
                 "intersection_function_table" => VertRole::IntersectionFunctionTable(
+                    location_index_with_static(node, idx, &static_int_globals),
+                ),
+                "instance_acceleration_structure" => VertRole::InstanceAccelerationStructure(
+                    location_index_with_static(node, idx, &static_int_globals),
+                ),
+                "primitive_acceleration_structure" => VertRole::PrimitiveAccelerationStructure(
                     location_index_with_static(node, idx, &static_int_globals),
                 ),
                 "vertex_id" => VertRole::VertexId,
@@ -3376,7 +4319,21 @@ fn parse_air_vertex_meta_with_nodes(
             _ => None,
         })
         .collect::<Vec<_>>();
+    argument_buffer_params.sort_unstable();
+    argument_buffer_params.dedup();
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
+    let top_level_sampler_locations = roles
+        .iter()
+        .filter_map(|(_, role)| match role {
+            VertRole::Sampler(location) => Some(*location),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let embedded_samplers = if body_uses_texture_intrinsic(ll) {
+        detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
+    } else {
+        Vec::new()
+    };
     Some(VertMeta {
         roles,
         unmodelled_input_params,
@@ -3395,6 +4352,7 @@ fn parse_air_vertex_meta_with_nodes(
         buffer_layouts,
         buffer_address_spaces,
         buffer_type_sizes,
+        argument_buffer_params,
         buffer_object_sizes,
         buffer_type_names,
         buffer_accesses,
@@ -3405,7 +4363,12 @@ fn parse_air_vertex_meta_with_nodes(
         } else {
             Vec::new()
         },
+        embedded_samplers,
         embedded_arguments: detect_embedded_arguments(nodes, &argument_buffers),
+        embedded_acceleration_structures: detect_embedded_acceleration_structures(
+            nodes,
+            &argument_buffers,
+        ),
         unsurfaced_embedded_resources: unsurfaced_embedded_resources(nodes, &argument_buffers),
         undecoded_patch_shape,
         unmodelled_stage_attributes,

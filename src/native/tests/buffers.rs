@@ -17,6 +17,34 @@ use spirv::{Capability, Decoration, Op, Scope, SelectionControl, StorageClass, W
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+fn forwarded_loaded_values(
+    module: &crate::spirv_module::Module,
+    seeds: HashSet<Word>,
+) -> HashSet<Word> {
+    let mut values = seeds;
+    loop {
+        let before = values.len();
+        for instruction in module.all_inst_iter() {
+            let sources = match instruction.class.opcode {
+                Op::CopyObject => instruction.operands.first().into_iter().collect::<Vec<_>>(),
+                Op::Phi => instruction.operands.iter().step_by(2).collect::<Vec<_>>(),
+                _ => continue,
+            };
+            if sources
+                .iter()
+                .any(|operand| matches!(operand, Operand::IdRef(id) if values.contains(id)))
+            {
+                if let Some(id) = instruction.result_id {
+                    values.insert(id);
+                }
+            }
+        }
+        if values.len() == before {
+            return values;
+        }
+    }
+}
+
 #[test]
 fn native_null_rooted_pointer_recurrence_is_valid_by_construction() {
     let ll = r#"
@@ -517,6 +545,7 @@ exit:
         !loaded_i16.is_empty(),
         "direct source load was replaced with zero:\n{asm}"
     );
+    let loaded_i16 = forwarded_loaded_values(&module, loaded_i16);
     assert!(
         module.all_inst_iter().any(|instruction| {
             instruction.class.opcode == Op::Store
@@ -890,17 +919,59 @@ entry:
 
 declare void @air.gather_depth_probe(ptr addrspace(1))
 "#;
-    let parsed = crate::native::ir::LlModule::parse(ll).expect("parse mixed argument buffer");
+    let mut parsed = crate::native::ir::LlModule::parse(ll).expect("parse mixed argument buffer");
     assert!(crate::native::emit_tiers::requires_device_address_model(
         &parsed
     ));
 
-    let opaque =
-        crate::native::emitter::functions::opaque_resource_pointer_values_by_function(&parsed);
-    let kernel = opaque.get("k").expect("kernel pointer classification");
-    assert!(kernel.contains("%texture"), "{opaque:?}");
-    assert!(!kernel.contains("%buffer"));
-    assert!(!kernel.contains("%element"));
+    for inline in [false, true] {
+        if inline {
+            parsed.inline_ordinary_leaf_helpers();
+        }
+        let opaque =
+            crate::native::emitter::functions::opaque_resource_pointer_values_by_function(&parsed);
+        let kernel = opaque.get("k").expect("kernel pointer classification");
+        assert!(kernel.contains("%texture"), "inline={inline}: {opaque:?}");
+        assert!(!kernel.contains("%buffer"));
+        assert!(!kernel.contains("%element"));
+    }
+}
+
+#[test]
+fn large_buffer_roots_include_constant_data_but_not_the_argument_buffer() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64"
+
+%Args = type { [1 x ptr addrspace(1)] }
+
+define void @k(ptr addrspace(2) %data, ptr addrspace(2) %args, ptr addrspace(1) %out, i32 %index) {
+entry:
+  %datum = getelementptr inbounds i32, ptr addrspace(2) %data, i32 %index
+  %value = load i32, ptr addrspace(2) %datum, align 4
+  %slot = getelementptr inbounds %Args, ptr addrspace(2) %args, i64 0, i32 0, i32 %index
+  %pointer = load ptr addrspace(1), ptr addrspace(2) %slot, align 8
+  store i32 %value, ptr addrspace(1) %pointer, align 4
+  store i32 %value, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"uint", !"air.arg_name", !"data"}
+!4 = !{i32 1, !"air.indirect_buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !6, !"air.arg_type_name", !"Args", !"air.arg_name", !"args"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!6 = !{i32 0, i32 8, i32 0, !"ptr addrspace(1)", !"buffers", !"air.indirect_argument", !7}
+!7 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint"}
+"#;
+    let kern = meta::parse_air_kernel_meta(ll).expect("parse kernel metadata");
+    assert_eq!(kern.argument_buffer_params, vec![1]);
+    let parsed = crate::native::ir::LlModule::parse_with_stage_meta(ll, Some(&kern), Some("k"))
+        .expect("parse module with metadata");
+    let roots = crate::native::emit_tiers::large_buffer_addressing_roots(&parsed);
+    assert!(roots.contains(&("k".into(), "%data".into())), "{roots:?}");
+    assert!(!roots.contains(&("k".into(), "%args".into())), "{roots:?}");
 }
 
 #[test]
@@ -1478,7 +1549,10 @@ declare extern_weak i64 @mtl.force_not_checked.load.i64.p1(ptr addrspace(1)) sec
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("PhysicalStorageBuffer64"), "{asm}");
     assert!(asm.contains("OpConvertUToPtr"), "{asm}");
-    assert!(!asm.contains("OpFunctionCall"), "{asm}");
+    assert!(
+        asm.contains("OpFunctionCall") && asm.contains("OpArrayLength"),
+        "{asm}"
+    );
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -1513,6 +1587,7 @@ entry:
         kern.as_ref(),
         entry_name.as_deref(),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
         &HashSet::new(),
         &HashSet::new(),
     )
@@ -2200,7 +2275,8 @@ declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
         .types_global_values
         .iter()
         .filter_map(|inst| match (inst.class.opcode, inst.operands.last()) {
-            (Op::Constant, Some(Operand::LiteralBit32(value))) => Some(*value),
+            (Op::Constant, Some(Operand::LiteralBit32(value))) => Some(u64::from(*value)),
+            (Op::Constant, Some(Operand::LiteralBit64(value))) => Some(*value),
             _ => None,
         })
         .collect::<HashSet<_>>();
@@ -2246,7 +2322,7 @@ declare void @llvm.memset.p1.i64(ptr addrspace(1), i8, i64, i1)
     let asm = disassemble(&spv).expect("disassemble");
     assert!(!asm.contains("llvm.memset"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
-    assert_eq!(asm.matches("OpStore").count(), 12, "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 0, 12, true);
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -2295,14 +2371,14 @@ declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
     assert!(!asm.contains("OpCopyMemory"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     assert!(!asm.contains("llvm.memcpy"), "{asm}");
-    assert!(asm.matches("OpAtomicAnd").count() >= 14, "{asm}");
-    assert!(asm.matches("OpAtomicOr").count() >= 14, "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).unwrap(), 14, 14, true);
     let module = load_bytes(&spv).expect("load native spv");
     let constants = module
         .types_global_values
         .iter()
         .filter_map(|inst| match (inst.class.opcode, inst.operands.last()) {
-            (Op::Constant, Some(Operand::LiteralBit32(value))) => Some(*value),
+            (Op::Constant, Some(Operand::LiteralBit32(value))) => Some(u64::from(*value)),
+            (Op::Constant, Some(Operand::LiteralBit64(value))) => Some(*value),
             _ => None,
         })
         .collect::<HashSet<_>>();
@@ -2374,8 +2450,7 @@ declare void @llvm.memcpy.p1.p2.i64(ptr addrspace(1), ptr addrspace(2), i64, i1)
     assert!(!asm.contains("llvm.memcpy"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     assert!(!asm.contains("OpCopyMemory"), "{asm}");
-    assert_eq!(asm.matches("OpStore").count(), 4, "{asm}");
-    assert!(asm.contains("OpBitcast"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&out).expect("load spv"), 4, 16, true);
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -2465,11 +2540,7 @@ declare void @llvm.memcpy.p0.p2.i64(ptr, ptr addrspace(2), i64, i1)
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    // The size-guarded GEP-source override keeps the LLVM `%Agg` view (trailing `[4 x i8]` pad
-    // included), so the 96-byte memcpy covers all six members and lowers per-field: 4 matrix
-    // columns + float4 + uint + 2 floats + 4 pad bytes = 12 OpCopyMemory. Copying the pad bytes
-    // matches Apple's memcpy semantics (the byte count covers them).
-    assert_eq!(asm.matches("OpCopyMemory").count(), 12, "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 192, 0, true);
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     assert!(!asm.contains("llvm.memcpy"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -2602,22 +2673,24 @@ entry:
         kern_meta.as_ref(),
         Some("main"),
         kern_meta.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit with AIR layout sidecar");
-    assert!(
-        emitted
-            .sidecar
-            .air_struct_offsets
-            .values()
-            .any(|offsets| offsets == &[0, 4, 8, 16, 24, 25, 28]),
-        "the tail sits at byte 28 behind pads at 8 and 25: {:?}",
-        emitted.sidecar.air_struct_offsets
-    );
+    assert!(emitted.sidecar.air_struct_offsets.is_empty());
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(
-        asm.contains("ArrayStride 32"),
+        asm.contains("OpIMul")
+            && asm
+                .lines()
+                .any(|line| line.contains("OpConstant") && line.trim_end().ends_with(" 32")),
         "the `i64 %idx64` record index strides by the declared 32 bytes: {asm}"
+    );
+    assert_physical_memory_bytes(&load_bytes(&spv).unwrap(), 8, 0, true);
+    assert!(
+        asm.lines()
+            .any(|line| line.contains("OpConstant") && line.trim_end().ends_with(" 28")),
+        "{asm}"
     );
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -3316,8 +3389,12 @@ entry:
 !5 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
 "#;
     let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
-    assert!(asm.contains("OpUDiv"), "{asm}");
-    assert!(asm.contains("OpShiftRightLogical"), "{asm}");
+    assert_physical_memory_bytes(
+        &load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load spv"),
+        24,
+        8,
+        true,
+    );
     assert!(asm.contains("OpStore"), "{asm}");
     assert!(!asm.contains("OpCopyMemory"), "{asm}");
 }
@@ -3350,8 +3427,8 @@ entry:
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert_eq!(asm.matches("OpAtomicAnd").count(), 4, "{asm}");
-    assert_eq!(asm.matches("OpAtomicOr").count(), 4, "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 0, 4, true);
+    assert_eq!(asm.matches("OpStore").count(), 4, "{asm}");
     assert!(asm.contains("OpShiftRightLogical"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -3393,7 +3470,7 @@ entry:
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpUDiv"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 4, 4, true);
     assert!(asm.contains("OpShiftLeftLogical"), "{asm}");
     assert!(asm.contains("OpBitwiseOr"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -4038,7 +4115,12 @@ entry:
         .filter(|inst| inst.class.opcode == Op::Store)
         .collect::<Vec<_>>();
     assert_eq!(pointer_selects, 0, "{asm}");
-    assert_eq!(stores.len(), 2, "one store per candidate buffer: {asm}");
+    assert_eq!(
+        stores.len(),
+        1,
+        "one store through the selected 64-bit address: {asm}"
+    );
+    assert_physical_memory_bytes(&module, 0, 4, true);
     let store_targets = stores
         .iter()
         .filter_map(|inst| inst.operands.first().cloned())
@@ -4055,8 +4137,8 @@ entry:
         body.iter()
             .filter(|inst| inst.class.opcode == Op::BranchConditional)
             .count(),
-        2,
-        "each arm's store is guarded by that arm being selected: {asm}"
+        1,
+        "the selected address has one bounds and permission guard: {asm}"
     );
     let stored_values = stores
         .iter()
@@ -4252,42 +4334,14 @@ entry:
         })
         .count();
     assert_eq!(pointer_bitcasts, 0, "{asm}");
-    let v4u16_loads = module
-        .functions
-        .iter()
-        .flat_map(|func| &func.blocks)
-        .flat_map(|block| &block.instructions)
-        .filter(|inst| {
-            inst.class.opcode == Op::Load
-                && inst
-                    .result_type
-                    .is_some_and(|ty| is_unsigned_int_vector(&module, ty, 16, 4))
-        })
-        .count();
-    assert_eq!(v4u16_loads, 0, "{asm}");
-    let v4u16_constructs = module
-        .functions
-        .iter()
-        .flat_map(|func| &func.blocks)
-        .flat_map(|block| &block.instructions)
-        .filter(|inst| {
-            inst.class.opcode == Op::CompositeConstruct
-                && inst
-                    .result_type
-                    .is_some_and(|ty| is_unsigned_int_vector(&module, ty, 16, 4))
-        })
-        .count();
-    assert_eq!(v4u16_constructs, 2, "{asm}");
+    assert_physical_memory_bytes(&module, 8, 0, true);
     assert!(
         module
-            .functions
-            .iter()
-            .flat_map(|func| &func.blocks)
-            .flat_map(|block| &block.instructions)
+            .all_inst_iter()
             .any(|inst| inst.class.opcode == Op::Select
                 && inst
                     .result_type
-                    .is_some_and(|ty| is_unsigned_int_vector(&module, ty, 16, 4))),
+                    .is_some_and(|ty| is_unsigned_int_scalar(&module, ty, 64))),
         "{asm}"
     );
     if std::process::Command::new("spirv-val")
@@ -4395,6 +4449,7 @@ entry:
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit with AIR layout sidecar");
     assert!(
@@ -4734,8 +4789,13 @@ entry:
     let subword_unchecked =
         crate::translate_native_no_retry(&subword_ll, Stage::Kernel).expect("subword primary emit");
     let subword_asm = disassemble(&subword_unchecked).expect("disassemble subword store");
-    assert!(subword_asm.contains("OpAtomicAnd"), "{subword_asm}");
-    assert!(subword_asm.contains("OpAtomicOr"), "{subword_asm}");
+    assert_physical_memory_bytes(
+        &load_bytes(&subword_unchecked).expect("load spv"),
+        0,
+        2,
+        true,
+    );
+    assert!(subword_asm.contains("Aligned 2"), "{subword_asm}");
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpULessThanEqual"), "{asm}");
@@ -5967,7 +6027,7 @@ merge:
 }
 
 #[test]
-fn native_unmodeled_gep_to_pointer_field_uses_byte_placeholder() {
+fn native_constant_pointer_field_preserves_its_address_and_loaded_value() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 %Header = type { i64, ptr addrspace(2) }
@@ -5981,9 +6041,33 @@ entry:
   ret i32 %v
 }
 "#;
-    let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
-    assert!(asm.contains("OpVariable"), "{asm}");
+    let spv = emit_vulkan_spirv(ll).expect("native emit");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.contains("OpMemoryModel PhysicalStorageBuffer64"),
+        "{asm}"
+    );
+    assert!(asm.contains("OpConvertUToPtr"), "{asm}");
     assert!(!asm.contains("_ptr_Private__ptr_"), "{asm}");
+    let module = load_bytes(&spv).expect("load spv");
+    let returned = module
+        .all_inst_iter()
+        .find(|inst| inst.class.opcode == Op::ReturnValue)
+        .and_then(|inst| inst.operands.first())
+        .and_then(|operand| match operand {
+            Operand::IdRef(id) => Some(*id),
+            _ => None,
+        })
+        .expect("returned value");
+    let loaded = module
+        .all_inst_iter()
+        .filter(|inst| inst.class.opcode == Op::Load)
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    assert!(
+        forwarded_loaded_values(&module, loaded).contains(&returned),
+        "constant-pointer read was replaced by a placeholder:\n{asm}"
+    );
 }
 
 #[test]
@@ -6157,6 +6241,76 @@ declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
     {
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
+}
+
+#[test]
+fn native_threadgroup_atomic_array_of_struct_peels_index_zero() {
+    // Exact Apple AIR pattern from #169 (`k_float_atomics`): opaque-pointer index-0 GEP folds
+    // away, passing `[4 x %"struct.metal::_atomic.0"]` directly to `@air.atomic.local.*.i32` / `.f32`.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%"struct.metal::_atomic.0" = type { i32 }
+%"struct.metal::_atomic.1" = type { float }
+@tgU = internal addrspace(3) global [4 x %"struct.metal::_atomic.0"] zeroinitializer, align 4
+@tgF = internal addrspace(3) global [4 x %"struct.metal::_atomic.1"] zeroinitializer, align 4
+
+define void @k(ptr addrspace(1) %out) {
+entry:
+  tail call void @air.atomic.local.store.i32(ptr addrspace(3) nocapture @tgU, i32 0, i32 0, i32 1, i1 true)
+  tail call void @air.atomic.local.store.i32(ptr addrspace(3) nocapture getelementptr inbounds ([4 x %"struct.metal::_atomic.0"], ptr addrspace(3) @tgU, i64 0, i64 1, i32 0), i32 5000, i32 0, i32 1, i1 true)
+  tail call void @air.atomic.local.store.f32(ptr addrspace(3) nocapture @tgF, float 1.5, i32 0, i32 1, i1 true)
+  tail call void @air.wg.barrier(i32 2, i32 1)
+  %u0 = tail call i32 @air.atomic.local.add.u.i32(ptr addrspace(3) nocapture @tgU, i32 7, i32 0, i32 1, i1 true)
+  %u1 = tail call i32 @air.atomic.local.load.i32(ptr addrspace(3) nocapture @tgU, i32 0, i32 1, i1 true)
+  %f0 = tail call float @air.atomic.local.add.f32(ptr addrspace(3) nocapture @tgF, float 2.25, i32 0, i32 1, i1 true)
+  %f1 = tail call float @air.atomic.local.load.f32(ptr addrspace(3) nocapture @tgF, i32 0, i32 1, i1 true)
+  %fi = bitcast float %f1 to i32
+  %sum = add i32 %u1, %fi
+  store i32 %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare void @air.atomic.local.store.i32(ptr addrspace(3), i32, i32, i32, i1)
+declare i32 @air.atomic.local.load.i32(ptr addrspace(3), i32, i32, i1)
+declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
+declare void @air.atomic.local.store.f32(ptr addrspace(3), float, i32, i32, i1)
+declare float @air.atomic.local.load.f32(ptr addrspace(3), i32, i32, i1)
+declare float @air.atomic.local.add.f32(ptr addrspace(3), float, i32, i32, i1)
+declare void @air.wg.barrier(i32, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_threadgroup_atomic_array_struct_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        whole_workgroup_options(),
+        None,
+    )
+    .expect("translate [4 x { i32 }] and [4 x { float }] local atomics");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpInBoundsAccessChain"), "{asm}");
+    assert!(asm.contains("OpAtomicStore"), "{asm}");
+    assert!(asm.contains("OpAtomicLoad"), "{asm}");
+    assert!(asm.contains("OpAtomicIAdd"), "{asm}");
+    assert!(asm.contains("OpAtomicFAddEXT") || asm.contains("OpAtomicCompareExchange"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -8429,18 +8583,8 @@ entry:
     let spv = crate::translate_native_no_retry(ll, Stage::Kernel).expect("primary translate");
     let asm = disassemble(&spv).expect("disassemble");
     let module = load_bytes(&spv).expect("load native spv");
-    // Both directions are the same two instructions in mirror image: the load bitcasts the word it
-    // loaded UP to the lane vector, the store bitcasts the lane vector DOWN to the word it stores.
-    let bitcasts = module
-        .functions
-        .iter()
-        .flat_map(|function| &function.blocks)
-        .flat_map(|block| &block.instructions)
-        .filter(|instruction| instruction.class.opcode == Op::Bitcast)
-        .count();
-    assert_eq!(bitcasts, 2, "{asm}");
-    // No lane-by-lane rebuild on either side: an equal-width reinterpret is a pure bit cast.
-    assert!(!asm.contains("OpCompositeConstruct"), "{asm}");
+    assert_physical_memory_bytes(&module, 4, 4, true);
+    assert!(asm.contains("OpVectorShuffle"), "{asm}");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_subword_roundtrip_{}",
         std::process::id()
@@ -8733,8 +8877,16 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), <2 x i3
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpBitcast"), "{asm}");
-    assert!(asm.contains("OpUDiv"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 0, 8, true);
+    assert_eq!(
+        load_bytes(&spv)
+            .unwrap()
+            .all_inst_iter()
+            .filter(|inst| inst.class.opcode == Op::ImageFetch)
+            .count(),
+        2,
+        "{asm}"
+    );
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -8775,16 +8927,8 @@ entry:
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpUDiv"), "{asm}");
-    let binding0_count = asm
-        .lines()
-        .filter(|line| line.contains("OpDecorate") && line.contains(" Binding 0"))
-        .count();
-    assert_eq!(binding0_count, 1, "{asm}");
-    assert!(
-        asm.lines().any(|line| line.contains(" OpBitcast ")),
-        "{asm}"
-    );
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 4, 4, true);
+    assert!(asm.contains("Binding 640"), "{asm}");
     assert!(
         !asm.lines()
             .any(|line| line.contains(" OpBitcast ") && line.contains("_ptr_")),
@@ -8885,8 +9029,8 @@ entry:
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpVectorExtractDynamic"), "{asm}");
-    assert!(asm.contains("OpUDiv"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 5, 4, true);
+    assert!(asm.contains("OpCompositeExtract"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -9198,7 +9342,7 @@ entry:
     ));
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpBitcast"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).expect("load spv"), 0, 4, true);
     assert!(asm.contains("OpStore"), "{asm}");
 }
 
@@ -9460,8 +9604,17 @@ entry:
     if std::env::var("DBG_ASM").is_ok() {
         eprintln!("{asm}");
     }
-    assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
-    assert!(asm.contains("OpInBoundsAccessChain"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&out).expect("load spv"), 8, 8, true);
+    let module = load_bytes(&out).unwrap();
+    assert!(
+        module
+            .all_inst_iter()
+            .any(|inst| inst.class.opcode == Op::IMul
+                && inst
+                    .result_type
+                    .is_some_and(|ty| is_unsigned_int_scalar(&module, ty, 64))),
+        "{asm}"
+    );
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -10056,17 +10209,9 @@ merge:
     let spv = crate::translate_native_no_retry(ll, Stage::Kernel).expect("primary translate");
     let asm = disassemble(&spv).expect("disassemble");
     let module = load_bytes(&spv).expect("load native spv");
-    // The constant index is applied to a PHYSICAL pointer taken from the merged address, so it is
-    // an OpPtrAccessChain (which steps the pointer) and never an access chain into the pointee.
-    let physical_steps = module
-        .functions
-        .iter()
-        .flat_map(|function| &function.blocks)
-        .flat_map(|block| &block.instructions)
-        .filter(|instruction| instruction.class.opcode == Op::PtrAccessChain)
-        .count();
-    assert!(physical_steps >= 1, "{asm}");
-    assert!(asm.contains("OpConvertPtrToU"), "{asm}");
+    assert_physical_memory_bytes(&module, 4, 4, false);
+    assert!(asm.contains("OpIAdd"), "{asm}");
+    assert!(asm.contains("OpConvertUToPtr"), "{asm}");
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_merged_constant_index_{}",
         std::process::id()
@@ -11547,15 +11692,8 @@ define void @raw_ptr_induction(ptr addrspace(1) noundef readonly captures(none) 
         !asm.lines().any(|l| l.contains("OpPhi %_ptr_")),
         "expected no pointer-typed OpPhi (raw index phi instead):\n{asm}"
     );
-    // Both buffers must be REALLY modeled: without the raw claim the seeded network defers to the
-    // typed merge path, which cannot express the raw root, and the whole src network degrades to
-    // unmodeled zero placeholders (src loses its binding and the loads become OpConstantNull).
-    assert!(asm.contains("Binding 0"), "src buffer unbound:\n{asm}");
-    assert!(asm.contains("Binding 1"), "dst buffer unbound:\n{asm}");
-    assert!(
-        asm.lines().filter(|l| l.contains("OpLoad")).count() >= 4,
-        "expected the <4 x float> load modeled as real raw word loads:\n{asm}"
-    );
+    assert_physical_memory_bytes(&load_bytes(&out).unwrap(), 16, 4, false);
+    assert!(asm.contains("Binding 640"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -11641,38 +11779,13 @@ fn native_raw_pointer_phi_admits_a_null_arm() {
     let out = crate::translate_native_no_retry(ll, Stage::Kernel).expect("no-retry translate");
     let asm = disassemble(&out).expect("disassemble");
     let module = load_bytes(&out).expect("load translated module");
-    let src = module
-        .annotations
-        .iter()
-        .find_map(|instruction| match instruction.operands.as_slice() {
-            [
-                Operand::IdRef(id),
-                Operand::Decoration(Decoration::Binding),
-                Operand::LiteralBit32(0),
-            ] => Some(*id),
-            _ => None,
-        })
-        .expect("src buffer binding");
+    assert_physical_memory_bytes(&module, 17, 4, true);
     let body = module
         .functions
         .iter()
-        .flat_map(|function| function.blocks.iter())
-        .flat_map(|block| block.instructions.iter())
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instructions)
         .collect::<Vec<_>>();
-    // The guarded `(*p).x` must read the four words of the float4 FROM the buffer, at the merged
-    // index -- not from a constant. Before the fix there were exactly two chains on binding 0,
-    // both for the `bytes[3]` byte view, and the vector load was an `OpCopyObject` of a null.
-    let src_chains = body
-        .iter()
-        .filter(|instruction| {
-            instruction.class.opcode == Op::InBoundsAccessChain
-                && matches!(instruction.operands.first(), Some(Operand::IdRef(base)) if *base == src)
-        })
-        .count();
-    assert!(
-        src_chains >= 5,
-        "expected the merged cursor's load addressed on the buffer, found {src_chains} chains:\n{asm}"
-    );
     // The merge itself must be an integer index phi, never a pointer-typed OpPhi against the raw
     // block declaration, and the nullness the shader compares against must still be a phi too.
     let integer_types = module
@@ -12133,6 +12246,7 @@ fn native_uchar3_struct_preserves_authoritative_air_offsets() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit with AIR layout sidecar");
 
@@ -12168,6 +12282,7 @@ fn native_struct_layout_overlap_leaves_typed_sidecar_evidence() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit mismatched AIR layout");
 
@@ -12278,6 +12393,7 @@ fn default_ownership_candidate_three_lane_vector_member_advances_by_allocation_s
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("primary emission");
     let spv = construction
@@ -12360,6 +12476,7 @@ fn native_opaque_struct_member_keeps_the_declared_offsets() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit with AIR layout sidecar");
 
@@ -12462,6 +12579,7 @@ fn native_constant_member_pointer_reaches_a_helper_as_a_cursor() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit the constant-member helper call");
     let bytes = passes::transform(
@@ -12532,6 +12650,7 @@ fn native_single_byte_pad_between_members_keeps_the_declared_offsets() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit with AIR layout sidecar");
 
@@ -12569,6 +12688,7 @@ fn native_opaque_struct_member_of_the_wrong_size_is_still_a_mismatch() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit mismatched AIR layout");
 
@@ -12614,6 +12734,7 @@ fn native_byte_addressed_buffer_is_untyped_rather_than_mismatched() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit byte-addressed buffer");
 
@@ -12641,6 +12762,7 @@ fn native_typed_buffer_with_wrong_member_shapes_stays_a_mismatch() {
         kern.as_ref(),
         Some("k"),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )
     .expect("emit mismatched AIR layout");
 
@@ -13146,73 +13268,17 @@ entry:
     let module = load_bytes(&spv).expect("load native spv");
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // Every StorageBuffer runtime array is a 32-bit array: the `uchar`-declared arm took the merged
-    // GEP's element type like its sibling did, so neither arm needs a byte view.
-    let int_widths: HashMap<Word, u32> = module
-        .types_global_values
-        .iter()
-        .filter(|inst| inst.class.opcode == Op::TypeInt)
-        .filter_map(|inst| match inst.operands.first() {
-            Some(&Operand::LiteralBit32(bits)) => Some((inst.result_id?, bits)),
-            _ => None,
-        })
-        .collect();
-    let runtime_array_widths: Vec<u32> = module
-        .types_global_values
-        .iter()
-        .filter(|inst| inst.class.opcode == Op::TypeRuntimeArray)
-        .filter_map(|inst| match inst.operands.first() {
-            Some(&Operand::IdRef(elem)) => int_widths.get(&elem).copied(),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !runtime_array_widths.is_empty() && runtime_array_widths.iter().all(|&bits| bits == 32),
-        "both merged arms are 32-bit runtime arrays, saw {runtime_array_widths:?}"
+    assert_physical_memory_bytes(&module, 4, 4, true);
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(
+        module
+            .all_inst_iter()
+            .filter(|inst| inst.class.opcode == Op::Select)
+            .count(),
+        4,
+        "{asm}"
     );
-
-    // One load per arm at the SAME index, selected in the value domain -- not a byte reassembly.
-    let body: Vec<&Instruction> = module
-        .functions
-        .iter()
-        .flat_map(|func| &func.blocks)
-        .flat_map(|block| &block.instructions)
-        .collect();
-    let index_of = |id: Word| -> Option<Word> {
-        body.iter()
-            .find(|inst| inst.result_id == Some(id))
-            .filter(|inst| matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain))
-            .and_then(|inst| match inst.operands.last() {
-                Some(&Operand::IdRef(index)) => Some(index),
-                _ => None,
-            })
-    };
-    let selects: Vec<&&Instruction> = body
-        .iter()
-        .filter(|inst| inst.class.opcode == Op::Select)
-        .filter(|inst| inst.result_type.and_then(|ty| int_widths.get(&ty)) == Some(&32))
-        .collect();
-    assert_eq!(selects.len(), 1, "the merge is one value-domain select");
-    let arm_indices: Vec<Option<Word>> = selects[0].operands[1..]
-        .iter()
-        .filter_map(|operand| match operand {
-            Operand::IdRef(id) => Some(*id),
-            _ => None,
-        })
-        .map(|id| {
-            body.iter()
-                .find(|inst| inst.result_id == Some(id))
-                .filter(|inst| inst.class.opcode == Op::Load)
-                .and_then(|inst| match inst.operands.first() {
-                    Some(&Operand::IdRef(ptr)) => index_of(ptr),
-                    _ => None,
-                })
-        })
-        .collect();
-    assert!(
-        arm_indices[0].is_some() && arm_indices[0] == arm_indices[1],
-        "both arms load at the same index, saw {arm_indices:?}"
-    );
+    assert!(asm.contains("OpIMul"), "{asm}");
 }
 
 /// The result side of the same alias: `bitcast ptr %sel to ptr` on a pointer MERGE.
@@ -13268,64 +13334,12 @@ entry:
         .flat_map(|block| &block.instructions)
         .collect();
 
-    // The merge survives the alias as a value-domain select between one load per arm, each rooted
-    // in its OWN descriptor variable -- not as a pointer select, which Logical SPIR-V forbids.
-    let pointer_types: HashSet<Word> = module
-        .types_global_values
-        .iter()
-        .filter(|inst| inst.class.opcode == Op::TypePointer)
-        .filter_map(|inst| inst.result_id)
-        .collect();
-    assert!(
-        !body.iter().any(|inst| inst.class.opcode == Op::Select
-            && inst
-                .result_type
-                .is_some_and(|ty| pointer_types.contains(&ty))),
-        "no pointer select survives"
-    );
-    let root_of = |mut id: Word| -> Option<Word> {
-        loop {
-            let def = body.iter().find(|inst| inst.result_id == Some(id));
-            match def {
-                Some(inst)
-                    if matches!(
-                        inst.class.opcode,
-                        Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain
-                    ) =>
-                {
-                    match inst.operands.first() {
-                        Some(&Operand::IdRef(base)) => id = base,
-                        _ => return None,
-                    }
-                }
-                _ => return Some(id),
-            }
-        }
-    };
-    let selects: Vec<&&Instruction> = body
-        .iter()
-        .filter(|inst| inst.class.opcode == Op::Select)
-        .collect();
-    assert_eq!(selects.len(), 1, "the merge is one value-domain select");
-    let arm_roots: Vec<Option<Word>> = selects[0].operands[1..]
-        .iter()
-        .filter_map(|operand| match operand {
-            Operand::IdRef(id) => Some(*id),
-            _ => None,
-        })
-        .map(|id| {
-            body.iter()
-                .find(|inst| inst.result_id == Some(id))
-                .filter(|inst| inst.class.opcode == Op::Load)
-                .and_then(|inst| match inst.operands.first() {
-                    Some(&Operand::IdRef(ptr)) => root_of(ptr),
-                    _ => None,
-                })
-        })
-        .collect();
-    assert!(
-        arm_roots.iter().all(Option::is_some) && arm_roots[0] != arm_roots[1],
-        "each arm loads from its own descriptor root, saw {arm_roots:?}"
+    assert_physical_memory_bytes(&module, 4, 4, true);
+    assert_eq!(
+        body.iter()
+            .filter(|inst| inst.class.opcode == Op::Select)
+            .count(),
+        4
     );
 }
 
@@ -13386,83 +13400,87 @@ exit:
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
 
-    // Result type and operand ids of every defining instruction, keyed by result id, plus the
-    // declaration of every type id (our disassembler prints type OPERANDS as ids, not names).
-    let mut defs: HashMap<String, (String, String, Vec<String>)> = HashMap::new();
-    let mut type_decl: HashMap<String, String> = HashMap::new();
-    for line in asm.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let [result, "=", opcode, rest @ ..] = words.as_slice() else {
-            continue;
-        };
-        if opcode.starts_with("OpType") {
-            type_decl.insert(result.to_string(), format!("{opcode} {}", rest.join(" ")));
-            continue;
-        }
-        let [ty, operands @ ..] = rest else {
-            continue;
-        };
-        let operands = operands
-            .iter()
-            .filter(|word| word.starts_with('%'))
-            .map(|word| word.to_string())
-            .collect();
-        defs.insert(
-            result.to_string(),
-            (opcode.to_string(), ty.to_string(), operands),
-        );
-    }
-    let address_type = type_decl
+    let module = load_bytes(&spv).unwrap();
+    let entry = id_ref_operand(&module.entry_points[0].operands[1]).unwrap();
+    let body = module
+        .functions
         .iter()
-        .find(|(_, decl)| decl.as_str() == "OpTypeInt 64 0")
-        .map(|(id, _)| id.clone())
-        .expect("a 64-bit integer type");
-
-    // The loop-carried address is a 64-bit phi with two incoming values; the entry arm is the
-    // buffer root and the backedge arm is the offset child address.
+        .find(|function| function.def.as_ref().unwrap().result_id == Some(entry))
+        .unwrap();
+    let defs = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction)))
+        .collect::<HashMap<_, _>>();
+    let address_type = module
+        .types_global_values
+        .iter()
+        .find(|instruction| {
+            instruction.class.opcode == Op::TypeInt
+                && instruction.operands == [Operand::LiteralBit32(64), Operand::LiteralBit32(0)]
+        })
+        .unwrap()
+        .result_id
+        .unwrap();
     let backedge = defs
         .values()
-        .find(|(opcode, ty, operands)| {
-            opcode == "OpPhi" && *ty == address_type && operands.len() == 4
+        .filter(|instruction| {
+            instruction.class.opcode == Op::Phi && instruction.result_type == Some(address_type)
         })
-        .map(|(_, _, operands)| operands[2].clone())
-        .expect("a 64-bit loop-carried address phi");
+        .find_map(|instruction| {
+            instruction
+                .operands
+                .chunks_exact(2)
+                .map(|pair| id_ref_operand(&pair[0]).unwrap())
+                .find(|id| {
+                    defs.get(id)
+                        .is_some_and(|source| source.class.opcode == Op::IAdd)
+                })
+        })
+        .expect("entry loop must carry the offset child address");
 
-    // Everything the backedge address is built from must itself be address-typed arithmetic
-    // bottoming out in the 64-bit load of the child address. A 32-bit word, a bool, or a pointer id
-    // reaching this cone is the bug.
     let mut pending = vec![backedge];
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut loaded_address = false;
     while let Some(id) = pending.pop() {
-        if !seen.insert(id.clone()) {
+        if !seen.insert(id) {
             continue;
         }
-        let Some((opcode, ty, operands)) = defs.get(&id) else {
-            continue; // a constant, a type, or a label
+        let Some(instruction) = defs.get(&id) else {
+            continue;
         };
-        let declared = type_decl.get(ty).cloned().unwrap_or_default();
-        assert!(
-            !declared.starts_with("OpTypePointer") && declared != "OpTypeBool",
-            "the loop-carried address cone reached {id} = {opcode} typed {declared}, \
-             which is not an address"
+        assert_eq!(
+            instruction.result_type,
+            Some(address_type),
+            "the loop-carried address cone reached a non-64-bit value: {instruction:?}\n{asm}"
         );
-        if opcode == "OpLoad" {
-            assert_eq!(
-                declared, "OpTypeInt 64 0",
-                "the child address must be loaded 64 bits wide, saw {id} = OpLoad {declared}"
-            );
+        if instruction.class.opcode == Op::Load {
             loaded_address = true;
             continue;
         }
-        if opcode == "OpPhi" {
-            continue;
-        }
-        pending.extend(operands.iter().cloned());
+        let stride = if instruction.class.opcode == Op::Phi {
+            2
+        } else {
+            1
+        };
+        pending.extend(
+            instruction
+                .operands
+                .iter()
+                .step_by(stride)
+                .filter_map(|operand| {
+                    if let Operand::IdRef(id) = operand {
+                        Some(*id)
+                    } else {
+                        None
+                    }
+                }),
+        );
     }
     assert!(
         loaded_address,
-        "the backedge address must derive from a 64-bit load of the child address"
+        "the backedge address must derive from a 64-bit load of the child address\n{asm}"
     );
 }
 
@@ -13519,14 +13537,11 @@ define void @k(i32 addrspace(1)* nocapture readonly "air-buffer-no-alias" %0, i3
     assert_eq!(from_typed, from_opaque);
 
     let asm = disassemble(&from_typed).expect("disassemble");
-    // Both narrow reads are assembled out of the uint the buffer is modelled as: divide the byte
-    // offset by four, load the word, pick the byte or halfword out of it.
-    assert_eq!(asm.matches("OpUDiv").count(), 2, "{asm}");
-    assert_eq!(asm.matches("OpVectorExtractDynamic").count(), 2, "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&from_typed).expect("load spv"), 3, 4, true);
     // The wrong lowering reached the halfword through the base's uint element stride instead.
     assert!(!asm.contains("OpPtrAccessChain"), "{asm}");
     // ... and aliased binding 0 with a second, uchar-typed variable on the same slot.
-    assert_eq!(asm.matches("Binding 0").count(), 1, "{asm}");
+    assert_eq!(asm.matches("Binding 640").count(), 1, "{asm}");
 }
 
 #[test]
@@ -13593,8 +13608,7 @@ entry:
         physical_loads > 0,
         "the read through the constant-space pointer must be an address load"
     );
-    // The tell that it was not one: the folded zero. Every `OpConstantNull` the old lowering left
-    // behind was consumed as the loaded value, so no function may reference one at all here.
+    // A rejected registry access contributes zero only on a guarded load's failure edge.
     let nulls = module
         .types_global_values
         .iter()
@@ -13605,10 +13619,26 @@ entry:
         for inst in function.all_inst_iter() {
             for operand in &inst.operands {
                 if let Operand::IdRef(id) = operand {
-                    assert!(
-                        !nulls.contains(id),
-                        "a null stands in for the value the shader read: {inst:?}"
-                    );
+                    if nulls.contains(id) {
+                        assert_eq!(
+                            inst.class.opcode,
+                            Op::Phi,
+                            "unguarded placeholder: {inst:?}"
+                        );
+                        assert!(
+                            inst.operands.iter().step_by(2).any(|operand| {
+                                let Operand::IdRef(value) = operand else {
+                                    return false;
+                                };
+                                module.all_inst_iter().any(|definition| {
+                                    definition.class.opcode == Op::Load
+                                        && definition.result_id == Some(*value)
+                                        && definition.result_type == inst.result_type
+                                })
+                            }),
+                            "guarded value lost its real load: {inst:?}"
+                        );
+                    }
                 }
             }
         }
@@ -13666,12 +13696,8 @@ declare void @llvm.memcpy.p0.p1.i64(ptr noalias writeonly captures(none), ptr ad
         .all_inst_iter()
         .filter_map(|inst| Some((inst.result_id?, inst.result_type?)))
         .collect::<HashMap<_, _>>();
-    let buffer_class = module
-        .all_inst_iter()
-        .filter(|inst| matches!(inst.class.opcode, Op::Variable | Op::FunctionParameter))
-        .filter_map(|inst| pointer_storage.get(&inst.result_type?).copied())
-        .find(|class| !matches!(class, StorageClass::Private | StorageClass::Function))
-        .expect("the entry declares a descriptor-backed buffer");
+    let buffer_class = StorageClass::PhysicalStorageBuffer;
+    assert_physical_memory_bytes(&module, 13, 12, true);
     let mut buffer_stores = 0;
     let mut local_stores = 0;
     for inst in module
@@ -13691,9 +13717,7 @@ declare void @llvm.memcpy.p0.p1.i64(ptr noalias writeonly captures(none), ptr ad
         }
     }
     // Twelve bytes out of the buffer and into the local, one seed byte over the top of them, then
-    // the same twelve back as three whole words -- four `i8` lanes are assembled into each, because
-    // a subword store into a device buffer is an atomic read-modify-write loop and this copy does
-    // not need one.
+    // the same twelve back as three whole words, with four `i8` lanes assembled into each.
     assert_eq!(
         (buffer_stores, local_stores),
         (3, 13),
@@ -13753,50 +13777,7 @@ declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) noalias writeonly captures(
             .any(|inst| inst.class.opcode == Op::CopyMemory),
         "a whole-object copy has nowhere to land: the destination is a byte cursor"
     );
-    let pointer_storage = module
-        .types_global_values
-        .iter()
-        .filter(|inst| inst.class.opcode == Op::TypePointer)
-        .filter_map(|inst| match inst.operands.first() {
-            Some(Operand::StorageClass(class)) => Some((inst.result_id?, *class)),
-            _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-    let value_types = module
-        .all_inst_iter()
-        .filter_map(|inst| Some((inst.result_id?, inst.result_type?)))
-        .collect::<HashMap<_, _>>();
-    let buffer_class = module
-        .all_inst_iter()
-        .filter(|inst| matches!(inst.class.opcode, Op::Variable | Op::FunctionParameter))
-        .filter_map(|inst| pointer_storage.get(&inst.result_type?).copied())
-        .find(|class| !matches!(class, StorageClass::Private | StorageClass::Function))
-        .expect("the entry declares a descriptor-backed buffer");
-    let store_classes = module
-        .all_inst_iter()
-        .filter(|inst| inst.class.opcode == Op::Store)
-        .filter_map(|inst| match inst.operands.first() {
-            Some(Operand::IdRef(pointer)) => {
-                pointer_storage.get(value_types.get(pointer)?).copied()
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        !store_classes.contains(&StorageClass::Private),
-        "no word of the copy may land in the placeholder that stands in for the cursor"
-    );
-    let buffer_stores = store_classes
-        .iter()
-        .filter(|class| **class == buffer_class)
-        .count();
-    // 48 of the 64 bytes are data: four `<3 x float>` rows, three words each. The remaining four
-    // words are the source layout's inter-member padding, which `llvm.memcpy` of an aggregate
-    // leaves undefined -- and which the shader's own member-by-member stores never write either.
-    assert_eq!(
-        buffer_stores, 12,
-        "every data word of the copy must reach the buffer"
-    );
+    assert_physical_memory_bytes(&module, 1, 48, true);
 }
 
 #[test]
@@ -13851,56 +13832,17 @@ done:
             .any(|inst| inst.class.opcode == Op::FunctionCall),
         "the refused call must be spliced away, not emitted"
     );
-    let pointer_storage = module
-        .types_global_values
-        .iter()
-        .filter(|inst| inst.class.opcode == Op::TypePointer)
-        .filter_map(|inst| match inst.operands.first() {
-            Some(Operand::StorageClass(class)) => Some((inst.result_id?, *class)),
-            _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-    let value_types = module
-        .all_inst_iter()
-        .filter_map(|inst| Some((inst.result_id?, inst.result_type?)))
-        .collect::<HashMap<_, _>>();
-    let store_classes = module
-        .all_inst_iter()
-        .filter(|inst| inst.class.opcode == Op::Store)
-        .filter_map(|inst| match inst.operands.first() {
-            Some(Operand::IdRef(pointer)) => {
-                Some(pointer_storage.get(value_types.get(pointer)?).copied()?)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    // The native emitter names the descriptor class it built the interface with; interface
-    // construction settles on `StorageBuffer` later. Assert against the entry's own buffer
-    // variable so this reads the same fact from either side of that seam.
-    let buffer_class = module
-        .all_inst_iter()
-        .filter(|inst| matches!(inst.class.opcode, Op::Variable | Op::FunctionParameter))
-        .filter_map(|inst| pointer_storage.get(&inst.result_type?).copied())
-        .find(|class| !matches!(class, StorageClass::Private | StorageClass::Function))
-        .expect("the entry declares a descriptor-backed buffer");
-    assert_eq!(
-        store_classes,
-        vec![buffer_class; 4],
-        "every component of the helper's store must reach the buffer, not Private scratch"
-    );
-
-    // The refusal survives for a call the text inliner cannot remove: an externally linked helper
-    // is not a splice candidate, so there is still no representation that reaches the buffer.
+    assert_physical_memory_bytes(&module, 4, 16, true);
+    // A linked helper's definition has external linkage, but its checked cursor must reach the
+    // same buffer without losing length or access permission at that call boundary.
     let external_helper = ll.replace(
         "define internal fastcc void @store_helper",
         "define fastcc void @store_helper",
     );
-    let error = emit_vulkan_spirv(&external_helper)
-        .expect_err("a cursor into an unspliceable helper must not emit a module");
-    assert!(
-        error.contains("byte cursor cannot cross the call"),
-        "refusal must name the cursor, got: {error}"
-    );
+    let spv =
+        emit_vulkan_spirv(&external_helper).expect("a defined helper must keep checked bounds");
+    let module = load_bytes(&spv).expect("load external helper spv");
+    assert_physical_memory_bytes(&module, 4, 16, true);
 
     // The refusal is narrow: the same placeholder handed to a helper that never dereferences it is
     // not a loss, and that module still emits with its own store reaching the buffer.
@@ -13962,11 +13904,1034 @@ no:
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(stores.len(), 4, "the entry's own vector store must survive");
+    assert_eq!(stores.len(), 1, "the entry's own vector store must survive");
+    assert_physical_memory_bytes(&module, 4, 16, true);
     assert!(
         stores.iter().all(|pointer| !value_types
             .get(pointer)
             .is_some_and(|ty| private_pointers.contains(ty))),
         "no store may land in Private scratch when the placeholder is never dereferenced"
     );
+}
+
+// A `<4 x half>` read at offset 0 of a struct whose leading member is `<4 x float>` (the Apple
+// uniform union whose second arm is not in the type) reads the LOW eight bytes: lanes 0..2 of the
+// float vector, bitcast. Previously refused as "non-bitcastable pointee Struct".
+#[test]
+fn a_narrower_vector_load_reads_the_low_lanes_of_the_leading_vector() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%struct.Wide = type { <4 x float>, [16 x i8] }
+
+define void @low_half4(<4 x float> %f) {
+entry:
+  %s = alloca %struct.Wide, align 16
+  %fp = getelementptr inbounds %struct.Wide, ptr %s, i64 0, i32 0
+  store <4 x float> %f, ptr %fp, align 16
+  %h = load <4 x half>, ptr %s, align 16
+  %e = extractelement <4 x half> %h, i32 3
+  ret void
+}
+"#;
+    let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
+    assert!(asm.contains("OpVectorShuffle"), "{asm}");
+    assert!(asm.contains("OpBitcast"), "{asm}");
+    assert!(!asm.contains("non-bitcastable pointee"), "{asm}");
+}
+
+// A by-value `[N x <4 x float>]` read from a byte-typed constant buffer (the Core Image
+// `transform.coerce` shape): the raw load walks the array at the LLVM allocation stride (a
+// `<3 x float>` element is 16 bytes), loading every lane from its own byte offset. Previously
+// refused as "raw scalar load of Array(Vector(Float, 4), 4) is not covered yet".
+#[test]
+fn a_raw_aggregate_array_of_vectors_load_is_built_element_wise() {
+    let ll = r#"
+source_filename = "case.metal"
+
+define void @k(ptr addrspace(2) readonly %cb, ptr addrspace(1) %out) {
+entry:
+  %p = getelementptr i8, ptr addrspace(2) %cb, i64 16
+  %m = load [4 x <4 x float>], ptr addrspace(2) %p, align 16
+  %p3 = getelementptr i8, ptr addrspace(2) %cb, i64 112
+  %n = load [3 x <3 x float>], ptr addrspace(2) %p3, align 16
+  %last = extractvalue [4 x <4 x float>] %m, 3
+  %col2 = extractvalue [3 x <3 x float>] %n, 2
+  %s = extractelement <3 x float> %col2, i32 0
+  %v = insertelement <4 x float> %last, float %s, i32 0
+  store <4 x float> %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"cb"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_raw_array_of_vectors_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    // 4 + 3 elements, each rebuilt with one OpCompositeConstruct per vector (lanes) and per array.
+    assert!(
+        asm.matches("OpCompositeConstruct").count() >= 7 + 2,
+        "{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A helper that only stores a byte-offset raw buffer pointer into an aggregate and returns it
+/// (the Core Image `_ci_sampler_builder` shape), whose consumer extracts the field and reads
+/// through typed GEPs, must keep the pointer's byte cursor across both inline hops. The entry's own
+/// raw reads (bytes 16 and 144) are what make the consumer's typed parameter use look non-raw.
+fn raw_pointer_through_aggregate_helper_ll(byte_offset: u32) -> String {
+    format!(
+        r#"
+target triple = "spirv-unknown-vulkan1.2"
+%tex = type {{ ptr addrspace(1) }}
+%smp = type {{ ptr addrspace(2) }}
+%S = type {{ %tex, %smp, ptr addrspace(2), <2 x float> }}
+%mat = type {{ [2 x <4 x float>] }}
+define void @k(ptr addrspace(2) %buffer0, ptr addrspace(1) %out) {{
+entry:
+  %o16 = getelementptr inbounds i8, ptr addrspace(2) %buffer0, i64 16
+  %l16 = load <4 x float>, ptr addrspace(2) %o16, align 16
+  %o144 = getelementptr i8, ptr addrspace(2) %buffer0, i64 144
+  %l144 = load float, ptr addrspace(2) %o144, align 4
+  %cursor = getelementptr i8, ptr addrspace(2) %buffer0, i64 {byte_offset}
+  %alias = bitcast ptr addrspace(2) %cursor to ptr addrspace(2)
+  %built = call fastcc %S @build(ptr addrspace(1) %out, ptr addrspace(2) %buffer0, ptr addrspace(2) %alias, <2 x float> zeroinitializer)
+  %f0 = extractvalue %S %built, 0
+  %f1 = extractvalue %S %built, 1
+  %f2 = extractvalue %S %built, 2
+  %f3 = extractvalue %S %built, 3
+  %v = call fastcc <4 x float> @consume(%tex %f0, %smp %f1, ptr addrspace(2) %f2, <2 x float> %f3)
+  %first0 = extractelement <4 x float> %v, i64 0
+  %e = extractelement <4 x float> %l16, i64 1
+  %fs = fadd float %first0, %e
+  %first = fadd float %fs, %l144
+  store float %first, ptr addrspace(1) %out, align 4
+  ret void
+}}
+define internal fastcc %S @build(ptr addrspace(1) %a, ptr addrspace(2) %b, ptr addrspace(2) %p, <2 x float> %c) {{
+entry:
+  %i0 = insertvalue %S poison, ptr addrspace(1) %a, 0, 0
+  %i1 = insertvalue %S %i0, ptr addrspace(2) %b, 1, 0
+  %i2 = insertvalue %S %i1, ptr addrspace(2) %p, 2
+  %i3 = insertvalue %S %i2, <2 x float> %c, 3
+  ret %S %i3
+}}
+define internal fastcc <4 x float> @consume(%tex %t, %smp %s, ptr addrspace(2) %p, <2 x float> %c) {{
+entry:
+  %c0 = getelementptr inbounds %mat, ptr addrspace(2) %p, i64 0, i32 0, i64 0
+  %v0 = load <4 x float>, ptr addrspace(2) %c0, align 16
+  %c1 = getelementptr inbounds %mat, ptr addrspace(2) %p, i64 0, i32 0, i64 1
+  %v1 = load <4 x float>, ptr addrspace(2) %c1, align 16
+  %v = fadd <4 x float> %v0, %v1
+  ret <4 x float> %v
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"buffer0"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}}
+"#
+    )
+}
+
+fn raw_pointer_through_aggregate_helper_words(byte_offset: u32) -> Vec<String> {
+    let ll = raw_pointer_through_aggregate_helper_ll(byte_offset);
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_raw_ptr_aggregate_helper_{}_{byte_offset}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(!asm.contains(" Private"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    // Each constant word index of every `uint` storage-buffer access chain, in program order.
+    let words = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let uint_ty = asm
+        .lines()
+        .map(words)
+        .find(|w| {
+            w.get(2).is_some_and(|op| op == "OpTypeInt")
+                && w.get(3..) == Some(&["32".into(), "0".into()][..])
+        })
+        .map(|w| w[0].clone())
+        .expect("uint type");
+    let uint_ptrs = asm
+        .lines()
+        .map(words)
+        .filter(|w| {
+            w.get(2).is_some_and(|op| op == "OpTypePointer")
+                && w.get(3).is_some_and(|sc| sc == "StorageBuffer")
+                && w.get(4) == Some(&uint_ty)
+        })
+        .map(|w| w[0].clone())
+        .collect::<Vec<_>>();
+    let constants = asm
+        .lines()
+        .map(words)
+        .filter(|w| w.get(2).is_some_and(|op| op == "OpConstant") && w.get(3) == Some(&uint_ty))
+        .map(|w| (w[0].clone(), w[4].clone()))
+        .collect::<HashMap<_, _>>();
+    asm.lines()
+        .map(words)
+        .filter(|w| {
+            w.get(2).is_some_and(|op| op.ends_with("AccessChain")) && uint_ptrs.contains(&w[3])
+        })
+        .filter_map(|w| constants.get(w.last()?).cloned())
+        .collect()
+}
+
+#[test]
+fn native_raw_pointer_offset_survives_aggregate_helper_round_trip() {
+    // 80 bytes = word 20: the two float4 columns read through the typed `%mat` GEPs are
+    // words 20..=23 and 24..=27 (after the entry's own reads of words 4..=7 and 36).
+    assert_eq!(
+        raw_pointer_through_aggregate_helper_words(80),
+        ["4", "5", "6", "7", "36", "20", "21", "22", "23", "24", "25", "26", "27"]
+    );
+    // A different non-zero cursor must move the reads with it (not a fixed 80).
+    assert_eq!(
+        raw_pointer_through_aggregate_helper_words(208),
+        ["4", "5", "6", "7", "36", "52", "53", "54", "55", "56", "57", "58", "59"]
+    );
+}
+
+/// How the call site in [`raw_call_offset_ll`] derives the byte cursor it hands to the helper.
+#[derive(Clone, Copy)]
+enum RawCallCursor {
+    /// `getelementptr i8, %buffer0, N` (N constant).
+    Const(u32),
+    /// `getelementptr i8, %buffer0, %w` with `%w` loaded from the buffer at run time.
+    Dynamic,
+}
+
+/// A kernel that hands a byte-offset constant-space pointer to a multi-block (LOOP) helper which
+/// reads the second column of a typed `%mat` through it. `helper_first` places the helper BEFORE the
+/// kernel in module order (the Core Image shape); `via_builder` routes the pointer through a
+/// single-block aggregate builder first, instead of passing it directly.
+fn raw_call_offset_ll(cursor: RawCallCursor, helper_first: bool, via_builder: bool) -> String {
+    let cursor_def = match cursor {
+        RawCallCursor::Const(n) => format!("  %cursor = getelementptr i8, ptr addrspace(2) %buffer0, i64 {n}"),
+        RawCallCursor::Dynamic => "  %w = load i32, ptr addrspace(2) %o148, align 4\n  %wi = zext i32 %w to i64\n  %cursor = getelementptr i8, ptr addrspace(2) %buffer0, i64 %wi".to_string(),
+    };
+    let call = if via_builder {
+        r#"  %built = call fastcc %S @build(ptr addrspace(1) %out, ptr addrspace(2) %buffer0, ptr addrspace(2) %alias, <2 x float> zeroinitializer)
+  %f0 = extractvalue %S %built, 0
+  %f1 = extractvalue %S %built, 1
+  %f2 = extractvalue %S %built, 2
+  %f3 = extractvalue %S %built, 3
+  %v = call fastcc <4 x float> @consume(%tex %f0, %smp %f1, ptr addrspace(2) %f2, <2 x float> %f3)"#
+    } else {
+        "  %v = call fastcc <4 x float> @consume(%tex zeroinitializer, %smp zeroinitializer, ptr addrspace(2) %alias, <2 x float> zeroinitializer)"
+    };
+    let kernel = format!(
+        r#"define void @k(ptr addrspace(2) %buffer0, ptr addrspace(1) %out) {{
+entry:
+  %o144 = getelementptr i8, ptr addrspace(2) %buffer0, i64 144
+  %l144 = load float, ptr addrspace(2) %o144, align 4
+  %o148 = getelementptr i8, ptr addrspace(2) %buffer0, i64 148
+{cursor_def}
+  %alias = bitcast ptr addrspace(2) %cursor to ptr addrspace(2)
+{call}
+  %first0 = extractelement <4 x float> %v, i64 0
+  %first = fadd float %first0, %l144
+  store float %first, ptr addrspace(1) %out, align 4
+  ret void
+}}
+"#
+    );
+    let helpers = r#"define internal fastcc %S @build(ptr addrspace(1) %a, ptr addrspace(2) %b, ptr addrspace(2) %p, <2 x float> %c) {
+entry:
+  %i0 = insertvalue %S poison, ptr addrspace(1) %a, 0, 0
+  %i1 = insertvalue %S %i0, ptr addrspace(2) %b, 1, 0
+  %i2 = insertvalue %S %i1, ptr addrspace(2) %p, 2
+  %i3 = insertvalue %S %i2, <2 x float> %c, 3
+  ret %S %i3
+}
+define internal fastcc <4 x float> @consume(%tex %t, %smp %s, ptr addrspace(2) %p, <2 x float> %c) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %n, %loop ]
+  %acc = phi <4 x float> [ zeroinitializer, %entry ], [ %v, %loop ]
+  %c1 = getelementptr inbounds %mat, ptr addrspace(2) %p, i64 0, i32 0, i64 1
+  %v1 = load <4 x float>, ptr addrspace(2) %c1, align 16
+  %v = fadd <4 x float> %acc, %v1
+  %n = add i32 %i, 1
+  %done = icmp eq i32 %n, 4
+  br i1 %done, label %exit, label %loop
+exit:
+  ret <4 x float> %v
+}
+"#;
+    let (first, second) = if helper_first {
+        (helpers.to_string(), kernel)
+    } else {
+        (kernel, helpers.to_string())
+    };
+    format!(
+        r#"
+target triple = "spirv-unknown-vulkan1.2"
+%tex = type {{ ptr addrspace(1) }}
+%smp = type {{ ptr addrspace(2) }}
+%S = type {{ %tex, %smp, ptr addrspace(2), <2 x float> }}
+%mat = type {{ [2 x <4 x float>] }}
+{first}
+{second}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"buffer0"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}}
+"#
+    )
+}
+
+/// Translate `ll` and return every constant word index of every `uint` storage-buffer access
+/// chain in program order, or the translation error.
+fn raw_call_offset_words(ll: &str, tag: &str) -> Result<Vec<String>, String> {
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_raw_call_offset_{}_{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let result = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let spv = result.map_err(|e| e.to_string())?;
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(!asm.contains(" Private"), "{asm}");
+    let words = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let uint_ty = asm
+        .lines()
+        .map(words)
+        .find(|w| {
+            w.get(2).is_some_and(|op| op == "OpTypeInt")
+                && w.get(3..) == Some(&["32".into(), "0".into()][..])
+        })
+        .map(|w| w[0].clone())
+        .expect("uint type");
+    let uint_ptrs = asm
+        .lines()
+        .map(words)
+        .filter(|w| {
+            w.get(2).is_some_and(|op| op == "OpTypePointer")
+                && w.get(3).is_some_and(|sc| sc == "StorageBuffer")
+                && w.get(4) == Some(&uint_ty)
+        })
+        .map(|w| w[0].clone())
+        .collect::<Vec<_>>();
+    let constants = asm
+        .lines()
+        .map(words)
+        .filter(|w| w.get(2).is_some_and(|op| op == "OpConstant") && w.get(3) == Some(&uint_ty))
+        .map(|w| (w[0].clone(), w[4].clone()))
+        .collect::<HashMap<_, _>>();
+    Ok(asm
+        .lines()
+        .map(words)
+        .filter(|w| {
+            w.get(2).is_some_and(|op| op.ends_with("AccessChain")) && uint_ptrs.contains(&w[3])
+        })
+        .filter_map(|w| constants.get(w.last()?).cloned())
+        .collect())
+}
+
+fn expect_raw_call_offset_words(cursor_bytes: u32, helper_first: bool, via_builder: bool) {
+    let ll = raw_call_offset_ll(
+        RawCallCursor::Const(cursor_bytes),
+        helper_first,
+        via_builder,
+    );
+    let tag = format!("c{cursor_bytes}_{helper_first}_{via_builder}");
+    let first_col = cursor_bytes / 4 + 4;
+    let want = ["36"]
+        .into_iter()
+        .map(str::to_string)
+        .chain((first_col..first_col + 4).map(|w| w.to_string()))
+        .collect::<Vec<_>>();
+    match raw_call_offset_words(&ll, &tag) {
+        Ok(words) => assert_eq!(
+            words, want,
+            "cursor {cursor_bytes} helper_first {helper_first} builder {via_builder}"
+        ),
+        Err(e) => {
+            panic!("cursor {cursor_bytes} helper_first {helper_first} builder {via_builder}: {e}")
+        }
+    }
+}
+
+#[test]
+fn native_raw_call_offset_reaches_loop_helper_defined_before_kernel() {
+    // 112 bytes + the second column (16 bytes) = words 32..=35; the helper's own typed offset 16
+    // must never collapse to the bare buffer's words 4..=7.
+    expect_raw_call_offset_words(112, true, true);
+}
+
+#[test]
+fn native_raw_call_offset_reaches_loop_helper_defined_after_kernel() {
+    expect_raw_call_offset_words(112, false, true);
+}
+
+#[test]
+fn native_raw_call_offset_reaches_loop_helper_passed_directly() {
+    expect_raw_call_offset_words(112, true, false);
+    expect_raw_call_offset_words(112, false, false);
+}
+
+#[test]
+fn native_raw_call_offset_80_reaches_loop_helper() {
+    expect_raw_call_offset_words(80, true, true);
+    expect_raw_call_offset_words(80, true, false);
+}
+
+#[test]
+fn native_raw_call_offset_is_delivered_or_refused_never_dropped() {
+    // A dynamic cursor, or any cursor the callee cannot receive, must either reach the helper's
+    // reads (a run-time-dependent access chain, never constant words 4..=7 of the bare buffer) or
+    // fail translation. It must never silently address the bare root.
+    for helper_first in [true, false] {
+        for via_builder in [true, false] {
+            let ll = raw_call_offset_ll(RawCallCursor::Dynamic, helper_first, via_builder);
+            let tag = format!("dyn_{helper_first}_{via_builder}");
+            if let Ok(words) = raw_call_offset_words(&ll, &tag) {
+                assert!(
+                    !["4", "5", "6", "7"].iter().all(|w| words.iter().any(|x| x == w)),
+                    "dynamic cursor dropped (helper_first {helper_first}, builder {via_builder}): {words:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_bda_forward_pointer_select_does_not_poison_loop_exit_phi() {
+    // Regression for RenderBox cubic-path binary search: a BDA pointer `select` inside a loop
+    // body feeds BOTH the loop-header phi (from the latch) and the loop-exit phi (from the
+    // exit edge). The forward edge materialization for the loop header must not record its
+    // latch-local OpSelect ID into `bda_direct_addresses`, or the loop-exit phi reads the
+    // non-dominating latch value (dropping the final binary-search iteration's update).
+    let ll = r#"
+define void @k(ptr addrspace(1) %segs, ptr addrspace(1) %out, ptr addrspace(2) %params) {
+entry:
+  %target = load i32, ptr addrspace(2) %params, align 4
+  %count = load i32, ptr addrspace(1) %segs, align 4
+  %start = getelementptr inbounds i8, ptr addrspace(1) %segs, i64 32
+  %has_loop = icmp sgt i32 %count, 1
+  br i1 %has_loop, label %loop, label %exit
+
+loop:
+  %cur = phi ptr addrspace(1) [ %start, %entry ], [ %next, %latch ]
+  %n = phi i32 [ %count, %entry ], [ %next_n, %latch ]
+  %half = lshr i32 %n, 1
+  %half64 = zext i32 %half to i64
+  %off = mul i64 %half64, 32
+  %mid = getelementptr inbounds i8, ptr addrspace(1) %cur, i64 %off
+  %key = load i32, ptr addrspace(1) %mid, align 4
+  %go_left = icmp sgt i32 %key, %target
+  %rem = sub i32 %n, %half
+  %next_n = select i1 %go_left, i32 %half, i32 %rem
+  %next = select i1 %go_left, ptr addrspace(1) %cur, ptr addrspace(1) %mid
+  %more = icmp sgt i32 %next_n, 1
+  br i1 %more, label %latch, label %exit_edge
+
+latch:
+  br label %loop
+
+exit_edge:
+  br label %exit
+
+exit:
+  %final = phi ptr addrspace(1) [ %start, %entry ], [ %next, %exit_edge ]
+  %val_ptr = getelementptr inbounds i8, ptr addrspace(1) %final, i64 8
+  %val = load float, ptr addrspace(1) %val_ptr, align 4
+  store float %val, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Seg", !"air.arg_name", !"segs"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"params"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_bda_fwd_select_loop_exit_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_bda_probe(ll, Stage::Kernel, &tmp).expect("BDA translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    // The loop must structure cleanly without falling back to the flat relooper switch due to a
+    // non-dominating edge-local OpSelect ID, and the exit phi must reference the loop-body select
+    // rather than an edge-local copy emitted only on the latch.
+    assert!(
+        !asm.contains("OpSwitch"),
+        "expected structured loop (no dominance-broken fallback to relooper switch):\n{asm}"
+    );
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn large_buffer_spliced_helper_stores_opaque_texture_in_local_struct() {
+    let entry_template = r#"
+%"struct.RB::Layer" = type { ptr addrspace(1), [2 x <2 x float>] }
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601020489, i64 0], align 8
+
+define <4 x half> @frag(<2 x float> %coord, ptr addrspace(2) noundef %globals, ptr addrspace(1) %fill_tex) {
+entry:
+  %p = getelementptr inbounds float, ptr addrspace(2) %globals, i64 2
+  %res = call <4 x half> @helper(<2 x float> %coord, ptr addrspace(2) %p, ptr addrspace(1) %fill_tex)
+  ret <4 x half> %res
+}
+
+define <4 x half> @helper(<2 x float> %p, ptr addrspace(2) %params, ptr addrspace(1) %tex) {
+entry:
+  %layer = alloca %"struct.RB::Layer", align 8
+  %tex_slot = getelementptr inbounds %"struct.RB::Layer", ptr %layer, i64 0, i32 0
+  store ptr addrspace(1) %tex, ptr %tex_slot, align 8
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %loop ]
+  %idx = zext i32 %i to i64
+  %src = getelementptr inbounds float, ptr addrspace(2) %params, i64 %idx
+  %val = load float, ptr addrspace(2) %src, align 4
+  %uv = insertelement <2 x float> poison, float %val, i64 0
+  %uv2 = shufflevector <2 x float> %uv, <2 x float> poison, <2 x i32> zeroinitializer
+  %dst = getelementptr inbounds %"struct.RB::Layer", ptr %layer, i64 0, i32 1, i64 %idx
+  store <2 x float> %uv2, ptr %dst, align 8
+  %next_i = add nuw nsw i32 %i, 1
+  %done = icmp eq i32 %next_i, 2
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %uv_load_ptr = getelementptr inbounds %"struct.RB::Layer", ptr %layer, i64 0, i32 1, i64 0
+  %uv_final = load <2 x float>, ptr %uv_load_ptr, align 8
+  %sample_tex = __SAMPLE_TEX_EXPR__
+  %sampled = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1) %sample_tex, ptr addrspace(2) @__air_sampler_state, <2 x float> %uv_final, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %color = extractvalue { <4 x half>, i8 } %sampled, 0
+  ret <4 x half> %color
+}
+
+declare { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!1}
+!0 = !{ptr @frag, !2, !3}
+!1 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+!2 = !{!4}
+!3 = !{!5, !6, !7}
+!4 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"half4"}
+!5 = !{i32 0, !"air.fragment_input", !"generated(coord)", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float2"}
+!6 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Globals", !"air.arg_name", !"globals"}
+!7 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<half, sample>", !"air.arg_name", !"fill_tex"}
+"#;
+    let direct_ll = entry_template.replace(
+        "%sample_tex = __SAMPLE_TEX_EXPR__",
+        "%sample_tex = bitcast ptr addrspace(1) %tex to ptr addrspace(1)",
+    );
+    let reload_ll = entry_template.replace(
+        "%sample_tex = __SAMPLE_TEX_EXPR__",
+        "%sample_tex = load ptr addrspace(1), ptr %tex_slot, align 8",
+    );
+    for (label, ll) in [("direct", direct_ll), ("reload", reload_ll)] {
+        let (spv, reflection) = crate::translate_sanitized_native_reflected_unvalidated(
+            &ll,
+            Stage::Fragment,
+            std::path::Path::new(""),
+            crate::passes::TransformOptions::default(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{label} sample path should translate cleanly: {e}"));
+        let module = load_bytes(&spv).expect("valid SPIR-V bytes");
+        assert!(!module.functions.is_empty(), "{label}: missing function");
+        let has_texture_binding = reflection.bindings.iter().any(|b| {
+            b.kind == crate::reflect::ResourceKind::Texture && b.metal_index == 0
+        });
+        assert!(
+            has_texture_binding,
+            "{label}: expected texture(0) in reflection bindings: {:?}",
+            reflection.bindings
+        );
+    }
+}
+
+#[test]
+fn native_metal3_atomic_float_all_ops_lower_cleanly() {
+    // Part A: native FloatPtr path (add, sub, load, store, xchg)
+    let ll_native = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k_f32_native(ptr addrspace(1) %buf, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %slot = getelementptr inbounds float, ptr addrspace(1) %buf, i64 %idx
+  %a = call float @air.atomic.global.add.f32(ptr addrspace(1) %slot, float 1.5, i32 0, i32 2, i1 false)
+  %s = call float @air.atomic.global.sub.f32(ptr addrspace(1) %slot, float 0.5, i32 0, i32 2, i1 false)
+  %l = call float @air.atomic.global.load.f32(ptr addrspace(1) %slot, i32 0, i32 2, i1 false)
+  %sum = fadd float %a, %s
+  %x = call float @air.atomic.global.xchg.f32(ptr addrspace(1) %slot, float %sum, i32 0, i32 2, i1 false)
+  %final = fadd float %x, %l
+  call void @air.atomic.global.store.f32(ptr addrspace(1) %slot, float %final, i32 0, i32 2, i1 false)
+  ret void
+}
+declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
+declare float @air.atomic.global.sub.f32(ptr addrspace(1), float, i32, i32, i1)
+declare float @air.atomic.global.load.f32(ptr addrspace(1), i32, i32, i1)
+declare float @air.atomic.global.xchg.f32(ptr addrspace(1), float, i32, i32, i1)
+declare void @air.atomic.global.store.f32(ptr addrspace(1), float, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k_f32_native, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let (spv_native, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll_native,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("native atomic<float> should translate");
+    let asm_native = disassemble(&spv_native).expect("disassemble native f32");
+    assert!(asm_native.contains("OpCapability AtomicFloat32AddEXT"), "{asm_native}");
+    assert!(
+        asm_native.contains("OpExtension \"SPV_EXT_shader_atomic_float_add\""),
+        "{asm_native}"
+    );
+    assert!(asm_native.contains("OpAtomicFAddEXT"), "{asm_native}");
+    assert!(asm_native.contains("OpAtomicLoad"), "{asm_native}");
+    assert!(asm_native.contains("OpAtomicExchange"), "{asm_native}");
+    assert!(asm_native.contains("OpAtomicStore"), "{asm_native}");
+
+    // Part B: CAS path (min, max, cmpxchg.weak + add/sub sharing the same buffer + Workgroup global)
+    let ll_cas = r#"
+target triple = "spirv-unknown-vulkan1.2"
+@tg_f = internal addrspace(3) global float undef, align 4
+define void @k_f32_cas(ptr addrspace(1) %buf, i32 %tid) {
+entry:
+  %exp = alloca float, align 4
+  store float 2.0, ptr %exp, align 4
+  %idx = zext i32 %tid to i64
+  %slot = getelementptr inbounds float, ptr addrspace(1) %buf, i64 %idx
+  %mn = call float @air.atomic.global.min.f.f32(ptr addrspace(1) %slot, float 3.0, i32 0, i32 2, i1 false)
+  %mx = call float @air.atomic.global.max.f.f32(ptr addrspace(1) %slot, float %mn, i32 0, i32 2, i1 false)
+  %ok = call i1 @air.atomic.global.cmpxchg.weak.f32(ptr addrspace(1) %slot, ptr %exp, float %mx, i32 0, i32 0, i32 2, i1 false)
+  %lmn = call float @air.atomic.local.min.f.f32(ptr addrspace(3) @tg_f, float %mx, i32 0, i32 1, i1 false)
+  %add = call float @air.atomic.global.add.f32(ptr addrspace(1) %slot, float %lmn, i32 0, i32 2, i1 false)
+  %sel = select i1 %ok, float %add, float %lmn
+  call void @air.atomic.global.store.f32(ptr addrspace(1) %slot, float %sel, i32 0, i32 2, i1 false)
+  ret void
+}
+declare float @air.atomic.global.min.f.f32(ptr addrspace(1), float, i32, i32, i1)
+declare float @air.atomic.global.max.f.f32(ptr addrspace(1), float, i32, i32, i1)
+declare i1 @air.atomic.global.cmpxchg.weak.f32(ptr addrspace(1), ptr, float, i32, i32, i32, i1)
+declare float @air.atomic.local.min.f.f32(ptr addrspace(3), float, i32, i32, i1)
+declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
+declare void @air.atomic.global.store.f32(ptr addrspace(1), float, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k_f32_cas, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let (spv_cas, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll_cas,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("CAS atomic<float> should translate");
+    let asm_cas = disassemble(&spv_cas).expect("disassemble cas f32");
+    assert!(asm_cas.contains("OpLoopMerge"), "{asm_cas}");
+    assert!(asm_cas.contains("OpAtomicCompareExchange"), "{asm_cas}");
+    assert!(asm_cas.contains("NMin"), "{asm_cas}");
+    assert!(asm_cas.contains("NMax"), "{asm_cas}");
+    assert!(!asm_cas.contains("AtomicFloat32MinMaxEXT"), "{asm_cas}");
+}
+
+#[test]
+fn native_metal3_atomic_i64_all_ops_lower_cleanly() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+@tg64 = internal addrspace(3) global i64 undef, align 8
+define void @k_i64(ptr addrspace(1) %buf, i32 %tid) {
+entry:
+  %exp = alloca i64, align 8
+  store i64 7, ptr %exp, align 8
+  %idx = zext i32 %tid to i64
+  %slot = getelementptr inbounds i64, ptr addrspace(1) %buf, i64 %idx
+  %a = call i64 @air.atomic.global.add.s.i64(ptr addrspace(1) %slot, i64 5, i32 0, i32 2, i1 false)
+  %s = call i64 @air.atomic.global.sub.u.i64(ptr addrspace(1) %slot, i64 1, i32 0, i32 2, i1 false)
+  %mn = call i64 @air.atomic.global.min.s.i64(ptr addrspace(1) %slot, i64 %a, i32 0, i32 2, i1 false)
+  %mx = call i64 @air.atomic.global.max.u.i64(ptr addrspace(1) %slot, i64 %s, i32 0, i32 2, i1 false)
+  %an = call i64 @air.atomic.global.and.u.i64(ptr addrspace(1) %slot, i64 %mn, i32 0, i32 2, i1 false)
+  %or = call i64 @air.atomic.global.or.u.i64(ptr addrspace(1) %slot, i64 %mx, i32 0, i32 2, i1 false)
+  %xr = call i64 @air.atomic.global.xor.u.i64(ptr addrspace(1) %slot, i64 %an, i32 0, i32 2, i1 false)
+  %xg = call i64 @air.atomic.global.xchg.i64(ptr addrspace(1) %slot, i64 %or, i32 0, i32 2, i1 false)
+  %ld = call i64 @air.atomic.global.load.i64(ptr addrspace(1) %slot, i32 0, i32 2, i1 false)
+  %ok = call i1 @air.atomic.global.cmpxchg.weak.i64(ptr addrspace(1) %slot, ptr %exp, i64 %xr, i32 0, i32 0, i32 2, i1 false)
+  %tg = call i64 @air.atomic.local.add.u.i64(ptr addrspace(3) @tg64, i64 %xg, i32 0, i32 1, i1 false)
+  %out = select i1 %ok, i64 %tg, i64 %ld
+  call void @air.atomic.global.store.i64(ptr addrspace(1) %slot, i64 %out, i32 0, i32 2, i1 false)
+  ret void
+}
+declare i64 @air.atomic.global.add.s.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.sub.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.min.s.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.max.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.and.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.or.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.xor.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.xchg.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare i64 @air.atomic.global.load.i64(ptr addrspace(1), i32, i32, i1)
+declare i1 @air.atomic.global.cmpxchg.weak.i64(ptr addrspace(1), ptr, i64, i32, i32, i32, i1)
+declare i64 @air.atomic.local.add.u.i64(ptr addrspace(3), i64, i32, i32, i1)
+declare void @air.atomic.global.store.i64(ptr addrspace(1), i64, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k_i64, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("atomic<int64_t> should translate");
+    let asm = disassemble(&spv).expect("disassemble i64 atomics");
+    assert!(asm.contains("OpCapability Int64"), "{asm}");
+    assert!(asm.contains("OpCapability Int64Atomics"), "{asm}");
+    for op in [
+        "OpAtomicIAdd",
+        "OpAtomicISub",
+        "OpAtomicSMin",
+        "OpAtomicUMax",
+        "OpAtomicAnd",
+        "OpAtomicOr",
+        "OpAtomicXor",
+        "OpAtomicExchange",
+        "OpAtomicLoad",
+        "OpAtomicStore",
+        "OpAtomicCompareExchange",
+    ] {
+        assert!(asm.contains(op), "missing {op} in:\n{asm}");
+    }
+}
+
+#[test]
+fn native_metal3_bfloat_conversions_fma_and_math_lower_cleanly() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k_bf16(ptr addrspace(1) %in_b, ptr addrspace(1) %out_u, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %p = getelementptr inbounds <4 x bfloat>, ptr addrspace(1) %in_b, i64 %idx
+  %v = load <4 x bfloat>, ptr addrspace(1) %p, align 8
+  %fma = call <4 x bfloat> @llvm.fmuladd.v4bf16(<4 x bfloat> %v, <4 x bfloat> %v, <4 x bfloat> %v)
+  %s0 = extractelement <4 x bfloat> %fma, i32 0
+  %h = fpext bfloat %s0 to half
+  %b_back = fptrunc half %h to bfloat
+  %e = call bfloat @air.exp.bf16(bfloat %b_back)
+  %sat = call bfloat @air.saturate.bf16(bfloat %e)
+  %from_i = sitofp i32 %tid to bfloat
+  %sum = fadd bfloat %sat, %from_i
+  %as_u = fptoui bfloat %sum to i32
+  %op = getelementptr inbounds i32, ptr addrspace(1) %out_u, i64 %idx
+  store i32 %as_u, ptr addrspace(1) %op, align 4
+  ret void
+}
+declare <4 x bfloat> @llvm.fmuladd.v4bf16(<4 x bfloat>, <4 x bfloat>, <4 x bfloat>)
+declare bfloat @air.exp.bf16(bfloat)
+declare bfloat @air.saturate.bf16(bfloat)
+!air.kernel = !{!0}
+!0 = !{ptr @k_bf16, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"bfloat4", !"air.arg_name", !"in_b"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out_u"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("bfloat math/fma/conversions should translate");
+    let asm = disassemble(&spv).expect("disassemble bf16");
+    assert!(!asm.contains("air.exp.bf16"), "{asm}");
+    assert!(!asm.contains("air.saturate.bf16"), "{asm}");
+    assert!(!asm.contains("llvm.fmuladd"), "{asm}");
+    assert!(asm.contains("Fma"), "{asm}");
+    assert!(asm.contains("Exp"), "{asm}");
+    assert!(asm.contains("NClamp"), "{asm}");
+    assert!(asm.contains("OpConvertSToF"), "{asm}");
+    assert!(asm.contains("OpConvertFToU"), "{asm}");
+    assert!(asm.contains("OpFConvert"), "{asm}");
+}
+
+#[test]
+fn native_metal3_texture_atomics_and_shuffle_fill_lower_cleanly() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%struct._texture_2d_t = type opaque
+%struct._texture_2d_array_t = type opaque
+define void @k_tex_atom(ptr addrspace(1) %tex2d, ptr addrspace(1) %texarr, ptr addrspace(1) %out, <2 x i32> %gid) {
+entry:
+  %exp = alloca <4 x i32>, align 16
+  store <4 x i32> <i32 10, i32 0, i32 0, i32 0>, ptr %exp, align 16
+  %a = call <4 x i32> @air.atomic_fetch_add_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1) %tex2d, <2 x i32> %gid, <2 x i32> zeroinitializer, <4 x i32> <i32 1, i32 0, i32 0, i32 0>, i32 0, i32 0)
+  %m = call <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.i32.s.v4i32(ptr addrspace(1) %texarr, <2 x i32> %gid, i32 0, <2 x i32> zeroinitializer, <4 x i32> <i32 -5, i32 0, i32 0, i32 0>, i32 0, i32 0)
+  %l = call <4 x i32> @air.atomic_load_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1) %tex2d, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %ok = call i1 @air.atomic_compare_exchange_weak_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1) %tex2d, <2 x i32> %gid, <2 x i32> zeroinitializer, ptr %exp, <4 x i32> %a, i32 0, i32 0, i32 0)
+  call void @air.atomic_store_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1) %tex2d, <2 x i32> %gid, <2 x i32> zeroinitializer, <4 x i32> %l, i32 0, i32 0)
+  %a0 = extractelement <4 x i32> %a, i32 0
+  %m0 = extractelement <4 x i32> %m, i32 0
+  %up = call i32 @air.simd_shuffle_and_fill_up.i32(i32 %a0, i32 %m0, i16 1)
+  %dn = call i32 @air.simd_shuffle_and_fill_down.i32(i32 %up, i32 %m0, i16 1)
+  %res = select i1 %ok, i32 %dn, i32 %up
+  store i32 %res, ptr addrspace(1) %out, align 4
+  ret void
+}
+declare <4 x i32> @air.atomic_fetch_add_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, <4 x i32>, i32, i32)
+declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.i32.s.v4i32(ptr addrspace(1), <2 x i32>, i32, <2 x i32>, <4 x i32>, i32, i32)
+declare <4 x i32> @air.atomic_load_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, i32, i32)
+declare i1 @air.atomic_compare_exchange_weak_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, ptr, <4 x i32>, i32, i32, i32)
+declare void @air.atomic_store_explicit_texture_2d.i32.u.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, <4 x i32>, i32, i32)
+declare i32 @air.simd_shuffle_and_fill_up.i32(i32, i32, i16)
+declare i32 @air.simd_shuffle_and_fill_down.i32(i32, i32, i16)
+!air.kernel = !{!0}
+!0 = !{ptr @k_tex_atom, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<uint, read_write>", !"air.arg_name", !"tex2d"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d_array<int, read_write>", !"air.arg_name", !"texarr"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+"#;
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("texture atomics and 3-arg shuffle_and_fill should translate");
+    let asm = disassemble(&spv).expect("disassemble texture atomics");
+    assert!(asm.contains("OpImageTexelPointer"), "{asm}");
+    assert!(asm.contains("R32ui"), "{asm}");
+    assert!(asm.contains("R32i"), "{asm}");
+    assert!(asm.contains("OpAtomicIAdd"), "{asm}");
+    assert!(asm.contains("OpAtomicSMin"), "{asm}");
+    assert!(asm.contains("OpAtomicLoad"), "{asm}");
+    assert!(asm.contains("OpAtomicStore"), "{asm}");
+    assert!(asm.contains("OpAtomicCompareExchange"), "{asm}");
+    assert!(asm.contains("OpGroupNonUniformShuffle"), "{asm}");
+    assert!(!asm.contains("air.atomic_"), "{asm}");
+    assert!(!asm.contains("air.simd_shuffle_and_fill_"), "{asm}");
+}
+
+#[test]
+fn native_metal3_void_atomic_rmw_calls_lower_cleanly() {
+    // 1. Exact Apple air64_v28 `k_u64_minmax` shape: void-returning `air.atomic.global.{min,max}.u.i64`.
+    let u64_minmax = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+%"struct.metal::_atomic" = type { i64 }
+define void @k_u64_minmax(ptr addrspace(1) nocapture noundef "air-buffer-no-alias" %slots, i32 noundef %gid) {
+entry:
+  %conv = zext i32 %gid to i64
+  %hi = shl nuw nsw i64 %conv, 36
+  %val = or i64 %hi, %conv
+  %p0 = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(1) %slots, i64 0, i32 0
+  tail call void @air.atomic.global.min.u.i64(ptr addrspace(1) nocapture %p0, i64 %val, i32 0, i32 2, i1 true)
+  %p1 = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(1) %slots, i64 1, i32 0
+  tail call void @air.atomic.global.max.u.i64(ptr addrspace(1) nocapture %p1, i64 %val, i32 0, i32 2, i1 true)
+  ret void
+}
+declare void @air.atomic.global.min.u.i64(ptr addrspace(1) nocapture, i64, i32, i32, i1)
+declare void @air.atomic.global.max.u.i64(ptr addrspace(1) nocapture, i64, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k_u64_minmax, !1, !2}
+!1 = !{}
+!2 = !{!3, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.struct_type_info", !4, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"metal::_atomic", !"air.arg_name", !"slots"}
+!4 = !{i32 0, i32 8, i32 0, !"ulong", !"__s"}
+!5 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+"#;
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        u64_minmax,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("void air.atomic.global.{min,max}.u.i64 should translate");
+    let asm = disassemble(&spv).expect("disassemble u64_minmax");
+    assert!(asm.contains("OpCapability Int64"), "{asm}");
+    assert!(asm.contains("OpCapability Int64Atomics"), "{asm}");
+    assert!(asm.contains("OpAtomicUMin"), "{asm}");
+    assert!(asm.contains("OpAtomicUMax"), "{asm}");
+    assert!(!asm.contains("air.atomic."), "{asm}");
+
+    // 2. Void-returning global & local integer RMWs across i64 (.s/.u) and i32.
+    let int_void = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+@tg64 = internal addrspace(3) global i64 undef, align 8
+@tg32 = internal addrspace(3) global i32 undef, align 4
+define void @k_void_int_rmw(ptr addrspace(1) %b64, ptr addrspace(1) %b32, i32 %gid) {
+entry:
+  %g64 = sext i32 %gid to i64
+  %p64 = getelementptr inbounds i64, ptr addrspace(1) %b64, i64 0
+  tail call void @air.atomic.global.min.s.i64(ptr addrspace(1) %p64, i64 %g64, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.max.s.i64(ptr addrspace(1) %p64, i64 %g64, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.add.u.i64(ptr addrspace(1) %p64, i64 1, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.sub.s.i64(ptr addrspace(1) %p64, i64 2, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.and.u.i64(ptr addrspace(1) %p64, i64 255, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.or.u.i64(ptr addrspace(1) %p64, i64 16, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.xor.u.i64(ptr addrspace(1) %p64, i64 3, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.xchg.i64(ptr addrspace(1) %p64, i64 %g64, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.local.min.u.i64(ptr addrspace(3) @tg64, i64 %g64, i32 0, i32 1, i1 true)
+  tail call void @air.atomic.global.add.u.i32(ptr addrspace(1) %b32, i32 %gid, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.local.max.s.i32(ptr addrspace(3) @tg32, i32 %gid, i32 0, i32 1, i1 true)
+  ret void
+}
+declare void @air.atomic.global.min.s.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.max.s.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.add.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.sub.s.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.and.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.or.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.xor.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.xchg.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.local.min.u.i64(ptr addrspace(3), i64, i32, i32, i1)
+declare void @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i1)
+declare void @air.atomic.local.max.s.i32(ptr addrspace(3), i32, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k_void_int_rmw, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"long", !"air.arg_name", !"b64"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b32"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+"#;
+    let (spv2, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        int_void,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("void integer atomic RMWs should translate");
+    let asm2 = disassemble(&spv2).expect("disassemble void integer atomics");
+    assert!(asm2.contains("OpCapability Int64Atomics"), "{asm2}");
+    for op in [
+        "OpAtomicSMin",
+        "OpAtomicSMax",
+        "OpAtomicUMin",
+        "OpAtomicIAdd",
+        "OpAtomicISub",
+        "OpAtomicAnd",
+        "OpAtomicOr",
+        "OpAtomicXor",
+        "OpAtomicExchange",
+    ] {
+        assert!(asm2.contains(op), "missing {op} in:\n{asm2}");
+    }
+    assert!(!asm2.contains("air.atomic."), "{asm2}");
+
+    // 3. Void-returning global & local f32 RMWs (native AtomicFAddEXT/Exchange and CAS min/max).
+    let f32_void = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+@tgf = internal addrspace(3) global float undef, align 4
+define void @k_void_f32_rmw(ptr addrspace(1) %bf, ptr addrspace(1) %bf_cas, i32 %gid) {
+entry:
+  %gf = sitofp i32 %gid to float
+  %idx = zext i32 %gid to i64
+  %pf = getelementptr inbounds float, ptr addrspace(1) %bf, i64 %idx
+  %pc = getelementptr inbounds float, ptr addrspace(1) %bf_cas, i64 %idx
+  tail call void @air.atomic.global.add.f.f32(ptr addrspace(1) %pf, float %gf, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.sub.f32(ptr addrspace(1) %pf, float 1.0, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.xchg.f.f32(ptr addrspace(1) %pf, float %gf, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.global.min.f.f32(ptr addrspace(1) %pc, float %gf, i32 0, i32 2, i1 true)
+  tail call void @air.atomic.local.max.f.f32(ptr addrspace(3) @tgf, float %gf, i32 0, i32 1, i1 true)
+  ret void
+}
+declare void @air.atomic.global.add.f.f32(ptr addrspace(1), float, i32, i32, i1)
+declare void @air.atomic.global.sub.f32(ptr addrspace(1), float, i32, i32, i1)
+declare void @air.atomic.global.xchg.f.f32(ptr addrspace(1), float, i32, i32, i1)
+declare void @air.atomic.global.min.f.f32(ptr addrspace(1), float, i32, i32, i1)
+declare void @air.atomic.local.max.f.f32(ptr addrspace(3), float, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k_void_f32_rmw, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"bf"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"bf_cas"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+"#;
+    let (spv3, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        f32_void,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("void f32 atomic RMWs should translate");
+    let asm3 = disassemble(&spv3).expect("disassemble void f32 atomics");
+    assert!(asm3.contains("OpCapability AtomicFloat32AddEXT"), "{asm3}");
+    for op in [
+        "OpAtomicFAddEXT",
+        "OpAtomicExchange",
+        "OpAtomicCompareExchange",
+        "NMin",
+        "NMax",
+    ] {
+        assert!(asm3.contains(op), "missing {op} in:\n{asm3}");
+    }
+    assert!(!asm3.contains("air.atomic."), "{asm3}");
 }

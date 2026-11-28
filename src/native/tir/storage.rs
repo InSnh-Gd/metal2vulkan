@@ -16,7 +16,7 @@ pub(in crate::native) fn addrspace_default_storage(addrspace: u32) -> Option<Sto
     match addrspace {
         0 | 4 => Some(StorageClass::Private),
         1 | 2 => Some(StorageClass::UniformConstant),
-        3 => Some(StorageClass::Workgroup),
+        3 | 6 | 7 => Some(StorageClass::Workgroup),
         _ => None,
     }
 }

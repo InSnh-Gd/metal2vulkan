@@ -10,7 +10,9 @@ mod cfg;
 // Differential test support for the control-flow constructors (test builds only).
 #[cfg(test)]
 mod cfg_testkit;
+mod constant_reads;
 mod constfold;
+mod guarded_reads;
 // Read-only typed-SSA soundness / carrier-comparison / reject-census diagnostics (no emission path).
 mod diagnostics;
 mod dynamic_memcpy;
@@ -29,11 +31,16 @@ mod private_vector_word;
 mod psb;
 mod psb_value_select;
 pub(crate) mod ray_intersection;
+pub(crate) mod ray_query_air;
+mod ray_query_motion;
 mod reloop_nest;
 mod relooper;
 mod render;
 // Owned-module construction rewrites and compatibility byte adapters.
 mod rewrites;
+mod static_sampler_table;
+mod storage_alias_alloca;
+mod storage_pool;
 mod vec_scalar_merge;
 mod wg_atomic;
 
@@ -45,15 +52,48 @@ use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
 /// The shared pre-emit AIR-text lowering: every representation that derives stage metadata or
 /// emits from a module must observe the SAME program, so the passes that rewrite AIR text before
-/// [`ir::LlModule::parse`] are composed here rather than chained at each call site. Both members
+/// [`ir::LlModule::parse`] are composed here rather than chained at each call site. All members
 /// borrow their input when they find nothing to do, so an ordinary module allocates nothing.
 pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
-    match async_copy::lower_simdgroup_async_copy(san_ll) {
+    let step1 = async_copy::lower_simdgroup_async_copy(san_ll);
+    let step2 = match step1 {
         std::borrow::Cow::Borrowed(borrowed) => {
             dynamic_memcpy::lower_dynamic_length_memcpy(borrowed)
         }
         std::borrow::Cow::Owned(owned) => {
             std::borrow::Cow::Owned(dynamic_memcpy::lower_dynamic_length_memcpy_owned(owned))
+        }
+    };
+    let step3 = match step2 {
+        std::borrow::Cow::Borrowed(borrowed) => {
+            static_sampler_table::lower_static_sampler_tables(borrowed)
+        }
+        std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(
+            static_sampler_table::lower_static_sampler_tables_owned(owned),
+        ),
+    };
+    let step4 = match step3 {
+        std::borrow::Cow::Borrowed(borrowed) => {
+            storage_alias_alloca::promote_storage_alias_allocas(borrowed)
+        }
+        std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(
+            storage_alias_alloca::promote_storage_alias_allocas_owned(owned),
+        ),
+    };
+    let step5 = match step4 {
+        std::borrow::Cow::Borrowed(borrowed) => {
+            storage_pool::lower_polymorphic_storage_pools(borrowed)
+        }
+        std::borrow::Cow::Owned(owned) => {
+            std::borrow::Cow::Owned(storage_pool::lower_polymorphic_storage_pools_owned(owned))
+        }
+    };
+    match step5 {
+        std::borrow::Cow::Borrowed(borrowed) => {
+            inline::inline_pointer_icmp_param_consumers(borrowed)
+        }
+        std::borrow::Cow::Owned(owned) => {
+            std::borrow::Cow::Owned(inline::inline_pointer_icmp_param_consumers_owned(owned))
         }
     }
 }
@@ -61,9 +101,17 @@ pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
 /// Owned counterpart of [`lower_air_text`], for callers that can relinquish the source buffer so a
 /// rewrite drops the superseded text before typed parsing begins.
 pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
-    dynamic_memcpy::lower_dynamic_length_memcpy_owned(async_copy::lower_simdgroup_async_copy_owned(
-        san_ll,
-    ))
+    inline::inline_pointer_icmp_param_consumers_owned(
+        storage_pool::lower_polymorphic_storage_pools_owned(
+            storage_alias_alloca::promote_storage_alias_allocas_owned(
+                static_sampler_table::lower_static_sampler_tables_owned(
+                    dynamic_memcpy::lower_dynamic_length_memcpy_owned(
+                        async_copy::lower_simdgroup_async_copy_owned(san_ll),
+                    ),
+                ),
+            ),
+        ),
+    )
 }
 pub use diagnostics::{
     cond_other_witness_report, irreducible_region_report, param_pointee_check,
@@ -101,7 +149,10 @@ pub(crate) use owned_cfg::{
     owned_module_failure, owned_module_failures, scalar_width_capability, OwnedModuleFailure,
 };
 pub(crate) use parse::{
-    parse_return_type as parse_llvm_return_type, parse_type_prefix as parse_llvm_type_prefix,
+    parse_return_type as parse_llvm_return_type,
+    parse_return_type_text as parse_llvm_return_type_text,
+    parse_type_prefix as parse_llvm_type_prefix,
+    parse_typed_value_type_text as parse_llvm_typed_value_type_text,
 };
 pub(crate) use rewrites::close_private_vector_word_views_module;
 #[cfg(test)]

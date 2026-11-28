@@ -219,6 +219,8 @@ options:
                     Stage::Vertex => "vertex",
                     Stage::Fragment => "fragment",
                     Stage::Kernel => "kernel",
+                    Stage::Object => "object",
+                    Stage::Mesh => "mesh",
                 };
                 repro.effective_stage = Some(name.to_string());
                 eprintln!("metal2vulkan: auto-detected stage {name}");
@@ -241,9 +243,17 @@ options:
             repro.effective_stage = Some("kernel".to_string());
             translate_maybe_reflect(&src, Stage::Kernel, &tmp, want_meta, options)
         }
+        "object" | "task" => {
+            repro.effective_stage = Some("object".to_string());
+            translate_maybe_reflect(&src, Stage::Object, &tmp, want_meta, options)
+        }
+        "mesh" => {
+            repro.effective_stage = Some("mesh".to_string());
+            translate_maybe_reflect(&src, Stage::Mesh, &tmp, want_meta, options)
+        }
         other => {
             eprintln!(
-                "metal2vulkan: unsupported --stage {other} (only vertex|fragment|passthrough|kernel|compute)"
+                "metal2vulkan: unsupported --stage {other} (only vertex|fragment|passthrough|kernel|compute|object|mesh)"
             );
             fail_with_repro("bad stage", &repro, None, &tmp);
         }

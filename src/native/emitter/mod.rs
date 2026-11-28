@@ -102,6 +102,9 @@ pub(super) struct Emitter {
     vector_word_roots: HashMap<Word, VectorWordRoot>,
     vector_word_pointers: HashMap<String, VectorWordPointer>,
     local_pointer_fields: HashMap<LocalPointerField, TypedValue>,
+    bda_local_field_bounds: HashMap<LocalPointerField, [Word; 4]>,
+    bda_local_bounds_roots: HashMap<Word, Word>,
+    bda_local_variables: Vec<Instruction>,
     /// Exact source replayed by each load from a statically identified local pointer field.
     /// Pointer merges use this to see through repeated field loads without relying on SSA names.
     pointer_forward_values: HashMap<String, TypedValue>,
@@ -125,6 +128,11 @@ pub(super) struct Emitter {
     /// typed graph before block emission so a loop-header address phi can reserve a backedge value
     /// whose `inttoptr` definition appears in the latch.
     bda_inttoptr_sources: HashMap<String, TypedValue>,
+    /// Checked table rows carried by integer SSA values produced from `ptrtoint` and propagated
+    /// through byte-offset `add`. The integer itself is the exact physical address, so `inttoptr`
+    /// can restore the pointer without losing its length or permission checks.
+    bda_integer_bounds: HashMap<String, RawBufferBounds>,
+    bda_integer_arithmetic: HashMap<String, (Op, TypedValue, TypedValue)>,
     /// Integer payload loads whose sole consumer reconstructs an opaque AIR resource pointer.
     /// AIR sometimes spells a texture-array handle load as `load i64` + `inttoptr`; retaining that
     /// exact def/use fact lets emission construct the logical resource load directly.
@@ -172,6 +180,10 @@ pub(super) struct Emitter {
     /// buffer view. Logical SPIR-V pointers cannot represent or compare this wire payload, so raw
     /// pointer equality and stores operate on these integer words instead.
     pointer_payload_words: HashMap<String, (Word, Word)>,
+    /// Access guards attached to PhysicalStorageBuffer pointers synthesized for i32 atomics.
+    /// Atomic instructions must not be emitted on a checked large-buffer row unless the guard
+    /// branch succeeds; unlike a load they cannot use a select after the access.
+    atomic_pointer_guards: HashMap<Word, Word>,
     /// Pointer SSA values used by a non-null equality comparison in the current function. Built from
     /// the typed def/use graph before emission so a raw load can retain its serialized payload even
     /// when dynamic offset alignment is known only from the load's explicit `align` contract.
@@ -194,6 +206,9 @@ pub(super) struct Emitter {
     /// `(callee, parameter)`. The emitted-helper inliner can then keep a non-zero caller GEP rooted
     /// in the real StorageBuffer instead of the ordinary Private placeholder value.
     raw_call_param_offsets: HashMap<(String, String), RawBufferOffset>,
+    /// Functions whose emission has started. A cursor recorded for a parameter of one of these is
+    /// too late: the callee body has already been lowered with a zero cursor.
+    started_functions: HashSet<String>,
     /// `(callee, caller-local argument name)` for every helper call refused because its
     /// descriptor-relative byte cursor cannot cross the call. See `EmissionFailure`.
     cursor_call_sites: HashSet<(String, String)>,
@@ -235,6 +250,7 @@ pub(super) struct Emitter {
     loop_merges: HashMap<String, LoopMergeInfo>,
     switch_merges: HashMap<String, String>,
     current_block: Option<String>,
+    current_function: String,
     /// Instructions needed to materialize an `OpPhi` incoming value, owned by the source edge's
     /// predecessor block. Phi lowering records these while visiting the destination block; function
     /// assembly inserts them before the named predecessor's merge/terminator.
@@ -357,6 +373,16 @@ pub(super) struct Emitter {
     /// typed pointer-producing instructions; BDA+CFG retries preserve the same model while changing
     /// only structurization. See [`RawBufferOffset::device_addr_base`].
     bda_device_pointers: bool,
+    /// Extend BDA to ordinary direct buffer accesses, not only pointer values loaded from memory.
+    /// Selected entry-buffer roots receive the address loaded from the reflected address table, and
+    /// every GEP/load/store through them stays in 64-bit byte-address arithmetic. This is the
+    /// large-buffer mode; without it, the established BDA path deliberately keeps direct descriptor
+    /// accesses in Logical StorageBuffer addressing.
+    large_buffer_addressing: bool,
+    /// Entry or helper parameters whose byte offsets can exceed 32 bits. Only these direct roots
+    /// receive the v2 address/length/access row and stay in the device-address domain; other direct
+    /// buffers retain their established descriptor access-chain representation.
+    large_buffer_roots: HashSet<(String, String)>,
     /// Set true the first time a device-address (`device_addr_base`) leaf load/store is emitted, so
     /// [`emit`] flips the module to the `PhysicalStorageBuffer64` addressing model (+ `Int64` /
     /// `PhysicalStorageBufferAddresses` caps + the `SPV_KHR_physical_storage_buffer` extension). Only
@@ -482,9 +508,34 @@ struct RawBufferOffset {
     /// a descriptor-rooted offset, so the existing [`Emitter::apply_raw_gep`] machinery is reused. `None`
     /// for every descriptor-bound buffer offset (the default).
     device_addr_base: Option<Word>,
+    /// The v2 table row for a direct entry buffer: its address, remaining logical length, and
+    /// `rdna4_buffer_table` access mask. GEPs inherit this metadata so every leaf access can reject
+    /// an out-of-range or permission-invalid physical access before issuing it. Pointer values
+    /// loaded from memory carry their own address but no row provenance.
+    table_bounds: Option<RawBufferBounds>,
+    /// True when this device address comes from the translator-emitted RT `primitiveDataBuffer`
+    /// lookup path (binding 676 table, snapshotted TLAS/BLAS metadata, or `primitiveDataBuffer`
+    /// payload). Guarded by a direct non-null base check (read-only) rather than `RegistryV3`.
+    trusted_ro_bda: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawBufferBounds {
+    address: Word,
+    length: Word,
+    access: Word,
+    /// The bounds apply only when this predicate is true. `None` means always. Pointer merges use
+    /// this to gate a checked row without adding a guard to an unchecked arm of the same merge.
+    when: Option<Word>,
 }
 
 impl RawBufferOffset {
+    fn offset_by_bytes(&self, bytes: u64) -> Self {
+        let mut offset = self.clone();
+        offset.const_off = offset.const_off.wrapping_add(bytes as i64);
+        offset
+    }
+
     fn root(root: String, addrspace: u32) -> Self {
         Self {
             const_off: 0,
@@ -493,6 +544,8 @@ impl RawBufferOffset {
             addrspace,
             unmodelable: false,
             device_addr_base: None,
+            table_bounds: None,
+            trusted_ro_bda: false,
         }
     }
 }
@@ -543,6 +596,12 @@ impl Emitter {
         ir.fold_static_initializer_constants();
         ir.prune_unreachable_function_bodies();
         ir.inline_ordinary_leaf_helpers();
+        // Inlining a single-block helper exposes pointer flows that were hidden behind its call
+        // (a pointer packed into a returned aggregate and extracted by the caller). The parse-time
+        // call-edge propagation could not see them, so a helper that still receives such a pointer
+        // would not be known to need the raw byte model and would be handed the bare buffer root.
+        ir.propagate_raw_buffer_params();
+        ir.propagate_trusted_ro_bda();
         let opaque_resource_pointer_values =
             functions::opaque_resource_pointer_values_by_function(&ir);
         let air_data_layout = ir.air_data_layout.clone();
@@ -594,6 +653,9 @@ impl Emitter {
             vector_word_roots: HashMap::new(),
             vector_word_pointers: HashMap::new(),
             local_pointer_fields: HashMap::new(),
+            bda_local_field_bounds: HashMap::new(),
+            bda_local_bounds_roots: HashMap::new(),
+            bda_local_variables: Vec::new(),
             pointer_forward_values: HashMap::new(),
             raw_memcpy_shadows: HashMap::new(),
             imageblock_data_scratch: None,
@@ -606,6 +668,8 @@ impl Emitter {
             local_alloca_pointees: HashMap::new(),
             pointer_nullness: HashMap::new(),
             bda_inttoptr_sources: HashMap::new(),
+            bda_integer_bounds: HashMap::new(),
+            bda_integer_arithmetic: HashMap::new(),
             opaque_resource_payload_loads: HashMap::new(),
             bda_forward_sources: HashMap::new(),
             bda_address_loads: HashSet::new(),
@@ -619,6 +683,7 @@ impl Emitter {
             opaque_resource_pointers: HashSet::new(),
             opaque_resource_ids: HashSet::new(),
             pointer_payload_words: HashMap::new(),
+            atomic_pointer_guards: HashMap::new(),
             pointer_payload_values: HashSet::new(),
             pointer_phi_values: HashSet::new(),
             pointer_phi_incoming_values: HashSet::new(),
@@ -632,6 +697,7 @@ impl Emitter {
             inline_parameter_substitutions: Vec::new(),
             raw_buffer_params: HashSet::new(),
             raw_call_param_offsets: HashMap::new(),
+            started_functions: HashSet::new(),
             cursor_call_sites: HashSet::new(),
             agreeing_constant_call_cursors: None,
             data_buffer_params: HashSet::new(),
@@ -649,6 +715,7 @@ impl Emitter {
             loop_merges: HashMap::new(),
             switch_merges: HashMap::new(),
             current_block: None,
+            current_function: String::new(),
             phi_edge_instructions: HashMap::new(),
             phi_result_instructions: Vec::new(),
             tir_result_types: HashMap::new(),
@@ -671,6 +738,8 @@ impl Emitter {
             capture_pointees: false,
             pointee_snapshots: Vec::new(),
             bda_device_pointers: false,
+            large_buffer_addressing: false,
+            large_buffer_roots: HashSet::new(),
             used_device_address: false,
         }
     }
@@ -679,6 +748,16 @@ impl Emitter {
     /// established the address-domain requirement structurally and marks device buffers raw.
     pub(super) fn with_bda_device_pointers(mut self) -> Self {
         self.bda_device_pointers = true;
+        self
+    }
+
+    /// Address the selected ordinary buffer roots through their runtime 64-bit Vulkan device
+    /// addresses. BDA must already be enabled; this extends it from pointer values to the roots
+    /// whose GEPs can exceed 32-bit byte offsets and their GEP-derived accesses.
+    pub(super) fn with_large_buffer_addressing(mut self, roots: HashSet<(String, String)>) -> Self {
+        debug_assert!(self.bda_device_pointers);
+        self.large_buffer_addressing = !roots.is_empty();
+        self.large_buffer_roots = roots;
         self
     }
 
@@ -1137,6 +1216,7 @@ impl Emitter {
         // the emitter interner for additional pointer types and constants.
         this.module.sync_id_bound_from_instructions();
         this.remove_unreachable_functions();
+        this.emit_sidecar.large_buffer_addressing = this.large_buffer_addressing;
         let air_data_layout = this.air_data_layout.clone();
         this.record_air_struct_offsets(buffer_layouts, air_data_layout.as_ref());
         this.emit_sidecar.air_data_layout = air_data_layout;
@@ -1321,6 +1401,12 @@ impl Emitter {
                     .buffer_pointer_dynamic_field_loads
                     .iter()
                     .filter(|fact| self.opaque_resource_ids.contains(&fact.id))
+                    .map(|fact| fact.id),
+            )
+            .chain(
+                self.emit_sidecar
+                    .opaque_resource_payloads
+                    .iter()
                     .map(|fact| fact.id),
             )
             .collect::<HashSet<_>>();
@@ -1640,6 +1726,12 @@ impl Emitter {
                     .buffer_pointer_dynamic_field_loads
                     .iter()
                     .filter(|fact| self.opaque_resource_ids.contains(&fact.id))
+                    .map(|fact| fact.id),
+            )
+            .chain(
+                self.emit_sidecar
+                    .opaque_resource_payloads
+                    .iter()
                     .map(|fact| fact.id),
             )
             .collect::<HashSet<_>>();
@@ -2838,6 +2930,7 @@ impl Emitter {
         // Consume the analysis copy one function at a time. Keeping the complete cloned AIR module
         // alive while the equally large SPIR-V module grows made peak memory proportional to both
         // representations; each source body can be released immediately after its own emission.
+        let functions = self.callers_before_raw_callees(functions);
         for f in functions {
             attempt!(self.emit_function(&f));
         }
@@ -2883,6 +2976,92 @@ impl Emitter {
         };
         self.rewrite_private_scalar_offset_access_chains();
         Ok(self)
+    }
+
+    /// Order function emission so a caller is emitted before any helper it hands a raw-buffer
+    /// pointer to.
+    ///
+    /// A descriptor-relative byte cursor travels to a helper parameter through
+    /// `raw_call_param_offsets`, which is filled while the CALLER's call is lowered and read while
+    /// the CALLEE's parameters are bound. A helper that precedes its caller in module order would
+    /// otherwise be lowered with a zero cursor, silently reading the start of the buffer.
+    ///
+    /// Only calls that can carry a cursor create an ordering constraint: a raw callee parameter
+    /// that receives a local pointer other than an entry function's own (offset-free) parameter.
+    /// The sort is stable with module order as priority, so a module whose order already satisfies
+    /// every constraint is emitted in exactly its original order. A call cycle falls back to the
+    /// original order (recursion is not supported by the target anyway).
+    fn callers_before_raw_callees(&self, functions: Vec<LlFunction>) -> Vec<LlFunction> {
+        let index_of: HashMap<&str, usize> = functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (function.name.as_str(), index))
+            .collect();
+        let mut successors: Vec<HashSet<usize>> = vec![HashSet::new(); functions.len()];
+        for (caller_index, caller) in functions.iter().enumerate() {
+            let caller_is_entry = self.ir.entry_functions.contains(&caller.name);
+            for inst in caller.carrier_insts() {
+                let Some(call) = inst.alias_call() else {
+                    continue;
+                };
+                let Some(&callee_index) = index_of.get(call.callee.as_str()) else {
+                    continue;
+                };
+                if callee_index == caller_index {
+                    continue;
+                }
+                let callee = &functions[callee_index];
+                let carries_cursor =
+                    call.args
+                        .iter()
+                        .zip(&callee.params)
+                        .any(|(argument, (parameter, _))| {
+                            let LlValue::Local(name) = &argument.value else {
+                                return false;
+                            };
+                            matches!(argument.ty, LlType::Ptr(1 | 2))
+                                && self
+                                    .ir
+                                    .raw_buffer_params
+                                    .contains(&(callee.name.clone(), parameter.clone()))
+                                && !(caller_is_entry
+                                    && caller.params.iter().any(|(param, _)| param == name))
+                        });
+                if carries_cursor {
+                    successors[caller_index].insert(callee_index);
+                }
+            }
+        }
+        let mut indegree = vec![0usize; functions.len()];
+        for targets in &successors {
+            for &target in targets {
+                indegree[target] += 1;
+            }
+        }
+        let mut ready: std::collections::BTreeSet<usize> = indegree
+            .iter()
+            .enumerate()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(index, _)| index)
+            .collect();
+        let mut order = Vec::with_capacity(functions.len());
+        while let Some(next) = ready.pop_first() {
+            order.push(next);
+            for &target in &successors[next] {
+                indegree[target] -= 1;
+                if indegree[target] == 0 {
+                    ready.insert(target);
+                }
+            }
+        }
+        if order.len() != functions.len() || order.iter().enumerate().all(|(i, &o)| i == o) {
+            return functions;
+        }
+        let mut slots: Vec<Option<LlFunction>> = functions.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .map(|index| slots[index].take().expect("each function is placed once"))
+            .collect()
     }
 
     fn rewrite_scalar_pointer_arithmetic_access_chains(&mut self) {
@@ -3084,7 +3263,14 @@ impl Emitter {
                         };
                         cur_ty = next;
                     }
+                    let cur_is_uniform_seq = defs.get(&cur_ty).is_some_and(|def| {
+                        matches!(
+                            def.class.opcode,
+                            Op::TypeArray | Op::TypeRuntimeArray | Op::TypeVector
+                        )
+                    });
                     if cur_ty == 0
+                        || !cur_is_uniform_seq
                         || access_chain_step_type(&defs, cur_ty, base_def.operands.last().unwrap())
                             != Some(pointee_ty)
                     {

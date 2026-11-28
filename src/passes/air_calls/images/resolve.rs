@@ -195,6 +195,7 @@ pub(in crate::passes) fn intrinsic_texture_shape(name: &str) -> Option<(Dim, boo
         ("cube_array", Dim::DimCube, true),
         ("buffer_1d", Dim::DimBuffer, false),
         ("1d_array", Dim::Dim1D, true),
+        ("2d_ms_array", Dim::Dim2D, true),
         ("2d_array", Dim::Dim2D, true),
         ("buffer", Dim::DimBuffer, false),
         ("cube", Dim::DimCube, false),
@@ -415,10 +416,11 @@ pub(in crate::passes) fn lower_absent_texture_write(ctx: &Ctx) -> Result<Vec<Ins
     Ok(vec![])
 }
 
-pub(in crate::passes) fn lower_null_texture_result(
+pub(in crate::passes) fn lower_null_texture_result_with_sparse(
     ctx: &mut Ctx,
     res: Word,
     rty: Word,
+    sparse: bool,
 ) -> Result<Vec<Instruction>, String> {
     absent_texture_operand_is_certain(ctx)?;
     let rdef = type_def_of(ctx, rty);
@@ -435,18 +437,35 @@ pub(in crate::passes) fn lower_null_texture_result(
                 _ => None,
             })
             .ok_or("null texture result struct missing member 0")?;
+        let member1 = rdef
+            .as_ref()
+            .and_then(|d| d.operands.get(1))
+            .and_then(|o| match o {
+                Operand::IdRef(m) => Some(*m),
+                _ => None,
+            })
+            .unwrap_or_else(|| ctx.ty_int8());
         let zero_color = const_null_of(ctx, member0);
-        let i8u = ctx.ty_int8();
-        let undef8 = ctx.module.fresh_id();
-        return Ok(vec![
-            Instruction::new(Op::Undef, Some(i8u), Some(undef8), vec![]),
-            Instruction::new(
-                Op::CompositeConstruct,
-                Some(rty),
-                Some(res),
-                vec![Operand::IdRef(zero_color), Operand::IdRef(undef8)],
-            ),
-        ]);
+        let mut out = Vec::new();
+        let res_field = if sparse {
+            // Apple AIR `{ texel, i8 }` uses TFE polarity: 0 = resident, 1 = non-resident.
+            if type_def_of(ctx, member1).is_some_and(|d| d.class.opcode == Op::TypeBool) {
+                ctx.const_bool_of(member1, true)
+            } else {
+                ctx.const_int_of(member1, 1)
+            }
+        } else {
+            let undef = ctx.module.fresh_id();
+            out.push(Instruction::new(Op::Undef, Some(member1), Some(undef), vec![]));
+            undef
+        };
+        out.push(Instruction::new(
+            Op::CompositeConstruct,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(zero_color), Operand::IdRef(res_field)],
+        ));
+        return Ok(out);
     }
 
     let zero = const_null_of(ctx, rty);
@@ -456,6 +475,251 @@ pub(in crate::passes) fn lower_null_texture_result(
         Some(res),
         vec![Operand::IdRef(zero)],
     )])
+}
+
+/// Decide whether a texture `sample`/`read`/`gather` call must lower to `OpImageSparse*` +
+/// `OpImageSparseTexelsResident` (emitting `OpCapability SparseResidency`).
+///
+/// Triggers either when the AIR intrinsic explicitly names `.sparse` (e.g.,
+/// `air.sample_texture_2d.sparse.v4f32`) OR when the call returns Metal's `{ texel, i8 }`
+/// `sparse_color<T>` struct and member 1 (the residency flag) is actually read/escaped in the
+/// function body. Ordinary non-sparse calls that only extract member 0 stay non-sparse so
+/// `SparseResidency` is never requested unless needed.
+pub(in crate::passes) fn is_sparse_texture_call(
+    ctx: &Ctx,
+    name: &str,
+    res: Word,
+    rty: Word,
+) -> bool {
+    let explicit_sparse = name.split('.').any(|tok| tok == "sparse") || name.contains("_sparse_");
+    let Some(rdef) = type_def_of(ctx, rty) else {
+        return false;
+    };
+    if rdef.class.opcode != Op::TypeStruct || rdef.operands.len() < 2 {
+        return false;
+    }
+    if explicit_sparse {
+        return true;
+    }
+    residency_member_is_used(ctx, res)
+}
+
+fn residency_member_is_used(ctx: &Ctx, root: Word) -> bool {
+    let Some(body) = ctx.air_call_body.as_ref() else {
+        return false;
+    };
+    let Some(function) = ctx.module.functions.get(body.function) else {
+        return false;
+    };
+    let mut function_vars = HashSet::<Word>::new();
+    for block in &function.blocks {
+        for inst in &block.instructions {
+            if inst.class.opcode == Op::Variable
+                && inst.operands.first() == Some(&Operand::StorageClass(StorageClass::Function))
+            {
+                if let Some(id) = inst.result_id {
+                    function_vars.insert(id);
+                }
+            }
+        }
+    }
+
+    let mut worklist = vec![root];
+    let mut visited = HashSet::from([root]);
+    let mut tracked_ptrs = HashSet::<Word>::new();
+    while let Some(val) = worklist.pop() {
+        for block in &function.blocks {
+            for inst in &block.instructions {
+                match inst.class.opcode {
+                    Op::CompositeExtract => {
+                        if inst.operands.first() == Some(&Operand::IdRef(val)) {
+                            if inst.operands.get(1) != Some(&Operand::LiteralBit32(0)) {
+                                return true;
+                            }
+                        }
+                    }
+                    Op::CopyObject | Op::Phi | Op::Select => {
+                        let uses_val = inst
+                            .operands
+                            .iter()
+                            .any(|op| op == &Operand::IdRef(val));
+                        if uses_val {
+                            if let Some(rid) = inst.result_id {
+                                if visited.insert(rid) {
+                                    worklist.push(rid);
+                                }
+                            }
+                        }
+                    }
+                    Op::Store => {
+                        if inst.operands.get(1) == Some(&Operand::IdRef(val)) {
+                            if let Some(Operand::IdRef(ptr)) = inst.operands.first() {
+                                if function_vars.contains(ptr) {
+                                    if tracked_ptrs.insert(*ptr) {
+                                        for blk in &function.blocks {
+                                            for use_inst in &blk.instructions {
+                                                match use_inst.class.opcode {
+                                                    Op::Load
+                                                        if use_inst.operands.first()
+                                                            == Some(&Operand::IdRef(*ptr)) =>
+                                                    {
+                                                        if let Some(lid) = use_inst.result_id {
+                                                            if visited.insert(lid) {
+                                                                worklist.push(lid);
+                                                            }
+                                                        }
+                                                    }
+                                                    Op::AccessChain | Op::InBoundsAccessChain
+                                                        if use_inst.operands.first()
+                                                            == Some(&Operand::IdRef(*ptr)) =>
+                                                    {
+                                                        let idx_is_zero = use_inst
+                                                            .operands
+                                                            .get(1)
+                                                            .and_then(|op| match op {
+                                                                Operand::IdRef(id) => Some(
+                                                                    integer_operand_is_constant_zero(
+                                                                        ctx, *id,
+                                                                    ),
+                                                                ),
+                                                                _ => None,
+                                                            })
+                                                            .unwrap_or(false);
+                                                        if !idx_is_zero {
+                                                            return true;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Stored to Output / StorageBuffer / Private: whole struct escapes.
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    Op::ReturnValue | Op::FunctionCall | Op::CompositeConstruct | Op::CompositeInsert => {
+                        if inst.operands.iter().any(|op| op == &Operand::IdRef(val)) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Unpack a SPIR-V `OpImageSparse*` result `{ u32 residency_code, texel }` into
+/// `(texel, resident_bool)` using `OpImageSparseTexelsResident`.
+pub(in crate::passes) fn emit_sparse_unpack(
+    ctx: &mut Ctx,
+    out: &mut Vec<Instruction>,
+    sparse_result: Word,
+    texel_ty: Word,
+) -> (Word, Word) {
+    let uint_ty = ctx.ty_uint();
+    let bool_ty = ctx.ty_bool();
+    let res_code = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::CompositeExtract,
+        Some(uint_ty),
+        Some(res_code),
+        vec![Operand::IdRef(sparse_result), Operand::LiteralBit32(0)],
+    ));
+    let texel = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::CompositeExtract,
+        Some(texel_ty),
+        Some(texel),
+        vec![Operand::IdRef(sparse_result), Operand::LiteralBit32(1)],
+    ));
+    let resident_bool = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::ImageSparseTexelsResident,
+        Some(bool_ty),
+        Some(resident_bool),
+        vec![Operand::IdRef(res_code)],
+    ));
+    (texel, resident_bool)
+}
+
+/// Guard a sparse residency boolean for a clamped-to-border out-of-bounds fetch: an out-of-bounds
+/// border texel is synthesized as zero by the sampler (resident = true) rather than reflecting an
+/// unbound tile at a clamped coordinate.
+pub(in crate::passes) fn guard_residency_in_bounds(
+    ctx: &mut Ctx,
+    out: &mut Vec<Instruction>,
+    resident_bool: Option<Word>,
+    in_bounds: Word,
+) -> Option<Word> {
+    let res_b = resident_bool?;
+    let bool_ty = ctx.ty_bool();
+    let true_c = ctx.const_bool_of(bool_ty, true);
+    let guarded = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::Select,
+        Some(bool_ty),
+        Some(guarded),
+        vec![
+            Operand::IdRef(in_bounds),
+            Operand::IdRef(res_b),
+            Operand::IdRef(true_c),
+        ],
+    ));
+    Some(guarded)
+}
+
+/// Materialize member 1 of AIR's `{ texel, sparse_status }` struct: `OpUndef` on non-sparse ops,
+/// or Apple AIR's TFE-polarity status flag (`0`/`false` = resident, `1`/`true` = non-resident;
+/// Apple's `<metal_texture>` `sparse_color::resident()` computes `((status & 1) ^ 1)`).
+pub(in crate::passes) fn encode_residency_member(
+    ctx: &mut Ctx,
+    out: &mut Vec<Instruction>,
+    rdef: Option<&Instruction>,
+    resident_bool: Option<Word>,
+) -> Word {
+    let member1_ty = rdef
+        .and_then(|d| d.operands.get(1))
+        .and_then(|o| match o {
+            Operand::IdRef(m) => Some(*m),
+            _ => None,
+        })
+        .unwrap_or_else(|| ctx.ty_int8());
+    let Some(is_res) = resident_bool else {
+        let undef = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::Undef,
+            Some(member1_ty),
+            Some(undef),
+            vec![],
+        ));
+        return undef;
+    };
+    if type_def_of(ctx, member1_ty).is_some_and(|d| d.class.opcode == Op::TypeBool) {
+        let not_res = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::LogicalNot,
+            Some(member1_ty),
+            Some(not_res),
+            vec![Operand::IdRef(is_res)],
+        ));
+        return not_res;
+    }
+    let zero = ctx.const_int_of(member1_ty, 0);
+    let one = ctx.const_int_of(member1_ty, 1);
+    let flag = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::Select,
+        Some(member1_ty),
+        Some(flag),
+        vec![Operand::IdRef(is_res), Operand::IdRef(zero), Operand::IdRef(one)],
+    ));
+    flag
 }
 
 /// One null per type, not one per call. `OpConstantNull` has no operands, so a per-call `fresh_id`
@@ -862,6 +1126,8 @@ mod tests {
             ("air.sample_compare_depth_2d.f32", (Dim::Dim2D, false)),
             ("air.gather_texture_2d.v4f32", (Dim::Dim2D, false)),
             ("air.gather_texture_2d_array.v4f32", (Dim::Dim2D, true)),
+            ("air.gather_compare_depth_2d.f32", (Dim::Dim2D, false)),
+            ("air.gather_compare_depth_2d_array.f32", (Dim::Dim2D, true)),
             ("air.gather_depth_2d.v4f32", (Dim::Dim2D, false)),
             ("air.read_texture_2d.v4f32", (Dim::Dim2D, false)),
             ("air.read_texture_2d_array.v4f32", (Dim::Dim2D, true)),

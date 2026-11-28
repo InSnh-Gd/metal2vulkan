@@ -34,6 +34,33 @@ pub(in crate::passes) fn type_after_spirv_access_operands(
     Some(cur)
 }
 
+pub(in crate::passes) fn direct_buffer_element_access(
+    ctx: &Ctx,
+    types: &HashMap<Word, Instruction>,
+    source_pointer_type: Word,
+    element: Word,
+    instruction: &Instruction,
+) -> Option<Word> {
+    if !matches!(
+        instruction.class.opcode,
+        Op::AccessChain | Op::InBoundsAccessChain
+    ) || !types.get(&element).is_some_and(|definition| {
+        matches!(
+            definition.class.opcode,
+            Op::TypeArray | Op::TypeVector | Op::TypeMatrix
+        )
+    }) {
+        return None;
+    }
+    let source_pointee = ptr_pointee(types, source_pointer_type)?;
+    if !types_structurally_match(ctx, types, source_pointee, element) {
+        return None;
+    }
+    let reached = type_after_spirv_access_operands(types, element, &instruction.operands[1..])?;
+    let original = ptr_pointee(types, instruction.result_type?)?;
+    types_structurally_match(ctx, types, reached, original).then_some(original)
+}
+
 /// Rewrite a struct buffer that AIR indexes as an implicit array of records. The native emitter omits
 /// LLVM GEP's leading zero for record-0 member paths, so each chain is classified before mutation:
 /// direct member paths become `var, 0, 0, ...old_indices`; record-indexed paths become
@@ -85,14 +112,27 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
                 if old_indices.is_empty() {
                     None
                 } else {
-                    let (operands, pointee) = if let Some((indices, pointee)) =
-                        remap_direct_air_struct_access(
+                    let direct_element = value_types.get(&pid).and_then(|source_pointer_type| {
+                        direct_buffer_element_access(
                             ctx,
                             &types,
+                            *source_pointer_type,
                             elem_ty,
-                            &old_indices,
-                            result_type,
-                        ) {
+                            &ctx.module.functions[entry_idx].blocks[bi].instructions[ii],
+                        )
+                    });
+                    let (operands, pointee) = if let Some(pointee) = direct_element {
+                        let mut operands =
+                            vec![Operand::IdRef(var), Operand::IdRef(u0), Operand::IdRef(u0)];
+                        operands.extend(old_indices);
+                        (operands, Some(pointee))
+                    } else if let Some((indices, pointee)) = remap_direct_air_struct_access(
+                        ctx,
+                        &types,
+                        elem_ty,
+                        &old_indices,
+                        result_type,
+                    ) {
                         let mut operands = vec![
                             Operand::IdRef(var),
                             Operand::IdRef(u0), // Block member 0: RuntimeArray<Struct>.

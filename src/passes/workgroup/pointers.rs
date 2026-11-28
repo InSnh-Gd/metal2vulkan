@@ -22,9 +22,61 @@ pub(in crate::passes) fn rewrite_workgroup_root_access(
     let Some(var_ptr_ty) = value_types.get(&var).copied() else {
         return;
     };
+    let var_storage = types
+        .get(&var_ptr_ty)
+        .and_then(|def| match def.operands.first() {
+            Some(Operand::StorageClass(sc)) => Some(*sc),
+            _ => None,
+        })
+        .unwrap_or(StorageClass::Workgroup);
     let Some(array_ty) = ptr_pointee(&types, var_ptr_ty) else {
         return;
     };
+    // Access chains emitted by native aggregate-prefix reinterpret loads/stores on a bare pointer
+    // parameter descend directly into the parameter's pointee (`element_ty`) without the leading
+    // element-0 index of the outer `OpTypeArray(element_ty, N)` wrapper that `stage_input` wraps
+    // around `WorkgroupMemory` / `TaskPayload` variables. Prepend `0` whenever walking from
+    // `array_ty` misses the chain's target pointee while walking from `element_ty` matches it.
+    if let Some(element_ty) = types.get(&array_ty).and_then(|definition| {
+        if definition.class.opcode != Op::TypeArray {
+            return None;
+        }
+        match definition.operands.first()? {
+            Operand::IdRef(elem) => Some(*elem),
+            _ => None,
+        }
+    }) {
+        let mut chains_to_prepend: Vec<(usize, usize)> = vec![];
+        for (bi, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                if !matches!(
+                    inst.class.opcode,
+                    Op::AccessChain | Op::InBoundsAccessChain
+                ) || inst.operands.first() != Some(&Operand::IdRef(var))
+                {
+                    continue;
+                }
+                let Some(want_ty) = inst.result_type.and_then(|ty| ptr_pointee(&types, ty)) else {
+                    continue;
+                };
+                let indices = &inst.operands[1..];
+                if crate::passes::access::walk_into_type(ctx, array_ty, indices) != Some(want_ty)
+                    && crate::passes::access::walk_into_type(ctx, element_ty, indices)
+                        == Some(want_ty)
+                {
+                    chains_to_prepend.push((bi, ii));
+                }
+            }
+        }
+        if !chains_to_prepend.is_empty() {
+            let u0 = ctx.const_uint(0);
+            for (bi, ii) in chains_to_prepend {
+                ctx.module.functions[entry_idx].blocks[bi].instructions[ii]
+                    .operands
+                    .insert(1, Operand::IdRef(u0));
+            }
+        }
+    }
     let raw_byte_element = types.get(&array_ty).and_then(|definition| {
         if definition.class.opcode != Op::TypeArray {
             return None;
@@ -104,7 +156,7 @@ pub(in crate::passes) fn rewrite_workgroup_root_access(
         } else {
             continue;
         };
-        let ptr_ty = ctx.ty_ptr(StorageClass::Workgroup, pointee);
+        let ptr_ty = ctx.ty_ptr(var_storage, pointee);
         let id = ctx.module.fresh_id();
         let mut ops = vec![Operand::IdRef(var)];
         for _ in &path {
@@ -242,6 +294,30 @@ pub(in crate::passes) fn rewrite_collapsed_buffer(
             }
 
             let original_pointee = result_type.and_then(|ty| ptr_pointee(&types, ty));
+
+            let typed_element_path = (|| {
+                if !prepend_member0 {
+                    return None;
+                }
+                let element = runtime_array_block_element_type(&types, block_ty)?;
+                direct_buffer_element_access(
+                    ctx,
+                    &types,
+                    *value_types.get(&pid)?,
+                    element,
+                    &ctx.module.functions[entry_idx].blocks[bi].instructions[ii],
+                )
+            })();
+            if let Some(pointee) = typed_element_path {
+                let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, pointee);
+                let mut operands =
+                    vec![Operand::IdRef(var), Operand::IdRef(u0), Operand::IdRef(u0)];
+                operands.extend(old_indices);
+                let inst = &mut ctx.module.functions[entry_idx].blocks[bi].instructions[ii];
+                inst.operands = operands;
+                inst.result_type = Some(ptr_ty);
+                continue;
+            }
 
             // A metadata-gated buffer can retain an aggregate LLVM GEP even when its descriptor
             // interface is necessarily represented as `{ RuntimeArray<scalar> }`. The emitted
@@ -794,8 +870,10 @@ pub(in crate::passes) fn rewrite_pointer_storage(
                             .opcode = Op::InBoundsAccessChain;
                     }
                 }
-                if target_sc == StorageClass::Workgroup
-                    && op == Op::PtrAccessChain
+                if matches!(
+                    target_sc,
+                    StorageClass::Workgroup | StorageClass::TaskPayloadWorkgroupEXT
+                ) && op == Op::PtrAccessChain
                     && base.is_some_and(|id| direct_roots.contains(&id))
                 {
                     let inst = ctx.module.functions[entry_idx].blocks[bi].instructions[ii].clone();

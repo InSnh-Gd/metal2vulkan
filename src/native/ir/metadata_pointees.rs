@@ -18,7 +18,7 @@ impl LlModule {
             return;
         };
         for (idx, (name, ty)) in entry.params.iter().enumerate() {
-            if !matches!(ty, LlType::Ptr(1..=3)) {
+            if !matches!(ty, LlType::Ptr(1..=3 | 6 | 7)) {
                 continue;
             }
             let Some(layout) = kern.layout_of(idx as u32) else {
@@ -70,7 +70,7 @@ impl LlModule {
         };
         let phi_gep_sources = cross_buffer_pointer_phi_gep_sources(entry);
         for (idx, (name, ty)) in entry.params.iter().enumerate() {
-            if !matches!(ty, LlType::Ptr(1..=3)) {
+            if !matches!(ty, LlType::Ptr(1..=3 | 6 | 7)) {
                 continue;
             }
             let key = (entry.name.clone(), name.clone());

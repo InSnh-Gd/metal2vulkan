@@ -26,7 +26,22 @@ impl Ctx {
         let v = self.module.header.as_ref().map(|h| h.version).unwrap_or(0);
         // version word: high byte major, next minor. 1.4 = 0x00010400.
         if v >= 0x0001_0400 {
-            self.interface.push(var);
+            if !self.interface.contains(&var) {
+                self.interface.push(var);
+            }
+            // Finalization may already have emitted OpEntryPoint before a late resource-producing
+            // pass asks for this variable. SPIR-V 1.4 requires that interface to name it too.
+            for entry_point in &mut self.module.entry_points {
+                if entry_point.class.opcode == Op::EntryPoint
+                    && !entry_point
+                        .operands
+                        .iter()
+                        .skip(3)
+                        .any(|operand| operand == &Operand::IdRef(var))
+                {
+                    entry_point.operands.push(Operand::IdRef(var));
+                }
+            }
         }
     }
 
@@ -80,29 +95,6 @@ impl Ctx {
         let sty = self.ty_sampler();
         let var = self.placeholder_descriptor(sty, binding);
         self.default_sampler_var = Some(var);
-        Ok(var)
-    }
-
-    /// Lazily create a default (null) 2D float texture resource for `air.get_null_texture_2d()`.
-    /// Metal's `[[function_constant]]`-gated optional attachments resolve (with our FCs folded off) to
-    /// a "null texture" the shader still threads through phis and may sample (yielding 0). We bind one
-    /// real `OpTypeImage` 2D-float UniformConstant variable in a free texture-ABI binding and load it;
-    /// sampling it is valid (reads as the unbound-descriptor default). Memoized across all uses so the
-    /// phi-merged values share one image id and type.
-    pub(in crate::passes) fn default_null_image_of(
-        &mut self,
-        dim: Dim,
-        arrayed: bool,
-    ) -> Result<Word, String> {
-        if let Some(&v) = self.default_null_image_vars.get(&(dim, arrayed)) {
-            return Ok(v);
-        }
-        let layout = self.descriptor_layout;
-        let binding = allocate_default_texture_binding(&self.module, layout)
-            .ok_or_else(|| "no free texture binding for synthesized null image".to_string())?;
-        let img_ty = self.ty_image(dim, arrayed, ImageComp::Float);
-        let var = self.placeholder_descriptor(img_ty, binding);
-        self.default_null_image_vars.insert((dim, arrayed), var);
         Ok(var)
     }
 

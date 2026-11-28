@@ -3,7 +3,7 @@
 //! AIR lowering, typed parsing, and [`Emitter`] with a different buffer or CFG model. `lib.rs`
 //! selects among them from emitter errors and owned structural facts before validation.
 
-use super::ir::{LlType, LlValue, TypedValue};
+use super::ir::{LlFunction, LlType, LlValue, TypedValue};
 use super::*;
 use crate::meta;
 
@@ -15,6 +15,7 @@ pub fn emit_vulkan_spirv(san_ll: &str) -> Result<Vec<u8>, String> {
         kern.as_ref(),
         entry_name.as_deref(),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )?
     .into_bytes())
 }
@@ -44,8 +45,9 @@ pub(crate) fn emit_vulkan_spirv_with_sidecar(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
-    emit_vulkan_spirv_with_outcome(san_ll, kern, entry_name, buffer_layouts)
+    emit_vulkan_spirv_with_outcome(san_ll, kern, entry_name, buffer_layouts, direct_buffers)
         .map_err(|failure| failure.error)
 }
 
@@ -54,8 +56,16 @@ pub(crate) fn emit_vulkan_spirv_with_outcome(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, crate::emit_sidecar::EmissionFailure> {
-    emit_vulkan_spirv_inner(san_ll, false, kern, entry_name, buffer_layouts)
+    emit_vulkan_spirv_inner(
+        san_ll,
+        false,
+        kern,
+        entry_name,
+        buffer_layouts,
+        direct_buffers,
+    )
 }
 
 /// Re-emit with the narrowly scoped primitive metadata inference for a cross-buffer pointer phi.
@@ -68,6 +78,7 @@ pub fn emit_vulkan_spirv_with_primitive_phi_metadata(san_ll: &str) -> Result<Vec
         kern.as_ref(),
         entry_name.as_deref(),
         kern.as_ref().map(|meta| &meta.buffer_layouts),
+        &HashSet::new(),
     )?
     .into_bytes())
 }
@@ -77,9 +88,17 @@ pub(crate) fn emit_vulkan_spirv_with_primitive_phi_metadata_sidecar(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
-    emit_vulkan_spirv_inner(san_ll, true, kern, entry_name, buffer_layouts)
-        .map_err(|failure| failure.error)
+    emit_vulkan_spirv_inner(
+        san_ll,
+        true,
+        kern,
+        entry_name,
+        buffer_layouts,
+        direct_buffers,
+    )
+    .map_err(|failure| failure.error)
 }
 
 fn emit_vulkan_spirv_inner(
@@ -88,6 +107,7 @@ fn emit_vulkan_spirv_inner(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, crate::emit_sidecar::EmissionFailure> {
     // Apply the shared pre-emit AIR-text lowering before parse. Alternate constructions see it
     // because the production entry applies it before re-emission; this entry's copy is retained for
@@ -127,6 +147,7 @@ fn emit_vulkan_spirv_inner(
             kern,
             entry_name,
             buffer_layouts,
+            direct_buffers,
             // Splicing a multi-block helper into its caller enlarges the entry CFG exactly as the
             // pointer-consumer inliner does; select the bounded whole-CFG constructor from that
             // fact.
@@ -180,20 +201,35 @@ fn emit_lowered_air_text(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
     requires_relooper: bool,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, crate::emit_sidecar::EmissionFailure> {
     let retry_debug = crate::env_vars::retry_debug();
     let san_ll = san_ll.to_string();
     let mut parsed = if primitive_phi_metadata {
-        LlModule::parse_with_primitive_phi_metadata_and_stage_meta(&san_ll, kern, entry_name)
+        LlModule::parse_with_primitive_phi_metadata_and_stage_meta(
+            &san_ll,
+            kern,
+            entry_name,
+            direct_buffers,
+        )
     } else {
-        LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)
+        LlModule::parse_with_stage_meta_and_direct_buffers(
+            &san_ll,
+            kern,
+            entry_name,
+            direct_buffers,
+        )
     }
     .map_err(crate::emit_sidecar::EmissionFailure::from_error)?;
-    let requires_device_addresses = requires_device_address_model(&parsed);
+    let large_buffer_roots = large_buffer_addressing_roots(&parsed);
+    let large_buffer_addressing = !large_buffer_roots.is_empty();
+    let requires_device_addresses =
+        large_buffer_addressing || requires_device_pointer_model(&parsed);
     if retry_debug {
         eprintln!(
-            "[retry-debug] native emit: requires_device_addresses={requires_device_addresses}"
+            "[retry-debug] native emit: requires_device_addresses={requires_device_addresses} \
+             large_buffer_addressing={large_buffer_addressing}"
         );
     }
     // A metadata-owned aggregate cannot replace a scalar/vector pointee while preserving the source
@@ -260,6 +296,9 @@ fn emit_lowered_air_text(
     if requires_device_addresses {
         emitter = emitter.with_bda_device_pointers();
     }
+    if large_buffer_addressing {
+        emitter = emitter.with_large_buffer_addressing(large_buffer_roots);
+    }
     if requires_relooper {
         emitter = emitter.with_relooper_feed();
     }
@@ -271,12 +310,44 @@ fn emit_lowered_air_text(
     Ok(emitted)
 }
 
+fn local_allocation_roots(function: &ir::LlFunction, value: &str) -> HashSet<String> {
+    let mut roots = HashSet::new();
+    let mut pending = vec![value.to_string()];
+    let mut seen = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(inst) = function
+            .carrier_insts()
+            .find(|inst| inst.result.as_deref() == Some(name.as_str()))
+        else {
+            continue;
+        };
+        if inst.alloca_ty().is_some() {
+            roots.insert(name);
+        } else if let Some(gep) = inst.gep().as_deref() {
+            if let LlValue::Local(base) = &gep.base.value {
+                pending.push(base.clone());
+            }
+        } else if let Some((_, base)) = inst.identity_ptr_bitcast() {
+            pending.push(base.to_string());
+        } else if inst.opcode == "freeze"
+            || inst.phi_incoming().is_some()
+            || inst.select_arms().is_some()
+        {
+            inst.visit_uses(|source| pending.push(source.to_string()));
+        }
+    }
+    roots
+}
+
 fn pointer_parameter_roots(function: &ir::LlFunction, value: &str) -> HashSet<usize> {
     let params = function
         .params
         .iter()
         .enumerate()
-        .filter(|(_, (_, ty))| matches!(ty, LlType::Ptr(1)))
+        .filter(|(_, (_, ty))| matches!(ty, LlType::Ptr(0..=2)))
         .map(|(index, (name, _))| (name.as_str(), index))
         .collect::<HashMap<_, _>>();
     let mut roots = HashSet::new();
@@ -302,8 +373,31 @@ fn pointer_parameter_roots(function: &ir::LlFunction, value: &str) -> HashSet<us
             }
         } else if let Some((_, base)) = inst.identity_ptr_bitcast() {
             pending.push(base.to_string());
-        } else if inst.opcode == "freeze"
-            || inst.phi_incoming().is_some()
+        } else if let Some(load) = inst.load().as_deref() {
+            if let LlValue::Local(slot) = &load.ptr.value {
+                let allocations = local_allocation_roots(function, slot);
+                if !allocations.is_empty() {
+                    for store in function
+                        .carrier_insts()
+                        .filter_map(|inst| inst.store().as_deref())
+                    {
+                        if let (LlValue::Local(value), LlValue::Local(destination)) =
+                            (&store.0.value, &store.1.value)
+                        {
+                            if matches!(store.0.ty, LlType::Ptr(_))
+                                && !local_allocation_roots(function, destination)
+                                    .is_disjoint(&allocations)
+                            {
+                                pending.push(value.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if matches!(
+            inst.opcode.as_str(),
+            "freeze" | "ptrtoint" | "inttoptr" | "add" | "sub"
+        ) || inst.phi_incoming().is_some()
             || inst.select_arms().is_some()
         {
             inst.visit_uses(|source| pending.push(source.to_string()));
@@ -312,13 +406,650 @@ fn pointer_parameter_roots(function: &ir::LlFunction, value: &str) -> HashSet<us
     roots
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IntRange {
+    min: i128,
+    max: i128,
+}
+
+impl IntRange {
+    const ZERO: Self = Self { min: 0, max: 0 };
+
+    fn point(value: i128) -> Self {
+        Self {
+            min: value,
+            max: value,
+        }
+    }
+
+    fn full() -> Self {
+        Self {
+            min: i128::MIN,
+            max: i128::MAX,
+        }
+    }
+
+    fn signed(bits: u32) -> Self {
+        if bits == 0 || bits >= 127 {
+            return Self::full();
+        }
+        let half = 1i128 << (bits - 1);
+        Self {
+            min: -half,
+            max: half - 1,
+        }
+    }
+
+    fn unsigned(bits: u32) -> Self {
+        if bits == 0 || bits >= 127 {
+            return Self::full();
+        }
+        Self {
+            min: 0,
+            max: (1i128 << bits) - 1,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    fn checked_add(self, other: Self) -> Self {
+        self.min
+            .checked_add(other.min)
+            .zip(self.max.checked_add(other.max))
+            .map_or_else(Self::full, |(min, max)| Self { min, max })
+    }
+
+    fn checked_sub(self, other: Self) -> Self {
+        self.min
+            .checked_sub(other.max)
+            .zip(self.max.checked_sub(other.min))
+            .map_or_else(Self::full, |(min, max)| Self { min, max })
+    }
+
+    fn checked_mul(self, other: Self) -> Self {
+        let products = [
+            self.min.checked_mul(other.min),
+            self.min.checked_mul(other.max),
+            self.max.checked_mul(other.min),
+            self.max.checked_mul(other.max),
+        ];
+        let [Some(first), Some(second), Some(third), Some(fourth)] = products else {
+            return Self::full();
+        };
+        Self {
+            min: first.min(second).min(third).min(fourth),
+            max: first.max(second).max(third).max(fourth),
+        }
+    }
+
+    fn scaled(self, factor: u64) -> Self {
+        self.checked_mul(Self::point(i128::from(factor)))
+    }
+
+    fn clamp(self, bounds: Self) -> Self {
+        let min = self.min.max(bounds.min);
+        let max = self.max.min(bounds.max);
+        if min <= max {
+            Self { min, max }
+        } else {
+            Self::full()
+        }
+    }
+
+    fn needs_64bit_addressing(self) -> bool {
+        self.max > i128::from(u32::MAX) || self.min < i128::from(i32::MIN)
+    }
+}
+
+fn integer_bits(parsed: &LlModule, ty: &LlType) -> Option<u32> {
+    match parsed.resolve_known_type(ty) {
+        LlType::Int(bits) => Some(bits),
+        _ => None,
+    }
+}
+
+fn unsigned_constant(value: &LlValue, bits: u32) -> Option<u128> {
+    if bits > 128 {
+        return None;
+    }
+    let mask = if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    let value = match value {
+        LlValue::Zero => 0,
+        LlValue::Int(value) | LlValue::Hex(value) => u128::from(*value),
+        LlValue::SignedInt(value) => *value as i128 as u128,
+        _ => return None,
+    };
+    Some(value & mask)
+}
+
+fn signed_constant(value: &LlValue, bits: u32) -> Option<i128> {
+    let value = unsigned_constant(value, bits)?;
+    if bits == 0 {
+        return None;
+    }
+    if bits == 128 {
+        return Some(value as i128);
+    }
+    let sign = 1u128 << (bits - 1);
+    if value & sign == 0 {
+        return Some(value as i128);
+    }
+    let extended = value | (!0u128 << bits);
+    Some(extended as i128)
+}
+
+fn size_align(parsed: &LlModule, ty: &LlType) -> Option<(u64, u64)> {
+    crate::layout::raw_size_align(
+        ty,
+        &|ty| Ok::<LlType, String>(parsed.resolve_known_type(ty)),
+        parsed.air_data_layout.as_ref(),
+    )
+    .ok()
+}
+
+fn member_offset(parsed: &LlModule, fields: &[LlType], member: usize) -> Option<u64> {
+    let field = fields.get(member)?;
+    let mut offset = 0u64;
+    for field in &fields[..member] {
+        let (size, align) = size_align(parsed, field)?;
+        if align == 0 {
+            return None;
+        }
+        offset = offset.div_ceil(align).checked_mul(align)?;
+        offset = offset.checked_add(size)?;
+    }
+    let (_, align) = size_align(parsed, field)?;
+    if align == 0 {
+        return None;
+    }
+    offset.div_ceil(align).checked_mul(align)
+}
+
+fn integer_range(
+    parsed: &LlModule,
+    defs: &HashMap<&str, &crate::native::tir::TirInst>,
+    ty: &LlType,
+    value: &LlValue,
+    visiting: &mut HashSet<String>,
+) -> IntRange {
+    let Some(bits) = integer_bits(parsed, ty) else {
+        return IntRange::full();
+    };
+    let fallback = IntRange::signed(bits);
+    if let Some(value) = signed_constant(value, bits) {
+        return IntRange::point(value);
+    }
+    let LlValue::Local(name) = value else {
+        return fallback;
+    };
+    let Some(inst) = defs.get(name.as_str()) else {
+        return fallback;
+    };
+    if !visiting.insert(name.clone()) {
+        return fallback;
+    }
+
+    let operands = inst
+        .operands
+        .iter()
+        .filter_map(crate::native::tir::TirOperand::as_typed_value)
+        .collect::<Vec<_>>();
+    let range = match inst.opcode.as_str() {
+        "freeze" => operands.first().map_or(fallback, |operand| {
+            integer_range(parsed, defs, &operand.ty, &operand.value, visiting)
+        }),
+        "select" => {
+            inst.select_arms().as_ref().map_or(fallback, |arms| {
+                integer_range(parsed, defs, &arms.0.ty, &arms.0.value, visiting).union(
+                    integer_range(parsed, defs, &arms.1.ty, &arms.1.value, visiting),
+                )
+            })
+        }
+        "phi" => inst
+            .phi_incoming()
+            .as_ref()
+            .map_or(fallback, |(ty, incoming)| {
+                let mut values = incoming.iter();
+                let Some((first, _)) = values.next() else {
+                    return fallback;
+                };
+                values.fold(
+                    integer_range(parsed, defs, ty, first, visiting),
+                    |range, (value, _)| {
+                        range.union(integer_range(parsed, defs, ty, value, visiting))
+                    },
+                )
+            }),
+        "and" => operands
+            .iter()
+            .find_map(|operand| {
+                let mask = unsigned_constant(&operand.value, bits)?;
+                (bits > 0 && mask < (1u128 << (bits - 1))).then(|| IntRange {
+                    min: 0,
+                    max: mask.min(i128::MAX as u128) as i128,
+                })
+            })
+            .unwrap_or(fallback),
+        "or" | "xor" if operands.len() == 2 => {
+            let zero_lhs = unsigned_constant(&operands[0].value, bits) == Some(0);
+            let zero_rhs = unsigned_constant(&operands[1].value, bits) == Some(0);
+            if zero_lhs {
+                integer_range(parsed, defs, &operands[1].ty, &operands[1].value, visiting)
+            } else if zero_rhs {
+                integer_range(parsed, defs, &operands[0].ty, &operands[0].value, visiting)
+            } else {
+                fallback
+            }
+        }
+        "add" | "sub" | "mul" if operands.len() == 2 => {
+            let lhs = integer_range(parsed, defs, &operands[0].ty, &operands[0].value, visiting);
+            let rhs = integer_range(parsed, defs, &operands[1].ty, &operands[1].value, visiting);
+            match inst.opcode.as_str() {
+                "add" => lhs.checked_add(rhs),
+                "sub" => lhs.checked_sub(rhs),
+                _ => lhs.checked_mul(rhs),
+            }
+        }
+        "shl" if operands.len() == 2 => {
+            let shift = signed_constant(&operands[1].value, bits)
+                .and_then(|shift| u32::try_from(shift).ok());
+            shift
+                .and_then(|shift| {
+                    (shift < bits && shift < 64).then(|| {
+                        integer_range(parsed, defs, &operands[0].ty, &operands[0].value, visiting)
+                            .scaled(1u64 << shift)
+                    })
+                })
+                .unwrap_or(fallback)
+        }
+        "zext" => operands.first().map_or(fallback, |operand| {
+            integer_bits(parsed, &operand.ty)
+                .map_or(fallback, IntRange::unsigned)
+                .clamp(IntRange::unsigned(bits))
+        }),
+        "sext" => operands.first().map_or(fallback, |operand| {
+            integer_range(parsed, defs, &operand.ty, &operand.value, visiting)
+                .clamp(IntRange::signed(bits))
+        }),
+        "trunc" => fallback,
+        _ => fallback,
+    };
+    visiting.remove(name);
+    // Integer arithmetic wraps modulo the declared width. An interval that crosses the signed
+    // domain therefore cannot be narrowed by intersecting it with that domain: wrapping can place
+    // the result on the opposite side. Keep the whole domain whenever overflow is possible.
+    if range.min < fallback.min || range.max > fallback.max {
+        fallback
+    } else {
+        range
+    }
+}
+
+fn gep_byte_offset_range(
+    parsed: &LlModule,
+    source_ty: &LlType,
+    indices: &[TypedValue],
+    mut index_range: impl FnMut(&TypedValue) -> IntRange,
+) -> Option<IntRange> {
+    let mut offset = IntRange::ZERO;
+    let mut cur = parsed.resolve_known_type(source_ty);
+    for (position, index) in indices.iter().enumerate() {
+        if position == 0 {
+            let (stride, _) = size_align(parsed, &cur)?;
+            offset = offset.checked_add(index_range(index).scaled(stride));
+            continue;
+        }
+        match cur {
+            LlType::Struct(fields) => {
+                let member = signed_constant(&index.value, integer_bits(parsed, &index.ty)?)?;
+                let member = usize::try_from(member).ok()?;
+                let field = fields.get(member)?.clone();
+                offset = offset.checked_add(IntRange::point(i128::from(member_offset(
+                    parsed, &fields, member,
+                )?)));
+                cur = parsed.resolve_known_type(&field);
+            }
+            LlType::Array(elem, _) => {
+                let (size, align) = size_align(parsed, &elem)?;
+                if align == 0 {
+                    return None;
+                }
+                let stride = size.div_ceil(align).checked_mul(align)?;
+                offset = offset.checked_add(index_range(index).scaled(stride));
+                cur = parsed.resolve_known_type(&elem);
+            }
+            LlType::Vector(elem, _) => {
+                let (stride, _) = size_align(parsed, &elem)?;
+                offset = offset.checked_add(index_range(index).scaled(stride));
+                cur = parsed.resolve_known_type(&elem);
+            }
+            _ => return None,
+        }
+    }
+    Some(offset)
+}
+
+pub(super) fn constant_gep_byte_offset(
+    parsed: &LlModule,
+    gep: &crate::native::ir::LlGep,
+) -> Option<i128> {
+    let offset = gep_byte_offset_range(parsed, &gep.source_ty, &gep.indices, |index| {
+        integer_bits(parsed, &index.ty)
+            .and_then(|bits| signed_constant(&index.value, bits))
+            .map_or_else(IntRange::full, IntRange::point)
+    })?;
+    (offset.min == offset.max).then_some(offset.min)
+}
+
+fn merge_root_ranges(into: &mut HashMap<usize, IntRange>, from: &HashMap<usize, IntRange>) {
+    for (root, range) in from {
+        into.entry(*root)
+            .and_modify(|current| *current = current.union(*range))
+            .or_insert(*range);
+    }
+}
+
+fn pointer_root_ranges(
+    parsed: &LlModule,
+    function: &LlFunction,
+    defs: &HashMap<&str, &crate::native::tir::TirInst>,
+    value: &LlValue,
+    visiting: &mut HashSet<String>,
+) -> Option<HashMap<usize, IntRange>> {
+    if let LlValue::Local(name) = value {
+        if let Some(index) = function
+            .params
+            .iter()
+            .position(|(param, ty)| param == name && matches!(ty, LlType::Ptr(0..=2)))
+        {
+            return Some(HashMap::from([(index, IntRange::ZERO)]));
+        }
+    }
+    let LlValue::Local(name) = value else {
+        return None;
+    };
+    let inst = defs.get(name.as_str())?;
+    if !visiting.insert(name.clone()) {
+        return None;
+    }
+    let ranges = if let Some(gep) = inst.gep().as_deref() {
+        let ranges = pointer_root_ranges(parsed, function, defs, &gep.base.value, visiting)?;
+        let offset = gep_byte_offset_range(parsed, &gep.source_ty, &gep.indices, |index| {
+            integer_range(parsed, defs, &index.ty, &index.value, &mut HashSet::new())
+        })?;
+        Some(
+            ranges
+                .into_iter()
+                .map(|(root, range)| (root, range.checked_add(offset)))
+                .collect(),
+        )
+    } else if let Some((_, base)) = inst.identity_ptr_bitcast() {
+        pointer_root_ranges(
+            parsed,
+            function,
+            defs,
+            &LlValue::Local(base.to_string()),
+            visiting,
+        )
+    } else if inst.opcode == "freeze" {
+        let operand = inst.operands.first().and_then(|op| op.as_typed_value())?;
+        pointer_root_ranges(parsed, function, defs, &operand.value, visiting)
+    } else if let Some(arms) = inst.select_arms().as_ref() {
+        let mut ranges = pointer_root_ranges(parsed, function, defs, &arms.0.value, visiting)?;
+        merge_root_ranges(
+            &mut ranges,
+            &pointer_root_ranges(parsed, function, defs, &arms.1.value, visiting)?,
+        );
+        Some(ranges)
+    } else if let Some((_, incoming)) = inst.phi_incoming().as_ref() {
+        let mut ranges = HashMap::new();
+        for (value, _) in incoming {
+            merge_root_ranges(
+                &mut ranges,
+                &pointer_root_ranges(parsed, function, defs, value, visiting)?,
+            );
+        }
+        Some(ranges)
+    } else {
+        None
+    };
+    visiting.remove(name);
+    ranges
+}
+
+pub(super) fn large_buffer_addressing_roots(parsed: &LlModule) -> HashSet<(String, String)> {
+    let functions_by_name = parsed
+        .functions
+        .iter()
+        .map(|function| (function.name.as_str(), function))
+        .collect::<HashMap<_, _>>();
+    let mut large_params = parsed
+        .metadata_data_buffer_params
+        .iter()
+        .filter(|key| !parsed.metadata_argument_buffer_params.contains(key))
+        .filter_map(|(function_name, parameter_name)| {
+            let function = functions_by_name.get(function_name.as_str())?;
+            function
+                .params
+                .iter()
+                .position(|(name, ty)| name == parameter_name && matches!(ty, LlType::Ptr(0..=2)))
+                .map(|index| (function_name.clone(), index))
+        })
+        .collect::<HashSet<_>>();
+    if large_params.is_empty() {
+        return HashSet::new();
+    }
+
+    // A direct entry buffer can reach a helper through another GEP/bitcast/phi. Propagate the
+    // "rooted in an ordinary top-level buffer" fact across call edges before looking at indexing.
+    loop {
+        let mut additions = Vec::new();
+        for function in &parsed.functions {
+            for inst in function.carrier_insts() {
+                let Some(call) = inst.call().as_deref() else {
+                    continue;
+                };
+                let Some(callee) = functions_by_name.get(call.callee.as_str()) else {
+                    continue;
+                };
+                for (callee_index, argument) in call.args.iter().enumerate() {
+                    let LlValue::Local(argument_name) = &argument.value else {
+                        continue;
+                    };
+                    if !pointer_parameter_roots(function, argument_name)
+                        .into_iter()
+                        .any(|index| large_params.contains(&(function.name.clone(), index)))
+                    {
+                        continue;
+                    }
+                    let Some((_, callee_ty)) = callee.params.get(callee_index) else {
+                        continue;
+                    };
+                    if matches!(callee_ty, LlType::Ptr(0..=2))
+                        && !large_params.contains(&(call.callee.clone(), callee_index))
+                    {
+                        additions.push((call.callee.clone(), callee_index));
+                    }
+                }
+            }
+        }
+        if additions.is_empty() {
+            break;
+        }
+        large_params.extend(additions);
+    }
+
+    let mut selected = HashSet::new();
+    for function in &parsed.functions {
+        let defs = function
+            .carrier_insts()
+            .filter_map(|inst| inst.result.as_deref().map(|result| (result, inst)))
+            .collect::<HashMap<_, _>>();
+        for inst in function.carrier_insts() {
+            if inst.opcode == "ptrtoint" {
+                let mut roots = HashSet::new();
+                inst.visit_uses(|source| roots.extend(pointer_parameter_roots(function, source)));
+                selected.extend(
+                    roots
+                        .into_iter()
+                        .filter(|index| large_params.contains(&(function.name.clone(), *index)))
+                        .filter_map(|index| function.params.get(index))
+                        .map(|(name, _)| (function.name.clone(), name.clone())),
+                );
+            }
+            let Some(gep) = inst.gep().as_deref() else {
+                continue;
+            };
+            let LlValue::Local(base) = &gep.base.value else {
+                continue;
+            };
+            let Some(result) = inst.result.as_deref() else {
+                continue;
+            };
+            let declared_wide_index = gep.indices.iter().any(|index| {
+                let Some(bits) = integer_bits(parsed, &index.ty) else {
+                    return false;
+                };
+                bits > 32 && unsigned_constant(&index.value, bits).is_none()
+            });
+            let root_ranges = pointer_root_ranges(
+                parsed,
+                function,
+                &defs,
+                &LlValue::Local(result.to_string()),
+                &mut HashSet::new(),
+            );
+            let mut wide_roots = root_ranges
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .filter_map(|(root, range)| range.needs_64bit_addressing().then_some(*root))
+                .collect::<HashSet<_>>();
+            if declared_wide_index {
+                wide_roots.extend(pointer_parameter_roots(function, base));
+            }
+            if root_ranges.is_none() {
+                let local_offset =
+                    gep_byte_offset_range(parsed, &gep.source_ty, &gep.indices, |index| {
+                        integer_range(parsed, &defs, &index.ty, &index.value, &mut HashSet::new())
+                    });
+                if local_offset.is_some_and(IntRange::needs_64bit_addressing) {
+                    wide_roots.extend(pointer_parameter_roots(function, base));
+                }
+            }
+            selected.extend(
+                wide_roots
+                    .into_iter()
+                    .filter(|index| large_params.contains(&(function.name.clone(), *index)))
+                    .filter_map(|index| function.params.get(index))
+                    .map(|(name, _)| (function.name.clone(), name.clone())),
+            );
+        }
+    }
+
+    for function in &parsed.functions {
+        for inst in function.carrier_insts() {
+            let Some(call) = inst.call().as_deref() else {
+                continue;
+            };
+            if !crate::air_intrinsics::is_icb_intrinsic(&call.callee) {
+                continue;
+            }
+            for arg in &call.args {
+                let LlValue::Local(arg_name) = &arg.value else {
+                    continue;
+                };
+                if !matches!(arg.ty, LlType::Ptr(1 | 2)) {
+                    continue;
+                }
+                selected.extend(
+                    pointer_parameter_roots(function, arg_name)
+                        .into_iter()
+                        .filter(|index| large_params.contains(&(function.name.clone(), *index)))
+                        .filter_map(|index| function.params.get(index))
+                        .map(|(name, _)| (function.name.clone(), name.clone())),
+                );
+            }
+        }
+    }
+    // A qualifying GEP may live in a helper. The helper parameter is then not a table root, so
+    // select the caller-side roots that reach it as well. This keeps the checked table row attached
+    // across the call (the emitter later inlines that boundary) without physicalizing unrelated
+    // direct buffers such as an argument buffer whose only GEPs use constants.
+    loop {
+        let mut additions = HashSet::new();
+        for function in &parsed.functions {
+            for inst in function.carrier_insts() {
+                let Some(call) = inst.call().as_deref() else {
+                    continue;
+                };
+                let Some(callee) = functions_by_name.get(call.callee.as_str()) else {
+                    continue;
+                };
+                for (callee_index, argument) in call.args.iter().enumerate() {
+                    let Some((callee_param, _)) = callee.params.get(callee_index) else {
+                        continue;
+                    };
+                    if !selected.contains(&(call.callee.clone(), callee_param.clone())) {
+                        continue;
+                    }
+                    let LlValue::Local(argument_name) = &argument.value else {
+                        continue;
+                    };
+                    additions.extend(
+                        pointer_parameter_roots(function, argument_name)
+                            .into_iter()
+                            .filter_map(|index| function.params.get(index))
+                            .map(|(name, _)| (function.name.clone(), name.clone())),
+                    );
+                }
+            }
+        }
+        let previous_len = selected.len();
+        selected.extend(additions);
+        if selected.len() == previous_len {
+            break;
+        }
+    }
+    selected
+}
+
+pub(super) fn requires_large_buffer_addressing(parsed: &LlModule) -> bool {
+    !large_buffer_addressing_roots(parsed).is_empty()
+}
+
+/// Whether the typed AIR graph uses a reconstructed device pointer as a byte address, or an
+/// ordinary top-level buffer through a runtime 64-bit GEP.
+pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
+    requires_device_pointer_model(parsed) || requires_large_buffer_addressing(parsed)
+}
+
 /// Whether the typed AIR graph uses a reconstructed device pointer as a byte address.
 ///
 /// Pointer-shaped values also carry opaque texture and acceleration-structure handles in AIR. Their
 /// type alone must not select PhysicalStorageBuffer64. Start from runtime pointer-producing loads or
 /// `inttoptr`, propagate through pointer-preserving SSA nodes, and require the address model only at a
 /// memory/address consumer (or a stable ABI operation whose contract consumes a device address).
-pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
+fn requires_device_pointer_model(parsed: &LlModule) -> bool {
+    if parsed.functions.iter().any(|function| {
+        function.carrier_insts().any(|inst| {
+            inst.call().as_deref().is_some_and(|call| {
+                crate::air_intrinsics::is_icb_intrinsic(&call.callee)
+                    || call.callee == "__m2v.rq.prim_table_bda"
+            })
+        })
+    }) {
+        return true;
+    }
     fn local_is(value: &LlValue, values: &HashSet<String>) -> bool {
         matches!(value, LlValue::Local(name) if values.contains(name))
     }
@@ -425,7 +1156,7 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
     let mut address_consuming_params = HashSet::<(String, usize)>::new();
     for function in &parsed.functions {
         for (index, (param, ty)) in function.params.iter().enumerate() {
-            if !matches!(ty, LlType::Ptr(1)) {
+            if !matches!(ty, LlType::Ptr(1 | 2)) {
                 continue;
             }
             let consumed = function.carrier_insts().any(|inst| {
@@ -572,13 +1303,12 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
                 _ => None,
             })
             .collect::<HashSet<_>>();
-        // Pointer payloads loaded from a constant argument buffer remain byte values unless they
-        // cross a helper/atomic ABI boundary that consumes them as device addresses. Keep that
-        // distinction explicit: direct null/payload comparisons retain their logical raw lowering,
-        // while helper-connected memory pointers select BDA before either function is emitted.
+        // Both device and constant pointers loaded from an argument buffer are addresses when
+        // dereferenced or offset. Opaque resource handles used only by AIR texture calls and plain
+        // null comparisons remain payloads and do not select the physical address model.
         let mut argument_buffer_addresses = function
             .carrier_insts()
-            .filter(|inst| matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1))))
+            .filter(|inst| matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1 | 2))))
             .filter(|inst| {
                 inst.load()
                     .as_deref()
@@ -594,7 +1324,7 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
                     continue;
                 };
                 if argument_buffer_addresses.contains(result)
-                    || !matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1)))
+                    || !matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1 | 2)))
                 {
                     continue;
                 }
@@ -703,7 +1433,7 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
         let mut addresses = function
             .carrier_insts()
             .filter(|inst| {
-                matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1)))
+                matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1 | 2)))
                     || (matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(0)))
                         && inst
                             .result
@@ -717,7 +1447,7 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
                     // seed only when the entry metadata declares the array contract; ordinary
                     // local pointer staging must remain in the logical address model.
                     return inst.load().as_deref().is_some_and(|load| {
-                        matches!(load.ptr.ty, LlType::Ptr(1)) || has_device_buffer_array
+                        matches!(load.ptr.ty, LlType::Ptr(1 | 2)) || has_device_buffer_array
                     });
                 }
                 if inst.opcode != "inttoptr" {
@@ -750,10 +1480,7 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
                     continue;
                 };
                 if addresses.contains(result)
-                    || !matches!(
-                        inst.result_ty.as_ref(),
-                        Some(LlType::Ptr(0) | LlType::Ptr(1))
-                    )
+                    || !matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(0..=2)))
                 {
                     continue;
                 }
@@ -851,6 +1578,7 @@ pub fn emit_vulkan_spirv_all_buffers_raw(san_ll: &str) -> Result<Vec<u8>, String
         kern.as_ref().map(|meta| &meta.buffer_layouts),
         &HashSet::new(),
         &HashSet::new(),
+        &HashSet::new(),
     )?
     .into_bytes())
 }
@@ -860,20 +1588,30 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
     known_ordinary_plan_rejections: &HashSet<String>,
     known_ownership_plan_rejections: &HashSet<String>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
-    let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
-    mark_all_device_buffers_raw(&mut parsed, false);
-    finalize_all_buffers_raw_emission(
-        Emitter::new(parsed).with_known_plan_rejections(
-            known_ordinary_plan_rejections,
-            known_ownership_plan_rejections,
-        ),
-        buffer_layouts,
+    let mut parsed = LlModule::parse_with_stage_meta_and_direct_buffers(
         &san_ll,
-    )
+        kern,
+        entry_name,
+        direct_buffers,
+    )?;
+    let large_buffer_roots = large_buffer_addressing_roots(&parsed);
+    let large_buffer_addressing = !large_buffer_roots.is_empty();
+    mark_all_device_buffers_raw(&mut parsed, false);
+    let mut emitter = Emitter::new(parsed).with_known_plan_rejections(
+        known_ordinary_plan_rejections,
+        known_ownership_plan_rejections,
+    );
+    if large_buffer_addressing {
+        emitter = emitter
+            .with_bda_device_pointers()
+            .with_large_buffer_addressing(large_buffer_roots);
+    }
+    finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
 }
 
 /// Like [`emit_vulkan_spirv_all_buffers_raw`], but additionally models every threadgroup
@@ -893,6 +1631,7 @@ pub fn emit_vulkan_spirv_all_buffers_raw_with_workgroup(san_ll: &str) -> Result<
         kern.as_ref().map(|meta| &meta.buffer_layouts),
         &HashSet::new(),
         &HashSet::new(),
+        &HashSet::new(),
     )?
     .into_bytes())
 }
@@ -902,11 +1641,17 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_workgroup_sidecar(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
     known_ordinary_plan_rejections: &HashSet<String>,
     known_ownership_plan_rejections: &HashSet<String>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
-    let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
+    let mut parsed = LlModule::parse_with_stage_meta_and_direct_buffers(
+        &san_ll,
+        kern,
+        entry_name,
+        direct_buffers,
+    )?;
     mark_all_device_buffers_raw(&mut parsed, true);
     finalize_all_buffers_raw_emission(
         Emitter::new(parsed).with_known_plan_rejections(
@@ -932,6 +1677,7 @@ pub fn emit_vulkan_spirv_all_buffers_raw_relooper_feed(san_ll: &str) -> Result<V
             kern.as_ref(),
             entry_name.as_deref(),
             kern.as_ref().map(|meta| &meta.buffer_layouts),
+            &HashSet::new(),
         )?
         .into_bytes(),
     )
@@ -942,10 +1688,19 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_relooper_feed_with_sidecar(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
-    let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
-    let requires_device_addresses = requires_device_address_model(&parsed);
+    let mut parsed = LlModule::parse_with_stage_meta_and_direct_buffers(
+        &san_ll,
+        kern,
+        entry_name,
+        direct_buffers,
+    )?;
+    let large_buffer_roots = large_buffer_addressing_roots(&parsed);
+    let large_buffer_addressing = !large_buffer_roots.is_empty();
+    let requires_device_addresses =
+        large_buffer_addressing || requires_device_pointer_model(&parsed);
     mark_all_device_buffers_raw(&mut parsed, false);
     let mut emitter = Emitter::new(parsed).with_relooper_feed();
     if requires_device_addresses {
@@ -953,6 +1708,9 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_relooper_feed_with_sidecar(
         // construction must carry the same physical pointer representation selected by the primary
         // graph, otherwise integer atomics over float slots regress to illegal Logical bitcasts.
         emitter = emitter.with_bda_device_pointers();
+    }
+    if large_buffer_addressing {
+        emitter = emitter.with_large_buffer_addressing(large_buffer_roots);
     }
     finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
 }
@@ -978,6 +1736,7 @@ pub fn emit_vulkan_spirv_all_buffers_raw_bda(san_ll: &str) -> Result<Vec<u8>, St
         kern.as_ref().map(|meta| &meta.buffer_layouts),
         &HashSet::new(),
         &HashSet::new(),
+        &HashSet::new(),
     )?
     .into_bytes())
 }
@@ -987,11 +1746,17 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_bda_with_sidecar(
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
     known_ordinary_plan_rejections: &HashSet<String>,
     known_ownership_plan_rejections: &HashSet<String>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
-    let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
+    let mut parsed = LlModule::parse_with_stage_meta_and_direct_buffers(
+        &san_ll,
+        kern,
+        entry_name,
+        direct_buffers,
+    )?;
     mark_all_device_buffers_raw(&mut parsed, false);
     finalize_all_buffers_raw_emission(
         Emitter::new(parsed)
@@ -1017,7 +1782,7 @@ fn mark_all_device_buffers_raw(parsed: &mut LlModule, include_workgroup: bool) {
             let key = (function.name.clone(), name.clone());
             let raw = matches!(ty, ir::LlType::Ptr(1 | 2))
                 || metadata_buffers.contains(&key)
-                || (include_workgroup && matches!(ty, ir::LlType::Ptr(3)));
+                || (include_workgroup && matches!(ty, ir::LlType::Ptr(3 | 6)));
             if raw {
                 keys.push(key);
             }

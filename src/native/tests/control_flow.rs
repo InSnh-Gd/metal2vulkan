@@ -95,8 +95,9 @@ exit:
 !3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"bytes"}
 "#;
 
-    let emitted = crate::native::emit_vulkan_spirv_with_outcome(ll, None, Some("k"), None)
-        .expect("construct-tree emission remains an owned intermediate");
+    let emitted =
+        crate::native::emit_vulkan_spirv_with_outcome(ll, None, Some("k"), None, &HashSet::new())
+            .expect("construct-tree emission remains an owned intermediate");
     assert_eq!(
         emitted.sidecar.ownership_plan_rejected_functions,
         HashSet::from(["k".to_string()])
@@ -255,8 +256,9 @@ b:
 }
 "#;
 
-    let failure = crate::native::emit_vulkan_spirv_with_outcome(ll, None, Some("k"), None)
-        .expect_err("conflicting phi must fail after CFG planning");
+    let failure =
+        crate::native::emit_vulkan_spirv_with_outcome(ll, None, Some("k"), None, &HashSet::new())
+            .expect_err("conflicting phi must fail after CFG planning");
     assert!(
         failure
             .error
@@ -953,49 +955,8 @@ exit:
     ));
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
-    let asm = disassemble(&spv).expect("disassemble");
     let module = load_bytes(&spv).expect("load native spv");
-    let out_var = module
-        .annotations
-        .iter()
-        .find_map(|inst| {
-            let [
-                Operand::IdRef(id),
-                Operand::Decoration(Decoration::Binding),
-                Operand::LiteralBit32(1),
-            ] = inst.operands.as_slice()
-            else {
-                return None;
-            };
-            (variable_storage_class(&module, *id) == Some(StorageClass::StorageBuffer))
-                .then_some(*id)
-        })
-        .expect("binding 1 storage buffer");
-    let storage_ptrs = module
-        .functions
-        .iter()
-        .flat_map(|func| &func.blocks)
-        .flat_map(|block| &block.instructions)
-        .filter_map(|inst| {
-            (inst.class.opcode == Op::InBoundsAccessChain
-                && inst.operands.first() == Some(&Operand::IdRef(out_var)))
-            .then_some(inst.result_id?)
-        })
-        .collect::<HashSet<_>>();
-    assert!(
-        module
-            .functions
-            .iter()
-            .flat_map(|func| &func.blocks)
-            .flat_map(|block| &block.instructions)
-            .any(|inst| inst.class.opcode == Op::Store
-                && inst
-                    .operands
-                    .first()
-                    .and_then(id_ref_operand)
-                    .is_some_and(|ptr| storage_ptrs.contains(&ptr))),
-        "{asm}"
-    );
+    assert_physical_memory_bytes(&module, 0, 4, true);
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -4923,9 +4884,13 @@ entry:
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("ArrayStride 28"), "{asm}");
-    assert!(asm.contains("OpTypeArray"), "{asm}");
-    assert!(asm.contains("OpInBoundsAccessChain"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).unwrap(), 4, 0, true);
+    assert!(asm.contains("OpIMul"), "{asm}");
+    assert!(
+        asm.lines()
+            .any(|line| line.contains("OpConstant") && line.trim_end().ends_with(" 28")),
+        "{asm}"
+    );
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()

@@ -426,7 +426,8 @@ impl Emitter {
     pub(super) fn value_id(&mut self, value: &LlValue, ty: &LlType) -> Result<Word, String> {
         match value {
             LlValue::Local(name) => {
-                if self.pointer_phi_values.contains(name)
+                if (self.pointer_phi_values.contains(name)
+                    || (self.bda_device_pointers && self.bda_inttoptr_sources.contains_key(name)))
                     && matches!(self.resolve_type(ty)?, LlType::Ptr(_))
                 {
                     if let Some(address) = self.raw_offsets.get(name).and_then(|raw| {
@@ -572,6 +573,11 @@ impl Emitter {
             },
             LlValue::Float32Bits(bits) => match self.resolve_type(ty)? {
                 LlType::Float => self.const_float32_bits(*bits),
+                // The parser maps type-agnostic `+qnan`/`+inf`/`0x...` spellings to f32 bits; in
+                // half-precision code they mean the same IEEE value in binary16.
+                LlType::Half => {
+                    self.const_float16_bits(f32_to_f16_bits(f32::from_bits(*bits)))
+                }
                 other => Err(format!(
                     "native emitter: float32 bit literal f0x{bits:08x} used as non-float type {other:?}"
                 )),

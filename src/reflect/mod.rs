@@ -199,7 +199,20 @@ pub(crate) fn decorate_unwritten_descriptors(module: &mut Module) {
 /// **Measured reach over the 14579-source corpus: 2258 buffer bindings in 1727 modules change
 /// access -- 1846 `ReadWrite`->`WriteOnly`, 388 `ReadWrite`->`ReadOnly`, 21 `WriteOnly`->`Unused`,
 /// 3 `ReadOnly`->`Unused`. No SPIR-V, no other reflected field, and no status changes.**
-pub const REFLECTION_VERSION: u32 = 55;
+/// v56 adds descriptor-backed flat argument-buffer sampler fields and their owner coordinates.
+/// v57 adds token-backed image dimensions without requiring a typed image descriptor.
+/// v58 guards token-backed texel reads and writes before loading an image descriptor, and retracts
+/// embedded texture/sampler reflection entries whose descriptors the final module discarded.
+/// v60 allocates constexpr sampler reflection after token-backed argument samplers leave the stage
+/// descriptor band, matching the bindings emitted for mixed static and dynamic resource graphs.
+/// v61 distinguishes float, unsigned and signed null sampling descriptors in argument table ABI 5.
+/// v63 distinguishes ordinary and comparison sampler descriptors and marks GPU argument tables
+/// whose sampler array carries both representations.
+/// v64 adds the ABI 8 sampler-coordinate contract: dynamic direct samplers read a stage-local
+/// 32-word flag SSBO at binding 674, GPU argument-table version 8 appends one flag word per sampler
+/// token, and static pixel samplers use normalized coordinate conversion in shader code.
+/// v66 retains AIR-declared argument-buffer roots after opaque resource graph lowering.
+pub const REFLECTION_VERSION: u32 = 66;
 
 /// Size in bytes of the twelve tightly packed `u32` values used by exact-thread dispatches: thread
 /// grid, thread base, threadgroup base, and total threadgroup grid (three dimensions each).
@@ -454,6 +467,30 @@ pub const SAMPLER_BINDING_RANGE: DescriptorBindingRange = DescriptorBindingRange
     start: SAMPLER_BINDING_BASE,
     end: 192,
 };
+/// The comparison representation of sampler `n` occupies `n + 576` in the same stage-local set.
+pub const COMPARISON_SAMPLER_BINDING_OFFSET: u32 = 576;
+pub const COMPARISON_SAMPLER_BINDING_BASE: u32 =
+    SAMPLER_BINDING_BASE + COMPARISON_SAMPLER_BINDING_OFFSET;
+pub const COMPARISON_SAMPLER_BINDING_RANGE: DescriptorBindingRange = DescriptorBindingRange {
+    start: COMPARISON_SAMPLER_BINDING_BASE,
+    end: COMPARISON_SAMPLER_BINDING_BASE + SAMPLER_ARGUMENT_COUNT + 16,
+};
+/// Stage-local read-only SSBO carrying one runtime coordinate-flag word per sampler-band entry.
+pub const SAMPLER_COORDINATE_FLAGS_BINDING: u32 = 674;
+/// GFX-ring emulated Object+Mesh set-0 read-only SSBO: `{ obj_grid_x, obj_grid_y, obj_grid_z, payload_stride_bytes }`.
+pub const MESH_EMULATED_GRID_PARAMS_BINDING: u32 = 673;
+/// GFX-ring emulated Object+Mesh set-0 SSBO holding `N * (payload_stride_bytes / 4)` payload words.
+pub const MESH_EMULATED_PAYLOAD_BINDING: u32 = 674;
+/// GFX-ring emulated Object set-0 write-only SSBO holding `N` `VkDrawMeshTasksIndirectCommandEXT` (3x u32) entries.
+pub const MESH_EMULATED_INDIRECT_BINDING: u32 = 675;
+/// Stage-local read-only SSBO carrying the RT `primitiveDataBuffer` lookup table header (`[33 x u64]`, 264 bytes).
+pub const RT_PRIM_DATA_BINDING: u32 = 676;
+
+/// Align an emulated Object+Mesh payload size up to a 16-byte stride (minimum 16 bytes).
+pub const fn align_up_emulated_payload_stride(byte_size: u32) -> u32 {
+    let min_bytes = if byte_size < 16 { 16 } else { byte_size };
+    (min_bytes + 15) & !15
+}
 /// Number of sampler argument-table entries exposed by the Metal ABI. The remainder of
 /// [`SAMPLER_BINDING_RANGE`] is reserved for synthesized static samplers.
 pub const SAMPLER_ARGUMENT_COUNT: u32 = 16;
@@ -697,6 +734,13 @@ pub const fn sampler_resource_binding(index: u32) -> Option<u32> {
     DEFAULT_DESCRIPTOR_LAYOUT.sampler_binding(index)
 }
 
+pub const fn comparison_sampler_resource_binding(index: u32) -> Option<u32> {
+    match DEFAULT_DESCRIPTOR_LAYOUT.sampler_binding(index) {
+        Some(binding) => Some(binding + COMPARISON_SAMPLER_BINDING_OFFSET),
+        None => None,
+    }
+}
+
 pub const fn color_input_resource_binding(index: u32) -> Option<u32> {
     DEFAULT_DESCRIPTOR_LAYOUT.color_input_binding(index)
 }
@@ -732,6 +776,8 @@ pub enum ShaderStage {
     TessellationEvaluation,
     Fragment,
     Kernel,
+    Object,
+    Mesh,
 }
 
 impl From<crate::passes::Stage> for ShaderStage {
@@ -740,6 +786,8 @@ impl From<crate::passes::Stage> for ShaderStage {
             crate::passes::Stage::Vertex => ShaderStage::Vertex,
             crate::passes::Stage::Fragment => ShaderStage::Fragment,
             crate::passes::Stage::Kernel => ShaderStage::Kernel,
+            crate::passes::Stage::Object => ShaderStage::Object,
+            crate::passes::Stage::Mesh => ShaderStage::Mesh,
         }
     }
 }
@@ -774,6 +822,9 @@ pub enum ResourceKind {
     /// A host-populated StorageBuffer shadow of an opaque acceleration structure. Bound at the
     /// resource's Metal buffer index.
     AccelerationStructureShadow,
+    /// A hardware `SPV_KHR_ray_query` acceleration structure (`OpTypeAccelerationStructureKHR`),
+    /// bound as `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` at `BUFFER_BINDING_BASE + n`.
+    AccelerationStructure,
     /// An authored primitive acceleration structure. Metal binds the native object. Its descriptor
     /// is present only when Vulkan intersection lowering consumes the triangle-geometry shadow.
     PrimitiveAccelerationStructure,
@@ -785,12 +836,22 @@ pub enum ResourceKind {
     /// A texture embedded inside an `air.indirect_buffer` argument buffer, surfaced as a standalone
     /// sampled or storage image in the corresponding texture binding band.
     EmbeddedArgBufferTexture,
+    /// A flat sampler field surfaced as a descriptor; embedded_source identifies its owner.
+    EmbeddedArgBufferSampler,
     /// A device buffer embedded inside an `air.indirect_buffer`. The Vulkan module dereferences the
     /// device address written into the owner field, so this consumes no descriptor of its own.
     EmbeddedArgBufferBuffer,
     /// Synthesized table of Vulkan buffer device addresses indexed by Metal buffer location. Used
     /// by the BDA retry tier for direct device-buffer parameters.
     BufferAddressTable,
+    /// Translator-owned read-only StorageBuffer holding runtime sampler-coordinate flags.
+    ///
+    /// Bit 0 of word `n` selects Metal pixel coordinates for the direct sampler resources whose
+    /// ordinary binding is `SAMPLER_BINDING_BASE + n`; the matching comparison binding maps to the
+    /// same word. Bit zero means normalized coordinates.
+    SamplerCoordinateFlags,
+    /// ABI 9 readonly sampler flags followed by 64 stage-local null-shape remap words.
+    StageResourceMetadata,
     /// A placeholder sampled image the translator binds for `air.get_null_texture_*()`, at the first
     /// binding in the sampled-texture band no Metal texture claims.
     ///
@@ -807,6 +868,14 @@ pub enum ResourceKind {
     /// the sampler-less `texture.read(coord)`, and it is reported only when something consumes that
     /// value -- otherwise it is retracted during translation. A consumer must bind a sampler here.
     SynthesizedReadSampler,
+    /// Emulated GFX-ring Object+Mesh read-only grid/stride parameters SSBO (set 0, binding 673).
+    MeshEmulatedGridParams,
+    /// Emulated GFX-ring Object+Mesh payload SSBO (set 0, binding 674).
+    MeshEmulatedPayload,
+    /// Emulated GFX-ring Object indirect draw command SSBO (set 0, binding 675).
+    MeshEmulatedIndirect,
+    /// Translator-owned read-only StorageBuffer holding the RT `primitiveDataBuffer` table header (`[33 x u64]`, set 0, binding 676).
+    RTPrimDataTable,
 }
 
 /// The descriptor location the interface pass decorates a resource with. Absent for resources that
@@ -1506,12 +1575,21 @@ pub struct EmbeddedArgBuffer {
 pub struct ResourceBinding {
     pub kind: ResourceKind,
     /// The Metal resource index (`n` in `[[buffer(n)]]`/`[[texture(n)]]`/`[[sampler(n)]]`), or the
-    /// synthetic index for an embedded argument-buffer texture.
+    /// synthetic index for an embedded argument-buffer texture or sampler.
     pub metal_index: u32,
     /// The SPIR-V descriptor location, or `None` for a resource that consumes no descriptor.
     pub descriptor: Option<DescriptorLocation>,
+    /// For a sampler used by both ordinary and comparison operations: the comparison descriptor.
+    ///
+    /// The primary descriptor then stays in the ordinary sampler band. A comparison-only sampler
+    /// reports its comparison binding as `descriptor` and leaves this field absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub comparison_descriptor: Option<DescriptorLocation>,
     /// The entry-parameter index this resource came from (SPIR-V `OpFunctionParameter` order), when
-    /// applicable. `None` for synthesized resources (embedded argument-buffer textures).
+    /// applicable. `None` for synthesized resources, including embedded textures and samplers.
     pub param_index: Option<u32>,
     /// AIR attribute location for [`ResourceKind::KernelStageInput`]; `None` otherwise.
     pub stage_input_location: Option<u32>,
@@ -1535,8 +1613,8 @@ pub struct ResourceBinding {
     /// access qualifier), so a consumer need not re-parse the type name or walk the emitted
     /// `OpTypeImage`. `None` for non-textures / when no type name was carried.
     pub texture_shape: Option<TextureShape>,
-    /// For an `EmbeddedArgBufferTexture`: the arg-buffer argument + offset it was synthesized from.
-    /// `None` for every other binding.
+    /// Owner argument and field offset for embedded texture, sampler, and buffer resources.
+    /// `None` for resources that do not originate in an argument-buffer field.
     pub embedded_source: Option<EmbeddedArgBuffer>,
     /// Declared or structurally tightened access classification; `None` when AIR does not provide
     /// enough information for a conservative classification.
@@ -1579,6 +1657,175 @@ pub struct Varying {
     pub name: Option<String>,
     /// Metal user semantic (`user(texturecoord)`), when carried.
     pub user_semantic: Option<String>,
+    /// Whether this varying is `PerPrimitiveEXT` (mesh primitive output / fragment primitive input).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub per_primitive: bool,
+}
+
+#[cfg(feature = "serde")]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Object (`TaskEXT`, or `GLCompute` when `emulated_payload` is enabled) stage reflection metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ObjectReflection {
+    /// Whether the object stage declares an `object_data` / `[[payload]]` output.
+    pub has_payload: bool,
+    /// Declared or inferred payload byte size (supports `>= 16,384` bytes).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub payload_size: Option<u32>,
+    /// Fixed object threadgroup grid dimensions when declared by AIR metadata.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub object_grid_dims: Option<[u32; 3]>,
+    /// `[[max_total_threadgroups_per_mesh_grid(N)]]`, when declared.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub max_total_threadgroups_per_mesh_grid: Option<u32>,
+    /// True when compiled for GFX-ring emulated Object+Mesh (`GLCompute`, set-0 SSBO bindings 673/674/675).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub emulated_payload: bool,
+    /// 16-byte-aligned per-object-group payload stride in bytes when `emulated_payload && has_payload`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub payload_stride: Option<u32>,
+}
+
+/// One vertex or primitive output location emitted by a mesh shader (`MeshEXT`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MeshOutputLocation {
+    /// SPIR-V `Location` (matches the paired fragment stage's `[[stage_in]]` input).
+    pub location: u32,
+    /// True for `PerPrimitiveEXT` primitive outputs, false for per-vertex outputs.
+    pub per_primitive: bool,
+    /// AIR type name (`float4`, `uint`, ...), when carried.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub type_name: Option<String>,
+    /// Metal field name, when carried.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub name: Option<String>,
+    /// Metal user semantic (`user(...)`), when carried.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub user_semantic: Option<String>,
+}
+
+/// Mesh (`MeshEXT`) stage reflection metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MeshReflection {
+    /// Output primitive topology (`Point`, `Line`, or `Triangle`).
+    pub topology: crate::meta::MeshTopology,
+    /// Maximum output vertex count (`OpExecutionMode OutputVertices`).
+    pub max_vertices: u32,
+    /// Maximum output primitive count (`OpExecutionMode OutputPrimitivesEXT`).
+    pub max_primitives: u32,
+    /// Whether the mesh stage consumes a `TaskPayloadWorkgroupEXT` payload from an object shader.
+    pub has_payload: bool,
+    /// Declared or inferred payload byte size.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub payload_size: Option<u32>,
+    /// Whether the mesh shader writes vertex clip-space `Position`.
+    pub writes_position: bool,
+    /// Whether the mesh shader writes `CullPrimitiveEXT`.
+    pub writes_cull_primitive: bool,
+    /// Whether the mesh shader writes `Layer` (`[[render_target_array_index]]`).
+    pub writes_layer: bool,
+    /// Whether the mesh shader writes `ViewportIndex` (`[[viewport_array_index]]`).
+    pub writes_viewport_index: bool,
+    /// Per-vertex output locations (match fragment vertex-interpolated inputs).
+    pub vertex_outputs: Vec<MeshOutputLocation>,
+    /// Per-primitive (`PerPrimitiveEXT`) output locations (match fragment per-primitive inputs).
+    pub primitive_outputs: Vec<MeshOutputLocation>,
+    /// True when compiled for GFX-ring emulated payload mode (`DrawParameters`/`DrawIndex` + bindings 673/674).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub emulated_payload: bool,
+    /// 16-byte-aligned per-object-group payload stride in bytes when `emulated_payload && has_payload`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub payload_stride: Option<u32>,
+}
+
+/// Kind of a Metal 3 ray-tracing acceleration structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AccelerationStructureKind {
+    Instance,
+    Primitive,
+}
+
+/// How the shader obtains a hardware `OpTypeAccelerationStructureKHR` handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AccelerationStructureBindingMode {
+    /// Direct `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` descriptor binding at `(set, binding)`.
+    Descriptor,
+    /// 64-bit GPU device address stored in an argument buffer (`OpConvertUToAccelerationStructureKHR`).
+    BufferDeviceAddress,
+}
+
+/// Reflected hardware ray-query acceleration structure binding or argument-buffer BDA field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AccelerationStructureReflection {
+    pub kind: AccelerationStructureKind,
+    pub binding_mode: AccelerationStructureBindingMode,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub param_index: Option<u32>,
+    /// Metal `[[buffer(n)]]` slot for `Descriptor`, or `[[id(n)]]` for `BufferDeviceAddress`.
+    pub metal_index: u32,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub descriptor: Option<DescriptorLocation>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub argument_buffer_index: Option<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub byte_offset: Option<u32>,
+    /// Exact BDA encoding contract when `binding_mode == BufferDeviceAddress` (`"u64_device_address"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub bda_abi: Option<String>,
 }
 
 /// Vertex-stage builtin usage: which SPIR-V builtins the entry consumes or writes. Parsed into
@@ -1727,6 +1974,7 @@ struct EmittedImage {
     dimension: TextureDimension,
     arrayed: bool,
     multisampled: bool,
+    depth: bool,
     component: TextureComponent,
     writable: bool,
     storage_format: Option<crate::meta::TextureFormat>,
@@ -1771,6 +2019,7 @@ impl EmittedImage {
         };
         Some(Self {
             dimension,
+            depth: literal(2)? != 0,
             arrayed: literal(3)? != 0,
             multisampled: literal(4)? != 0,
             component,
@@ -1818,6 +2067,7 @@ impl EmittedImage {
             dimension: self.dimension,
             arrayed: self.arrayed,
             multisampled: self.multisampled,
+            depth: self.depth,
             component: self.component,
             writable: self.writable,
             array_ref: false,
@@ -1846,6 +2096,211 @@ fn descriptor_binding_of(module: &Module, variable: spirv::Word) -> Option<u32> 
     })
 }
 
+fn descriptor_set_of(module: &Module, variable: spirv::Word) -> Option<u32> {
+    module.annotations.iter().find_map(|annotation| {
+        match (
+            annotation.class.opcode,
+            annotation.operands.first(),
+            annotation.operands.get(1),
+            annotation.operands.get(2),
+        ) {
+            (
+                spirv::Op::Decorate,
+                Some(crate::spirv_module::Operand::IdRef(target)),
+                Some(crate::spirv_module::Operand::Decoration(spirv::Decoration::DescriptorSet)),
+                Some(crate::spirv_module::Operand::LiteralBit32(set)),
+            ) if *target == variable => Some(*set),
+            _ => None,
+        }
+    })
+}
+
+fn descriptor_variables(module: &Module) -> std::collections::HashMap<spirv::Word, (u32, u32)> {
+    use crate::spirv_module::Operand;
+
+    let mut sets = std::collections::HashMap::new();
+    let mut bindings = std::collections::HashMap::new();
+    for annotation in &module.annotations {
+        if annotation.class.opcode != spirv::Op::Decorate {
+            continue;
+        }
+        match annotation.operands.as_slice() {
+            [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::DescriptorSet), Operand::LiteralBit32(set)] =>
+            {
+                sets.insert(*id, *set);
+            }
+            [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::Binding), Operand::LiteralBit32(binding)] =>
+            {
+                bindings.insert(*id, *binding);
+            }
+            _ => {}
+        }
+    }
+    sets.into_iter()
+        .filter_map(|(id, set)| Some((id, (set, *bindings.get(&id)?))))
+        .collect()
+}
+
+fn is_comparison_sampler_operation(opcode: spirv::Op) -> bool {
+    matches!(
+        opcode,
+        spirv::Op::ImageSampleDrefImplicitLod
+            | spirv::Op::ImageSampleDrefExplicitLod
+            | spirv::Op::ImageSampleProjDrefImplicitLod
+            | spirv::Op::ImageSampleProjDrefExplicitLod
+            | spirv::Op::ImageDrefGather
+            | spirv::Op::ImageSparseSampleDrefImplicitLod
+            | spirv::Op::ImageSparseSampleDrefExplicitLod
+            | spirv::Op::ImageSparseSampleProjDrefImplicitLod
+            | spirv::Op::ImageSparseSampleProjDrefExplicitLod
+            | spirv::Op::ImageSparseDrefGather
+    )
+}
+
+pub(crate) fn module_has_comparison_sampler_operation(module: &Module) -> bool {
+    module.functions.iter().any(|function| {
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| is_comparison_sampler_operation(instruction.class.opcode))
+    })
+}
+
+/// GPU token-table and descriptor-array ABI for a nested argument resource graph.
+pub const ARGUMENT_RESOURCE_NULL_SHAPES_VERSION: u32 = 9;
+pub const ARGUMENT_RESOURCE_TABLE_VERSION: u32 = 10;
+pub const ARGUMENT_RESOURCE_NULL_SHAPES_MAX: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArgumentResourceTables {
+    pub version: u32,
+    pub table_binding: u32,
+    /// Sampled images (0), storage images (1), samplers (2), sorted without duplicates.
+    pub categories: Vec<u32>,
+    /// Whether the sampler array also carries one comparison representation after every token.
+    ///
+    /// Version 7 always emits this field. Versions 1 through 6 reject it.
+    pub comparison_sampler: bool,
+    /// ABI 3 aliases the token table at this binding to read exact resource dimensions.
+    pub image_query_binding: Option<u32>,
+    /// ABI 9 canonical image-shape words for null dummies. The list is strictly ascending over the
+    /// full 32-bit word and must be present (possibly empty) for version 9.
+    pub null_shapes: Vec<u32>,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for ArgumentResourceTables {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct(
+            "ArgumentResourceTables",
+            if self.version >= ARGUMENT_RESOURCE_NULL_SHAPES_VERSION {
+                6
+            } else {
+                5
+            },
+        )?;
+        state.serialize_field("version", &self.version)?;
+        state.serialize_field("table_binding", &self.table_binding)?;
+        state.serialize_field("categories", &self.categories)?;
+        if self.version >= 7 {
+            state.serialize_field("comparison_sampler", &self.comparison_sampler)?;
+        }
+        if self.image_query_binding.is_some() {
+            state.serialize_field("image_query_binding", &self.image_query_binding)?;
+        }
+        if self.version >= ARGUMENT_RESOURCE_NULL_SHAPES_VERSION {
+            state.serialize_field("null_shapes", &self.null_shapes)?;
+        }
+        state.end()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ArgumentResourceTables {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            version: u32,
+            table_binding: u32,
+            categories: Vec<u32>,
+            comparison_sampler: Option<bool>,
+            image_query_binding: Option<u32>,
+            null_shapes: Option<Vec<u32>>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.version > ARGUMENT_RESOURCE_TABLE_VERSION {
+            return Err(serde::de::Error::custom(format!(
+                "unknown argument_resource_tables version {}",
+                wire.version
+            )));
+        }
+        let comparison_sampler = match (wire.version, wire.comparison_sampler) {
+            (7.., Some(value)) => value,
+            (7.., None) => {
+                return Err(serde::de::Error::missing_field("comparison_sampler"));
+            }
+            (..=6, None) => false,
+            (..=6, Some(_)) => {
+                return Err(serde::de::Error::custom(
+                    "comparison_sampler is not valid before table version 7",
+                ));
+            }
+        };
+        let null_shapes = match (
+            wire.version >= ARGUMENT_RESOURCE_NULL_SHAPES_VERSION,
+            wire.null_shapes,
+        ) {
+            (true, Some(words)) => words,
+            (true, None) => {
+                return Err(serde::de::Error::missing_field("null_shapes"));
+            }
+            (false, None) => Vec::new(),
+            (false, Some(_)) => {
+                return Err(serde::de::Error::custom(
+                    "null_shapes is not valid before table version 9",
+                ));
+            }
+        };
+        validate_null_shapes(&null_shapes).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            version: wire.version,
+            table_binding: wire.table_binding,
+            categories: wire.categories,
+            comparison_sampler,
+            image_query_binding: wire.image_query_binding,
+            null_shapes,
+        })
+    }
+}
+
+fn validate_null_shapes(words: &[u32]) -> Result<(), String> {
+    if words.len() > ARGUMENT_RESOURCE_NULL_SHAPES_MAX {
+        return Err(format!(
+            "ABI-9 null_shapes has {} entries, exceeding the {ARGUMENT_RESOURCE_NULL_SHAPES_MAX}-entry limit",
+            words.len()
+        ));
+    }
+    let mut previous = None;
+    for &word in words {
+        crate::passes::validate_canonical_null_shape_word(word)?;
+        if previous.is_some_and(|previous| word <= previous) {
+            return Err("ABI-9 null_shapes must be strictly ascending with no duplicates".into());
+        }
+        previous = Some(word);
+    }
+    Ok(())
+}
+
 /// Consumer-shaped reflection of one translated shader.
 ///
 /// Interface declarations are built from parser-shaped AIR metadata and the translator's shared
@@ -1857,6 +2312,9 @@ fn descriptor_binding_of(module: &Module, variable: spirv::Word) -> Option<u32> 
 pub struct ShaderReflection {
     /// Schema version, always [`REFLECTION_VERSION`] at build time.
     pub reflection_version: u32,
+    /// Whether this module implements the ABI 8 normalized sampler-coordinate contract.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub normalized_sampler_coordinates: bool,
     /// Effective descriptor-set and binding-range ABI used by the returned SPIR-V module.
     #[cfg_attr(feature = "serde", serde(default))]
     pub descriptor_layout: DescriptorLayout,
@@ -1869,6 +2327,20 @@ pub struct ShaderReflection {
     /// All resource-handle fields declared inside shader argument buffers. Authored resources use
     /// this shared coordinate to obtain the Metal argument index without re-parsing AIR metadata.
     pub argument_buffer_fields: Vec<EmbeddedArgBuffer>,
+    /// Metal buffer indices explicitly declared with `air.indirect_buffer`, sorted and unique.
+    /// These roots survive when nested opaque fields have no static member coordinates.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub argument_buffer_roots: Vec<u32>,
+    /// Additional runtime resource arrays at binding zero of sets 2..4. Version 2 resolves
+    /// tokens read through the shader's actual pointer graph and needs no raw root descriptors.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub argument_resource_tables: Option<ArgumentResourceTables>,
     /// Vertex input attributes (vertex stage only).
     pub vertex_attributes: Vec<VertexAttribute>,
     /// Varyings: fragment `[[stage_in]]` inputs, or vertex user-varying outputs.
@@ -1897,6 +2369,24 @@ pub struct ShaderReflection {
     pub vertex_builtins: Option<VertexBuiltins>,
     /// Vulkan tessellation-evaluation interface synthesized from Metal patch metadata.
     pub tessellation: Option<TessellationInterface>,
+    /// Object (`TaskEXT`) stage metadata (`Some` only for `ShaderStage::Object`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub object: Option<ObjectReflection>,
+    /// Mesh (`MeshEXT`) stage metadata (`Some` only for `ShaderStage::Mesh`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub mesh: Option<MeshReflection>,
+    /// Hardware ray-query acceleration structures (top-level descriptors and argument-buffer BDA).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub acceleration_structures: Vec<AccelerationStructureReflection>,
     /// Kernel `[[imageblock]]` threadgroup tiles (kernel stage only), sorted by parameter index.
     pub imageblock_layouts: Vec<ImageblockLayout>,
     /// Implicit imageblock attachment planes consumed by stable AIR load/store intrinsics.
@@ -1924,7 +2414,328 @@ pub struct ShaderReflection {
     pub function_constants: Vec<FunctionConstant>,
 }
 
+fn collect_embedded_acceleration_structures(
+    embedded: &[crate::meta::EmbeddedAccelerationStructure],
+    bindings: &[ResourceBinding],
+) -> Vec<AccelerationStructureReflection> {
+    let mut out = Vec::new();
+    for binding in bindings {
+        if binding.kind != ResourceKind::AccelerationStructure {
+            continue;
+        }
+        let kind = if binding
+            .type_name
+            .as_deref()
+            .is_some_and(|n| n.contains("instancing"))
+        {
+            AccelerationStructureKind::Instance
+        } else {
+            AccelerationStructureKind::Primitive
+        };
+        out.push(AccelerationStructureReflection {
+            kind,
+            binding_mode: AccelerationStructureBindingMode::Descriptor,
+            param_index: binding.param_index,
+            metal_index: binding.metal_index,
+            descriptor: binding.descriptor,
+            argument_buffer_index: None,
+            byte_offset: None,
+            bda_abi: None,
+        });
+    }
+    for e in embedded {
+        out.push(AccelerationStructureReflection {
+            kind: if e.is_instance {
+                AccelerationStructureKind::Instance
+            } else {
+                AccelerationStructureKind::Primitive
+            },
+            binding_mode: AccelerationStructureBindingMode::BufferDeviceAddress,
+            param_index: Some(e.buffer_param_index),
+            metal_index: e.argument_index,
+            descriptor: None,
+            argument_buffer_index: Some(e.buffer_index),
+            byte_offset: Some(e.field_offset),
+            bda_abi: Some("u64_device_address".to_string()),
+        });
+    }
+    out
+}
+
+fn declared_argument_buffer_roots(params: &[u32], bindings: &[ResourceBinding]) -> Vec<u32> {
+    let mut roots = bindings
+        .iter()
+        .filter(|binding| {
+            binding.kind == ResourceKind::Buffer
+                && binding
+                    .param_index
+                    .is_some_and(|param| params.contains(&param))
+        })
+        .map(|binding| binding.metal_index)
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+}
+
 impl ShaderReflection {
+    pub(crate) fn reconcile_argument_resource_tables(
+        &mut self,
+        module: &Module,
+        normalized_sampler_coordinates: bool,
+        null_shapes: &[u32],
+    ) -> Result<(), String> {
+        use crate::spirv_module::Operand;
+        use std::collections::HashMap;
+        let mut sets = HashMap::new();
+        let mut bindings = HashMap::new();
+        for inst in &module.annotations {
+            if inst.class.opcode != spirv::Op::Decorate {
+                continue;
+            }
+            match inst.operands.as_slice() {
+                [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::DescriptorSet), Operand::LiteralBit32(set)] =>
+                {
+                    sets.insert(*id, *set);
+                }
+                [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::Binding), Operand::LiteralBit32(binding)] =>
+                {
+                    bindings.insert(*id, *binding);
+                }
+                _ => {}
+            }
+        }
+        let has_table = bindings
+            .iter()
+            .any(|(id, binding)| *binding == 672 && sets.get(id) == Some(&0));
+        let emulated_mesh = self.is_emulated_mesh_stage();
+        let emulated_payload_ssbo = self.has_emulated_payload_ssbo();
+        let has_metadata = !emulated_payload_ssbo
+            && bindings
+                .iter()
+                .any(|(id, binding)| *binding == 674 && sets.get(id) == Some(&0));
+        if !has_table && !has_metadata && null_shapes.is_empty() {
+            return Ok(());
+        }
+        let mut categories = sets
+            .iter()
+            .filter(|(id, set)| (2..=4).contains(*set) && bindings.get(*id) == Some(&0))
+            .map(|(_, set)| *set - 2)
+            .collect::<Vec<_>>();
+        categories.sort_unstable();
+        categories.dedup();
+        let comparison_sampler =
+            categories.contains(&2) && module_has_comparison_sampler_operation(module);
+        let image_query_binding = (!emulated_mesh
+            && bindings
+                .iter()
+                .any(|(id, binding)| *binding == 673 && sets.get(id) == Some(&0)))
+        .then_some(673);
+        if categories.is_empty()
+            && image_query_binding.is_none()
+            && null_shapes.is_empty()
+            && !has_metadata
+        {
+            return Ok(());
+        }
+        if has_table {
+            self.bindings.retain(|resource| {
+                !matches!(
+                    resource.kind,
+                    ResourceKind::EmbeddedArgBufferTexture | ResourceKind::EmbeddedArgBufferSampler
+                )
+            });
+        }
+        self.argument_resource_tables = Some(ArgumentResourceTables {
+            version: if categories.iter().any(|category| *category >= 3) {
+                ARGUMENT_RESOURCE_TABLE_VERSION
+            } else if !null_shapes.is_empty() || normalized_sampler_coordinates || has_metadata {
+                9
+            } else {
+                7
+            },
+            table_binding: 672,
+            categories,
+            comparison_sampler,
+            image_query_binding,
+            null_shapes: null_shapes.to_vec(),
+        });
+        validate_null_shapes(null_shapes)?;
+        Ok(())
+    }
+
+    /// Report the stage-local runtime coordinate-flag SSBO when the finished module declares it.
+    ///
+    /// The pass that creates binding 674 knows why the buffer exists; reflection derives the exact
+    /// descriptor from the module so a cached or linked result cannot carry a stale metadata claim.
+    pub(crate) fn is_emulated_mesh_stage(&self) -> bool {
+        self.object.as_ref().is_some_and(|o| o.emulated_payload)
+            || self.mesh.as_ref().is_some_and(|m| m.emulated_payload)
+    }
+
+    pub(crate) fn has_emulated_payload_ssbo(&self) -> bool {
+        self.object
+            .as_ref()
+            .is_some_and(|o| o.emulated_payload && o.has_payload)
+            || self
+                .mesh
+                .as_ref()
+                .is_some_and(|m| m.emulated_payload && m.has_payload)
+    }
+
+    pub(crate) fn reconcile_sampler_coordinate_flags(&mut self, module: &Module) {
+        use crate::spirv_module::Operand;
+        use std::collections::HashMap;
+
+        if self.has_emulated_payload_ssbo() {
+            return;
+        }
+
+        let mut sets = HashMap::new();
+        let mut bindings = HashMap::new();
+        for instruction in &module.annotations {
+            if instruction.class.opcode != spirv::Op::Decorate {
+                continue;
+            }
+            match instruction.operands.as_slice() {
+                [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::DescriptorSet), Operand::LiteralBit32(set)] =>
+                {
+                    sets.insert(*id, *set);
+                }
+                [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::Binding), Operand::LiteralBit32(binding)] =>
+                {
+                    bindings.insert(*id, *binding);
+                }
+                _ => {}
+            }
+        }
+        let declared = bindings.iter().any(|(id, binding)| {
+            *binding == SAMPLER_COORDINATE_FLAGS_BINDING
+                && sets.get(id) == Some(&self.descriptor_layout.set)
+        });
+        self.bindings.retain(|resource| {
+            !matches!(
+                resource.kind,
+                ResourceKind::SamplerCoordinateFlags | ResourceKind::StageResourceMetadata
+            )
+        });
+        if !declared {
+            return;
+        }
+        let bytes = 384;
+        self.bindings.push(ResourceBinding {
+            kind: ResourceKind::StageResourceMetadata,
+            metal_index: 0,
+            descriptor: Some(DescriptorLocation {
+                set: self.descriptor_layout.set,
+                binding: SAMPLER_COORDINATE_FLAGS_BINDING,
+                count: 1,
+            }),
+            comparison_descriptor: None,
+            param_index: None,
+            stage_input_location: None,
+            address_space: None,
+            declared_size: Some(bytes),
+            extent: Some(BufferExtent::Object { bytes }),
+            footprint: None,
+            type_layout: None,
+            type_name: None,
+            texture_shape: None,
+            embedded_source: None,
+            access: Some(ResourceAccess::ReadOnly),
+            static_sampler: None,
+        });
+    }
+
+    /// Drop embedded texture and sampler entries whose descriptors the finished module discarded.
+    ///
+    /// AIR metadata names these fields even when the specialized entry never reads one. The
+    /// interface pass then removes the unused descriptor, so reporting the metadata-only entry
+    /// asks a consumer to bind a resource the returned module does not declare. Keep the owner
+    /// fields in `argument_buffer_fields`: they describe the argument-buffer layout, not the set
+    /// of descriptors that survived specialization.
+    pub(crate) fn retract_unbound_embedded_resources(&mut self, module: &Module) {
+        use crate::spirv_module::Operand;
+        use std::collections::{BTreeSet, HashMap};
+
+        if !self.bindings.iter().any(|resource| {
+            matches!(
+                resource.kind,
+                ResourceKind::EmbeddedArgBufferTexture | ResourceKind::EmbeddedArgBufferSampler
+            )
+        }) {
+            return;
+        }
+        let types = module
+            .types_global_values
+            .iter()
+            .filter_map(|instruction| Some((instruction.result_id?, instruction)))
+            .collect::<HashMap<_, _>>();
+        let mut sets = HashMap::new();
+        let mut bindings = HashMap::new();
+        for instruction in &module.annotations {
+            if instruction.class.opcode != spirv::Op::Decorate {
+                continue;
+            }
+            match instruction.operands.as_slice() {
+                [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::DescriptorSet), Operand::LiteralBit32(set)] =>
+                {
+                    sets.insert(*id, *set);
+                }
+                [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::Binding), Operand::LiteralBit32(binding)] =>
+                {
+                    bindings.insert(*id, *binding);
+                }
+                _ => {}
+            }
+        }
+        let mut images = BTreeSet::new();
+        let mut samplers = BTreeSet::new();
+        for instruction in module
+            .types_global_values
+            .iter()
+            .filter(|instruction| instruction.class.opcode == spirv::Op::Variable)
+        {
+            let Some(variable) = instruction.result_id else {
+                continue;
+            };
+            let (Some(set), Some(binding)) = (sets.get(&variable), bindings.get(&variable)) else {
+                continue;
+            };
+            let Some(pointee) = instruction
+                .result_type
+                .and_then(|pointer| pointee_of(&types, pointer))
+            else {
+                continue;
+            };
+            match types
+                .get(&pointee)
+                .map(|instruction| instruction.class.opcode)
+            {
+                Some(spirv::Op::TypeImage) => {
+                    images.insert((*set, *binding));
+                }
+                Some(spirv::Op::TypeSampler) => {
+                    samplers.insert((*set, *binding));
+                }
+                _ => {}
+            }
+        }
+        self.bindings.retain(|resource| match resource.kind {
+            ResourceKind::EmbeddedArgBufferTexture => resource
+                .descriptor
+                .is_none_or(|location| images.contains(&(location.set, location.binding))),
+            ResourceKind::EmbeddedArgBufferSampler => resource.descriptor.is_none_or(|location| {
+                samplers.contains(&(location.set, location.binding))
+                    || samplers.contains(&(
+                        location.set,
+                        location.binding + COMPARISON_SAMPLER_BINDING_OFFSET,
+                    ))
+            }),
+            _ => true,
+        });
+    }
+
     pub(crate) fn apply_descriptor_layout(
         &mut self,
         layout: DescriptorLayout,
@@ -1934,6 +2745,7 @@ impl ShaderReflection {
             let Some(descriptor) = resource.descriptor.as_mut() else {
                 continue;
             };
+            let comparison_only = COMPARISON_SAMPLER_BINDING_RANGE.contains(descriptor.binding);
             let storage_texture = matches!(resource.kind, ResourceKind::StorageImage)
                 || matches!(
                     resource.kind,
@@ -1942,6 +2754,7 @@ impl ShaderReflection {
             let binding = match resource.kind {
                 ResourceKind::Buffer
                 | ResourceKind::KernelStageInput
+                | ResourceKind::AccelerationStructure
                 | ResourceKind::AccelerationStructureShadow
                 | ResourceKind::PrimitiveAccelerationStructure => {
                     layout.buffer_binding(resource.metal_index)
@@ -1956,12 +2769,26 @@ impl ShaderReflection {
                         layout.sampled_texture_binding(resource.metal_index)
                     }
                 }
-                ResourceKind::Sampler => layout.sampler_binding(resource.metal_index),
+                ResourceKind::Sampler | ResourceKind::EmbeddedArgBufferSampler => {
+                    layout.sampler_binding(resource.metal_index).map(|binding| {
+                        if comparison_only {
+                            binding + COMPARISON_SAMPLER_BINDING_OFFSET
+                        } else {
+                            binding
+                        }
+                    })
+                }
                 ResourceKind::ColorInput => layout.color_input_binding(resource.metal_index),
                 ResourceKind::StaticSampler
                 | ResourceKind::BufferAddressTable
+                | ResourceKind::StageResourceMetadata
+                | ResourceKind::SamplerCoordinateFlags
                 | ResourceKind::SynthesizedNullTexture
-                | ResourceKind::SynthesizedReadSampler => {
+                | ResourceKind::SynthesizedReadSampler
+                | ResourceKind::MeshEmulatedGridParams
+                | ResourceKind::MeshEmulatedPayload
+                | ResourceKind::MeshEmulatedIndirect
+                | ResourceKind::RTPrimDataTable => {
                     return Err(format!(
                         "cannot reconfigure reflection after synthesized {:?} resources were added",
                         resource.kind
@@ -1980,6 +2807,10 @@ impl ShaderReflection {
             })?;
             descriptor.set = layout.set;
             descriptor.binding = binding;
+            if let Some(comparison) = resource.comparison_descriptor.as_mut() {
+                comparison.set = layout.set;
+                comparison.binding = descriptor.binding + COMPARISON_SAMPLER_BINDING_OFFSET;
+            }
         }
         for attachment in &mut self.implicit_imageblock_attachments {
             attachment.binding = layout
@@ -2006,6 +2837,20 @@ impl ShaderReflection {
                 }
             }
         }
+        for entry in &mut self.acceleration_structures {
+            if entry.binding_mode == AccelerationStructureBindingMode::Descriptor {
+                if let Some(descriptor) = entry.descriptor.as_mut() {
+                    let binding = layout.buffer_binding(entry.metal_index).ok_or_else(|| {
+                        format!(
+                            "AccelerationStructure resource {} exceeds the selected descriptor layout",
+                            entry.metal_index
+                        )
+                    })?;
+                    descriptor.set = layout.set;
+                    descriptor.binding = binding;
+                }
+            }
+        }
         self.descriptor_layout = layout;
         Ok(())
     }
@@ -2017,6 +2862,62 @@ impl ShaderReflection {
         self.descriptor_layout
             .validate()
             .map_err(|error| error.to_string())?;
+        if !self.argument_buffer_roots.is_empty()
+            && (self.reflection_version != 66
+                || self
+                    .argument_buffer_roots
+                    .windows(2)
+                    .any(|pair| pair[0] >= pair[1])
+                || self.argument_buffer_roots.iter().any(|root| {
+                    *root >= 32
+                        || !self.bindings.iter().any(|binding| {
+                            binding.kind == ResourceKind::Buffer
+                                && binding.metal_index == *root
+                                && binding.param_index.is_some()
+                                && binding.descriptor.is_some()
+                        })
+                }))
+        {
+            return Err("invalid declared argument-buffer roots".into());
+        }
+        if let Some(table) = &self.argument_resource_tables {
+            validate_null_shapes(&table.null_shapes)?;
+            if (table.version >= 9 && !matches!(self.reflection_version, 65 | 66))
+                || (table.version == 8
+                    && (self.reflection_version != 64 || !self.normalized_sampler_coordinates))
+            {
+                return Err("incoherent reflection and GPU argument table versions".into());
+            }
+            if table.version < 9 && !table.null_shapes.is_empty() {
+                return Err("null shapes require ABI 9".into());
+            }
+            if !matches!(table.version, 7..=ARGUMENT_RESOURCE_TABLE_VERSION)
+                || table.table_binding != 672
+                || table
+                    .image_query_binding
+                    .is_some_and(|binding| binding != 673)
+                || (table.categories.is_empty()
+                    && table.image_query_binding.is_none()
+                    && table.null_shapes.is_empty()
+                    && table.version < 9)
+                || table.categories.iter().any(|category| *category > 4)
+                || (table.categories.iter().any(|category| *category >= 3)
+                    && table.version < ARGUMENT_RESOURCE_TABLE_VERSION)
+                || table.categories.windows(2).any(|pair| pair[0] >= pair[1])
+                || (table.comparison_sampler && !table.categories.contains(&2))
+                || self.bindings.iter().any(|binding| {
+                    binding.descriptor.is_some_and(|location| {
+                        location.binding == 672
+                            || (location.binding == 673
+                                && (binding.kind != ResourceKind::MeshEmulatedGridParams
+                                    || table.image_query_binding.is_some()))
+                            || location.set >= 2
+                    })
+                })
+            {
+                return Err("invalid GPU argument resource graph ABI".into());
+            }
+        }
         match (self.stage, self.kernel_dispatch) {
             (ShaderStage::Kernel, Some(dispatch)) => dispatch.validate()?,
             (ShaderStage::Kernel, None) => {
@@ -2075,6 +2976,7 @@ impl ShaderReflection {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum DescriptorClass {
             StorageBuffer,
+            AccelerationStructure,
             SampledImage,
             UniformTexelBuffer,
             StorageImage,
@@ -2126,7 +3028,14 @@ impl ShaderReflection {
                 | ResourceKind::KernelStageInput
                 | ResourceKind::AccelerationStructureShadow
                 | ResourceKind::PrimitiveAccelerationStructure
-                | ResourceKind::BufferAddressTable => DescriptorClass::StorageBuffer,
+                | ResourceKind::BufferAddressTable
+                | ResourceKind::StageResourceMetadata
+                | ResourceKind::SamplerCoordinateFlags
+                | ResourceKind::MeshEmulatedGridParams
+                | ResourceKind::MeshEmulatedPayload
+                | ResourceKind::MeshEmulatedIndirect
+                | ResourceKind::RTPrimDataTable => DescriptorClass::StorageBuffer,
+                ResourceKind::AccelerationStructure => DescriptorClass::AccelerationStructure,
                 ResourceKind::Texture
                 | ResourceKind::TextureArray
                 | ResourceKind::StorageImage
@@ -2142,6 +3051,7 @@ impl ShaderReflection {
                     }
                 }
                 ResourceKind::Sampler
+                | ResourceKind::EmbeddedArgBufferSampler
                 | ResourceKind::StaticSampler
                 | ResourceKind::SynthesizedReadSampler => DescriptorClass::Sampler,
                 ResourceKind::SynthesizedNullTexture => DescriptorClass::SampledImage,
@@ -2154,6 +3064,7 @@ impl ShaderReflection {
             let expected = match resource.kind {
                 ResourceKind::Buffer
                 | ResourceKind::KernelStageInput
+                | ResourceKind::AccelerationStructure
                 | ResourceKind::AccelerationStructureShadow => {
                     Some(self.descriptor_layout.buffer_binding(resource.metal_index))
                 }
@@ -2170,7 +3081,7 @@ impl ShaderReflection {
                     self.descriptor_layout
                         .sampled_texture_binding(resource.metal_index)
                 }),
-                ResourceKind::Sampler => {
+                ResourceKind::Sampler | ResourceKind::EmbeddedArgBufferSampler => {
                     Some(self.descriptor_layout.sampler_binding(resource.metal_index))
                 }
                 ResourceKind::StaticSampler => Some(
@@ -2186,8 +3097,14 @@ impl ShaderReflection {
                 // Metal argument claims, so there is no index to recompute the expectation from.
                 // The band check below is what constrains them.
                 ResourceKind::BufferAddressTable
+                | ResourceKind::StageResourceMetadata
+                | ResourceKind::SamplerCoordinateFlags
                 | ResourceKind::SynthesizedNullTexture
-                | ResourceKind::SynthesizedReadSampler => None,
+                | ResourceKind::SynthesizedReadSampler
+                | ResourceKind::MeshEmulatedGridParams
+                | ResourceKind::MeshEmulatedPayload
+                | ResourceKind::MeshEmulatedIndirect
+                | ResourceKind::RTPrimDataTable => None,
                 ResourceKind::ThreadgroupBuffer
                 | ResourceKind::PrimitiveAccelerationStructure
                 | ResourceKind::VisibleFunctionTable
@@ -2203,6 +3120,17 @@ impl ShaderReflection {
                 }
             };
             let owner = format!("{:?}({})", resource.kind, resource.metal_index);
+            let sampler_resource = matches!(
+                resource.kind,
+                ResourceKind::Sampler
+                    | ResourceKind::EmbeddedArgBufferSampler
+                    | ResourceKind::StaticSampler
+            );
+            if resource.comparison_descriptor.is_some() && !sampler_resource {
+                return Err(format!(
+                    "{owner} carries a comparison descriptor but is not a sampler"
+                ));
+            }
             if let Some(band) = match resource.kind {
                 ResourceKind::SynthesizedNullTexture => {
                     Some(self.descriptor_layout.sampled_textures)
@@ -2237,19 +3165,130 @@ impl ShaderReflection {
                 record(location, owner, class)?;
                 continue;
             }
+            if matches!(
+                resource.kind,
+                ResourceKind::SamplerCoordinateFlags | ResourceKind::StageResourceMetadata
+            ) {
+                let location = resource
+                    .descriptor
+                    .ok_or_else(|| format!("{owner} is missing its descriptor"))?;
+                if location.set != self.descriptor_layout.set
+                    || location.binding != SAMPLER_COORDINATE_FLAGS_BINDING
+                    || location.count != 1
+                {
+                    return Err(format!(
+                        "{owner} must be one descriptor at set {} binding {SAMPLER_COORDINATE_FLAGS_BINDING}",
+                        self.descriptor_layout.set
+                    ));
+                }
+                if resource.kind == ResourceKind::StageResourceMetadata
+                    && (!matches!(self.reflection_version, 65 | 66)
+                        || !self
+                            .argument_resource_tables
+                            .as_ref()
+                            .is_some_and(|table| table.version >= 9)
+                        || resource.declared_size != Some(384)
+                        || resource.extent != Some(BufferExtent::Object { bytes: 384 })
+                        || resource.access != Some(ResourceAccess::ReadOnly))
+                {
+                    return Err("StageResourceMetadata requires reflection65/66/table9 and a readonly 384-byte extent".into());
+                }
+                if resource.kind == ResourceKind::SamplerCoordinateFlags
+                    && (self.reflection_version != 64
+                        || !self.normalized_sampler_coordinates
+                        || resource.declared_size != Some(128)
+                        || resource.extent != Some(BufferExtent::Object { bytes: 128 })
+                        || resource.access != Some(ResourceAccess::ReadOnly))
+                {
+                    return Err("SamplerCoordinateFlags requires reflection64 and a readonly 128-byte extent".into());
+                }
+                record(location, owner, class)?;
+                continue;
+            }
+            if matches!(
+                resource.kind,
+                ResourceKind::MeshEmulatedGridParams
+                    | ResourceKind::MeshEmulatedPayload
+                    | ResourceKind::MeshEmulatedIndirect
+            ) {
+                let expected_binding = match resource.kind {
+                    ResourceKind::MeshEmulatedGridParams => MESH_EMULATED_GRID_PARAMS_BINDING,
+                    ResourceKind::MeshEmulatedPayload => MESH_EMULATED_PAYLOAD_BINDING,
+                    ResourceKind::MeshEmulatedIndirect => MESH_EMULATED_INDIRECT_BINDING,
+                    _ => unreachable!(),
+                };
+                let location = resource
+                    .descriptor
+                    .ok_or_else(|| format!("{owner} is missing its descriptor"))?;
+                if location.set != self.descriptor_layout.set
+                    || location.binding != expected_binding
+                    || location.count != 1
+                {
+                    return Err(format!(
+                        "{owner} must be one descriptor at set {} binding {expected_binding}",
+                        self.descriptor_layout.set
+                    ));
+                }
+                record(location, owner, class)?;
+                continue;
+            }
+            if resource.kind == ResourceKind::RTPrimDataTable {
+                let location = resource
+                    .descriptor
+                    .ok_or_else(|| format!("{owner} is missing its descriptor"))?;
+                if location.set != self.descriptor_layout.set
+                    || location.binding != RT_PRIM_DATA_BINDING
+                    || location.count != 1
+                {
+                    return Err(format!(
+                        "{owner} must be one descriptor at set {} binding {RT_PRIM_DATA_BINDING}",
+                        self.descriptor_layout.set
+                    ));
+                }
+                if resource.declared_size != Some(264)
+                    || resource.extent != Some(BufferExtent::Object { bytes: 264 })
+                    || resource.access != Some(ResourceAccess::ReadOnly)
+                {
+                    return Err(
+                        "RTPrimDataTable requires a readonly 264-byte extent".into(),
+                    );
+                }
+                record(location, owner, class)?;
+                continue;
+            }
             let expected = expected
                 .flatten()
                 .ok_or_else(|| format!("{owner} exceeds its descriptor ABI band"))?;
             let location = resource
                 .descriptor
                 .ok_or_else(|| format!("{owner} is missing its descriptor"))?;
-            if location.binding != expected {
+            let comparison_binding =
+                sampler_resource.then(|| expected + COMPARISON_SAMPLER_BINDING_OFFSET);
+            if location.binding != expected && Some(location.binding) != comparison_binding {
                 return Err(format!(
-                    "{owner} uses binding {}, expected {expected}",
-                    location.binding
+                    "{owner} uses binding {}, expected {expected} or {}",
+                    location.binding,
+                    expected + COMPARISON_SAMPLER_BINDING_OFFSET
                 ));
             }
-            record(location, owner, class)?;
+            record(location, owner.clone(), class)?;
+            if let Some(comparison) = resource.comparison_descriptor {
+                if !COMPARISON_SAMPLER_BINDING_RANGE.contains(comparison.binding)
+                    || !SAMPLER_BINDING_RANGE.contains(location.binding)
+                    || comparison.set != location.set
+                    || comparison.binding != location.binding + COMPARISON_SAMPLER_BINDING_OFFSET
+                    || comparison.count != location.count
+                {
+                    return Err(format!(
+                        "{owner} has an invalid comparison descriptor {comparison:?} for {location:?}"
+                    ));
+                }
+                record(
+                    comparison,
+                    format!("{owner} comparison"),
+                    DescriptorClass::Sampler,
+                )?;
+            }
         }
 
         for attachment in &self.implicit_imageblock_attachments {
@@ -2334,6 +3373,359 @@ impl ShaderReflection {
             }
         }
         Ok(())
+    }
+
+    /// Reconcile hardware `SPV_KHR_ray_query` acceleration-structure descriptors and BDA fields
+    /// against the finished SPIR-V module.
+    pub(crate) fn reconcile_ray_query_resources(&mut self, module: &Module) {
+        use crate::spirv_operand::Operand;
+        let types = module
+            .types_global_values
+            .iter()
+            .filter_map(|inst| Some((inst.result_id?, inst)))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut as_bindings = std::collections::HashSet::<u32>::new();
+        let mut has_rt_prim_data_table = false;
+        for inst in module
+            .types_global_values
+            .iter()
+            .filter(|i| i.class.opcode == spirv::Op::Variable)
+        {
+            let Some(var) = inst.result_id else {
+                continue;
+            };
+            if descriptor_set_of(module, var) == Some(self.descriptor_layout.set)
+                && descriptor_binding_of(module, var) == Some(RT_PRIM_DATA_BINDING)
+            {
+                has_rt_prim_data_table = true;
+            }
+            let is_as = inst
+                .result_type
+                .and_then(|ptr| pointee_of(&types, ptr))
+                .and_then(|pt| types.get(&pt))
+                .is_some_and(|d| d.class.opcode == spirv::Op::TypeAccelerationStructureKHR);
+            if is_as {
+                if let Some(binding) = descriptor_binding_of(module, var) {
+                    as_bindings.insert(binding);
+                }
+            }
+        }
+        self.bindings
+            .retain(|resource| resource.kind != ResourceKind::RTPrimDataTable);
+        if has_rt_prim_data_table {
+            let bytes = 264;
+            self.bindings.push(ResourceBinding {
+                kind: ResourceKind::RTPrimDataTable,
+                metal_index: 0,
+                descriptor: Some(DescriptorLocation {
+                    set: self.descriptor_layout.set,
+                    binding: RT_PRIM_DATA_BINDING,
+                    count: 1,
+                }),
+                comparison_descriptor: None,
+                param_index: None,
+                stage_input_location: None,
+                address_space: None,
+                declared_size: Some(bytes),
+                extent: Some(BufferExtent::Object { bytes }),
+                footprint: None,
+                type_layout: None,
+                type_name: None,
+                texture_shape: None,
+                embedded_source: None,
+                static_sampler: None,
+                access: Some(ResourceAccess::ReadOnly),
+            });
+        }
+        let has_bda_as = module
+            .all_inst_iter()
+            .any(|i| i.class.opcode == spirv::Op::ConvertUToAccelerationStructureKHR);
+        if as_bindings.is_empty() && !has_bda_as {
+            return;
+        }
+        for resource in &mut self.bindings {
+            let matches_as_slot = matches!(
+                resource.kind,
+                ResourceKind::AccelerationStructure
+                    | ResourceKind::AccelerationStructureShadow
+                    | ResourceKind::PrimitiveAccelerationStructure
+            );
+            if !matches_as_slot {
+                continue;
+            }
+            let expected_binding = self
+                .descriptor_layout
+                .buffer_binding(resource.metal_index);
+            if let Some(binding) = expected_binding.filter(|b| as_bindings.contains(b)) {
+                resource.kind = ResourceKind::AccelerationStructure;
+                resource.descriptor = Some(DescriptorLocation {
+                    set: self.descriptor_layout.set,
+                    binding,
+                    count: 1,
+                });
+                resource.access = Some(ResourceAccess::ReadOnly);
+            }
+        }
+        // Keep `acceleration_structures` descriptor coordinates in sync with final layout.
+        for entry in &mut self.acceleration_structures {
+            if entry.binding_mode == AccelerationStructureBindingMode::Descriptor {
+                if let Some(binding) = self.descriptor_layout.buffer_binding(entry.metal_index) {
+                    entry.descriptor = Some(DescriptorLocation {
+                        set: self.descriptor_layout.set,
+                        binding,
+                        count: 1,
+                    });
+                }
+            }
+        }
+        // If any emitted `OpTypeAccelerationStructureKHR` binding wasn't already recorded, add it.
+        for resource in &self.bindings {
+            if resource.kind != ResourceKind::AccelerationStructure {
+                continue;
+            }
+            let already = self.acceleration_structures.iter().any(|e| {
+                e.binding_mode == AccelerationStructureBindingMode::Descriptor
+                    && e.metal_index == resource.metal_index
+            });
+            if !already {
+                let kind = if resource
+                    .type_name
+                    .as_deref()
+                    .is_some_and(|n| n.contains("instancing"))
+                {
+                    AccelerationStructureKind::Instance
+                } else {
+                    AccelerationStructureKind::Primitive
+                };
+                self.acceleration_structures
+                    .push(AccelerationStructureReflection {
+                        kind,
+                        binding_mode: AccelerationStructureBindingMode::Descriptor,
+                        param_index: resource.param_index,
+                        metal_index: resource.metal_index,
+                        descriptor: resource.descriptor,
+                        argument_buffer_index: None,
+                        byte_offset: None,
+                        bda_abi: None,
+                    });
+            }
+        }
+        // If the module uses `OpConvertUToAccelerationStructureKHR` without an explicit embedded
+        // metadata declaration (e.g. raw u64 BDA address loaded from a plain buffer), record it.
+        if has_bda_as
+            && !self
+                .acceleration_structures
+                .iter()
+                .any(|e| e.binding_mode == AccelerationStructureBindingMode::BufferDeviceAddress)
+        {
+            self.acceleration_structures
+                .push(AccelerationStructureReflection {
+                    kind: AccelerationStructureKind::Instance,
+                    binding_mode: AccelerationStructureBindingMode::BufferDeviceAddress,
+                    param_index: None,
+                    metal_index: 0,
+                    descriptor: None,
+                    argument_buffer_index: None,
+                    byte_offset: None,
+                    bda_abi: Some("u64_device_address".to_string()),
+                });
+        }
+        let _ = Operand::LiteralBit32(0);
+    }
+
+    /// Reconcile object/mesh reflection fields against the finished SPIR-V module so actual
+    /// emitted builtins (`Position`, `CullPrimitiveEXT`, `Layer`, `ViewportIndex`), output
+    /// limits, and `TaskPayloadWorkgroupEXT` presence match the serialized binary.
+    pub(crate) fn reconcile_mesh_stage(&mut self, module: &Module) {
+        use crate::spirv_operand::Operand;
+        if self.object.is_none() && self.mesh.is_none() {
+            return;
+        }
+        let has_payload_var = module.types_global_values.iter().any(|inst| {
+            inst.class.opcode == spirv::Op::Variable
+                && matches!(
+                    inst.operands.first(),
+                    Some(Operand::StorageClass(
+                        spirv::StorageClass::TaskPayloadWorkgroupEXT
+                    ))
+                )
+        });
+        let mut writes_position = false;
+        let mut writes_cull_primitive = false;
+        let mut writes_layer = false;
+        let mut writes_viewport_index = false;
+        for inst in &module.annotations {
+            let builtin = match inst.class.opcode {
+                spirv::Op::Decorate => match inst.operands.as_slice() {
+                    [_, Operand::Decoration(spirv::Decoration::BuiltIn), Operand::BuiltIn(b)] => {
+                        Some(*b)
+                    }
+                    _ => None,
+                },
+                spirv::Op::MemberDecorate => match inst.operands.as_slice() {
+                    [_, _, Operand::Decoration(spirv::Decoration::BuiltIn), Operand::BuiltIn(b)] => {
+                        Some(*b)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            match builtin {
+                Some(spirv::BuiltIn::Position) => writes_position = true,
+                Some(spirv::BuiltIn::CullPrimitiveEXT) => writes_cull_primitive = true,
+                Some(spirv::BuiltIn::Layer) => writes_layer = true,
+                Some(spirv::BuiltIn::ViewportIndex) => writes_viewport_index = true,
+                _ => {}
+            }
+        }
+        let mut desc_sets = std::collections::HashMap::new();
+        let mut desc_bindings = std::collections::HashMap::new();
+        for inst in &module.annotations {
+            if inst.class.opcode == spirv::Op::Decorate {
+                match inst.operands.as_slice() {
+                    [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::DescriptorSet), Operand::LiteralBit32(set)] =>
+                    {
+                        desc_sets.insert(*id, *set);
+                    }
+                    [Operand::IdRef(id), Operand::Decoration(spirv::Decoration::Binding), Operand::LiteralBit32(binding)] =>
+                    {
+                        desc_bindings.insert(*id, *binding);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let stage_set = self.descriptor_layout.set;
+        let has_emulated_binding = |b: u32| {
+            desc_bindings
+                .iter()
+                .any(|(id, binding)| *binding == b && desc_sets.get(id) == Some(&stage_set))
+        };
+        let has_grid_params_ssbo = self.is_emulated_mesh_stage()
+            && has_emulated_binding(MESH_EMULATED_GRID_PARAMS_BINDING);
+        let has_payload_ssbo = self.has_emulated_payload_ssbo()
+            && has_emulated_binding(MESH_EMULATED_PAYLOAD_BINDING);
+        let has_indirect_ssbo =
+            self.is_emulated_mesh_stage() && has_emulated_binding(MESH_EMULATED_INDIRECT_BINDING);
+        self.bindings.retain(|resource| {
+            !matches!(
+                resource.kind,
+                ResourceKind::MeshEmulatedGridParams
+                    | ResourceKind::MeshEmulatedPayload
+                    | ResourceKind::MeshEmulatedIndirect
+            )
+        });
+        let push_emulated_binding = |bindings: &mut Vec<ResourceBinding>,
+                                     kind: ResourceKind,
+                                     binding: u32,
+                                     access: ResourceAccess,
+                                     fixed_bytes: Option<u32>| {
+            bindings.push(ResourceBinding {
+                kind,
+                metal_index: 0,
+                descriptor: Some(DescriptorLocation {
+                    set: stage_set,
+                    binding,
+                    count: 1,
+                }),
+                comparison_descriptor: None,
+                param_index: None,
+                stage_input_location: None,
+                address_space: None,
+                declared_size: fixed_bytes,
+                extent: fixed_bytes.map(|bytes| BufferExtent::Object { bytes }),
+                footprint: None,
+                type_layout: None,
+                type_name: None,
+                texture_shape: None,
+                embedded_source: None,
+                access: Some(access),
+                static_sampler: None,
+            });
+        };
+        if has_grid_params_ssbo {
+            push_emulated_binding(
+                &mut self.bindings,
+                ResourceKind::MeshEmulatedGridParams,
+                MESH_EMULATED_GRID_PARAMS_BINDING,
+                ResourceAccess::ReadOnly,
+                Some(16),
+            );
+        }
+        if has_payload_ssbo {
+            let access = if self.object.is_some() {
+                ResourceAccess::ReadWrite
+            } else {
+                ResourceAccess::ReadOnly
+            };
+            push_emulated_binding(
+                &mut self.bindings,
+                ResourceKind::MeshEmulatedPayload,
+                MESH_EMULATED_PAYLOAD_BINDING,
+                access,
+                None,
+            );
+        }
+        if has_indirect_ssbo {
+            push_emulated_binding(
+                &mut self.bindings,
+                ResourceKind::MeshEmulatedIndirect,
+                MESH_EMULATED_INDIRECT_BINDING,
+                ResourceAccess::WriteOnly,
+                None,
+            );
+        }
+
+        if let Some(obj) = self.object.as_mut() {
+            if has_payload_var || has_payload_ssbo {
+                obj.has_payload = true;
+            }
+            if obj.emulated_payload {
+                obj.payload_stride = obj
+                    .has_payload
+                    .then(|| align_up_emulated_payload_stride(obj.payload_size.unwrap_or(0)));
+            }
+        }
+        if let Some(mesh) = self.mesh.as_mut() {
+            if has_payload_var || has_payload_ssbo {
+                mesh.has_payload = true;
+            }
+            if mesh.emulated_payload && !has_payload_ssbo {
+                mesh.emulated_payload = false;
+                mesh.payload_stride = None;
+            } else if mesh.emulated_payload {
+                mesh.payload_stride = Some(align_up_emulated_payload_stride(
+                    mesh.payload_size.unwrap_or(0),
+                ));
+            }
+            mesh.writes_position |= writes_position;
+            mesh.writes_cull_primitive |= writes_cull_primitive;
+            mesh.writes_layer |= writes_layer;
+            mesh.writes_viewport_index |= writes_viewport_index;
+            for mode in &module.execution_modes {
+                if mode.class.opcode != spirv::Op::ExecutionMode {
+                    continue;
+                }
+                match mode.operands.as_slice() {
+                    [_, Operand::ExecutionMode(spirv::ExecutionMode::OutputVertices), Operand::LiteralBit32(n)] => {
+                        mesh.max_vertices = *n;
+                    }
+                    [_, Operand::ExecutionMode(spirv::ExecutionMode::OutputPrimitivesEXT), Operand::LiteralBit32(n)] => {
+                        mesh.max_primitives = *n;
+                    }
+                    [_, Operand::ExecutionMode(spirv::ExecutionMode::OutputPoints)] => {
+                        mesh.topology = crate::meta::MeshTopology::Point;
+                    }
+                    [_, Operand::ExecutionMode(spirv::ExecutionMode::OutputLinesEXT)] => {
+                        mesh.topology = crate::meta::MeshTopology::Line;
+                    }
+                    [_, Operand::ExecutionMode(spirv::ExecutionMode::OutputTrianglesEXT)] => {
+                        mesh.topology = crate::meta::MeshTopology::Triangle;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Enrich descriptor-backed buffer bindings from the final constructed SPIR-V module.
@@ -2421,6 +3813,7 @@ impl ShaderReflection {
             shape.dimension = image.dimension;
             shape.arrayed = image.arrayed;
             shape.multisampled = image.multisampled;
+            shape.depth = image.depth;
             shape.component = image.component;
             shape.writable = image.writable;
             shape.storage_format = image.storage_format;
@@ -2464,10 +3857,86 @@ impl ShaderReflection {
             .collect::<std::collections::BTreeSet<_>>();
         self.bindings.retain(|resource| {
             resource.kind != ResourceKind::StaticSampler
-                || resource
-                    .descriptor
-                    .is_none_or(|location| bound.contains(&location.binding))
+                || resource.descriptor.is_none_or(|location| {
+                    bound.contains(&location.binding)
+                        || bound.contains(
+                            &location
+                                .binding
+                                .saturating_add(COMPARISON_SAMPLER_BINDING_OFFSET),
+                        )
+                })
         });
+    }
+
+    /// Reconcile the ordinary/comparison descriptor pair from the sampler variables the finished
+    /// module actually declares.
+    ///
+    /// Metadata names a sampler once, but the operation-aware lowering may keep only the ordinary
+    /// descriptor, both descriptors, or only the comparison descriptor. The module is the fact:
+    /// mixed use reports the ordinary primary plus `comparison_descriptor`; comparison-only use
+    /// moves the primary to the comparison binding and reports no pair; ordinary-only use keeps the
+    /// ordinary primary and reports no pair.
+    pub(crate) fn reconcile_sampler_operation_usage(&mut self, module: &Module) {
+        let types = module
+            .types_global_values
+            .iter()
+            .filter_map(|instruction| Some((instruction.result_id?, instruction)))
+            .collect::<std::collections::HashMap<_, _>>();
+        let descriptors = descriptor_variables(module);
+        let declared = module
+            .types_global_values
+            .iter()
+            .filter(|instruction| instruction.class.opcode == spirv::Op::Variable)
+            .filter_map(|instruction| {
+                let variable = instruction.result_id?;
+                let (set, binding) = descriptors.get(&variable).copied()?;
+                let pointee = pointee_of(&types, instruction.result_type?)?;
+                (types.get(&pointee)?.class.opcode == spirv::Op::TypeSampler)
+                    .then_some((set, binding))
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for resource in &mut self.bindings {
+            if !matches!(
+                resource.kind,
+                ResourceKind::Sampler
+                    | ResourceKind::EmbeddedArgBufferSampler
+                    | ResourceKind::StaticSampler
+            ) {
+                continue;
+            }
+            let Some(mut primary) = resource.descriptor else {
+                continue;
+            };
+            let ordinary_binding = if COMPARISON_SAMPLER_BINDING_RANGE.contains(primary.binding) {
+                primary.binding - COMPARISON_SAMPLER_BINDING_OFFSET
+            } else {
+                primary.binding
+            };
+            let comparison_binding =
+                ordinary_binding.saturating_add(COMPARISON_SAMPLER_BINDING_OFFSET);
+            let has_ordinary = declared.contains(&(primary.set, ordinary_binding));
+            let has_comparison = declared.contains(&(primary.set, comparison_binding));
+            resource.comparison_descriptor = None;
+            match (has_ordinary, has_comparison) {
+                (true, true) => {
+                    primary.binding = ordinary_binding;
+                    resource.descriptor = Some(primary);
+                    resource.comparison_descriptor = Some(DescriptorLocation {
+                        binding: comparison_binding,
+                        ..primary
+                    });
+                }
+                (false, true) => {
+                    primary.binding = comparison_binding;
+                    resource.descriptor = Some(primary);
+                }
+                (true, false) => {
+                    primary.binding = ordinary_binding;
+                    resource.descriptor = Some(primary);
+                }
+                (false, false) => {}
+            }
+        }
     }
 
     /// Report the descriptors the passes synthesized with no Metal argument behind them.
@@ -2543,6 +4012,7 @@ impl ShaderReflection {
                     binding,
                     count: 1,
                 }),
+                comparison_descriptor: None,
                 param_index: None,
                 stage_input_location: None,
                 address_space: None,
@@ -2581,6 +4051,7 @@ impl ShaderReflection {
                     binding,
                     count: 1,
                 }),
+                comparison_descriptor: None,
                 param_index: None,
                 stage_input_location: None,
                 address_space: None,
@@ -2635,6 +4106,7 @@ impl ShaderReflection {
                 binding,
                 count: 1,
             }),
+            comparison_descriptor: None,
             param_index: None,
             stage_input_location: None,
             address_space: None,
@@ -2661,6 +4133,7 @@ impl ShaderReflection {
                     kind: ResourceKind::Buffer,
                     metal_index: *n,
                     descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
                     param_index: Some(idx),
                     stage_input_location: None,
                     address_space: meta.buffer_address_spaces.get(&idx).copied(),
@@ -2682,17 +4155,62 @@ impl ShaderReflection {
                     static_sampler: None,
                 },
                 FragRole::Texture(n) => texture_binding(*n, Some(idx), &meta.texture_type_names),
-                FragRole::Sampler(n) => sampler_binding(*n, Some(idx)),
+                FragRole::Sampler(n) => {
+                    push_direct_sampler_bindings(
+                        &mut bindings,
+                        *n,
+                        idx,
+                        meta.declared_descriptor_count(idx).unwrap_or(1),
+                    );
+                    continue;
+                }
                 FragRole::VisibleFunctionTable(n) => {
                     function_table_binding(ResourceKind::VisibleFunctionTable, *n, idx)
                 }
                 FragRole::IntersectionFunctionTable(n) => {
                     function_table_binding(ResourceKind::IntersectionFunctionTable, *n, idx)
                 }
+                FragRole::InstanceAccelerationStructure(n) => ResourceBinding {
+                    kind: ResourceKind::AccelerationStructure,
+                    metal_index: *n,
+                    descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
+                    param_index: Some(idx),
+                    stage_input_location: None,
+                    address_space: None,
+                    declared_size: None,
+                    extent: None,
+                    footprint: None,
+                    type_layout: None,
+                    type_name: Some("acceleration_structure<instancing>".into()),
+                    texture_shape: None,
+                    embedded_source: None,
+                    access: Some(ResourceAccess::ReadOnly),
+                    static_sampler: None,
+                },
+                FragRole::PrimitiveAccelerationStructure(n) => ResourceBinding {
+                    kind: ResourceKind::AccelerationStructure,
+                    metal_index: *n,
+                    descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
+                    param_index: Some(idx),
+                    stage_input_location: None,
+                    address_space: None,
+                    declared_size: None,
+                    extent: None,
+                    footprint: None,
+                    type_layout: None,
+                    type_name: Some("acceleration_structure<>".into()),
+                    texture_shape: None,
+                    embedded_source: None,
+                    access: Some(ResourceAccess::ReadOnly),
+                    static_sampler: None,
+                },
                 FragRole::ColorInput(n) => ResourceBinding {
                     kind: ResourceKind::ColorInput,
                     metal_index: *n,
                     descriptor: ResourceBinding::descriptor_at(color_input_resource_binding(*n)),
+                    comparison_descriptor: None,
                     param_index: Some(idx),
                     stage_input_location: None,
                     address_space: None,
@@ -2730,6 +4248,7 @@ impl ShaderReflection {
         append_embedded_resources(
             &mut bindings,
             &meta.embedded_textures,
+            &meta.embedded_samplers,
             &meta.embedded_arguments,
         );
         let varyings = meta
@@ -2745,6 +4264,7 @@ impl ShaderReflection {
                 type_name: meta.varying_types.get(&loc).cloned(),
                 name: meta.varying_names.get(&loc).cloned(),
                 user_semantic: meta.varying_user_semantics.get(&loc).cloned(),
+                per_primitive: meta.varying_interpolation(loc).per_primitive,
             })
             .collect();
         let render_targets = meta
@@ -2756,12 +4276,22 @@ impl ShaderReflection {
                 type_name: meta.render_target_type_names.get(member).cloned(),
             })
             .collect();
+        let acceleration_structures = collect_embedded_acceleration_structures(
+            &meta.embedded_acceleration_structures,
+            &bindings,
+        );
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
+            normalized_sampler_coordinates: false,
             descriptor_layout: DescriptorLayout::default(),
             stage: ShaderStage::Fragment,
             entry_point: entry_point.map(str::to_string),
+            argument_buffer_roots: declared_argument_buffer_roots(
+                &meta.argument_buffer_params,
+                &bindings,
+            ),
             bindings,
+            argument_resource_tables: None,
             argument_buffer_fields: embedded_argument_fields(&meta.embedded_arguments),
             vertex_attributes: Vec::new(),
             varyings,
@@ -2774,6 +4304,9 @@ impl ShaderReflection {
             kernel_dispatch: None,
             vertex_builtins: None,
             tessellation: None,
+            object: None,
+            mesh: None,
+            acceleration_structures,
             imageblock_layouts: Vec::new(),
             implicit_imageblock_attachments: implicit_imageblock_planes(
                 &meta.implicit_imageblock_attachments,
@@ -2845,6 +4378,7 @@ impl ShaderReflection {
                     kind: ResourceKind::Buffer,
                     metal_index: *n,
                     descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
                     param_index: Some(idx),
                     stage_input_location: None,
                     address_space: meta.buffer_address_spaces.get(&idx).copied(),
@@ -2866,13 +4400,57 @@ impl ShaderReflection {
                     static_sampler: None,
                 },
                 VertRole::Texture(n) => texture_binding(*n, Some(idx), &meta.texture_type_names),
-                VertRole::Sampler(n) => sampler_binding(*n, Some(idx)),
+                VertRole::Sampler(n) => {
+                    push_direct_sampler_bindings(
+                        &mut bindings,
+                        *n,
+                        idx,
+                        meta.declared_descriptor_count(idx).unwrap_or(1),
+                    );
+                    continue;
+                }
                 VertRole::VisibleFunctionTable(n) => {
                     function_table_binding(ResourceKind::VisibleFunctionTable, *n, idx)
                 }
                 VertRole::IntersectionFunctionTable(n) => {
                     function_table_binding(ResourceKind::IntersectionFunctionTable, *n, idx)
                 }
+                VertRole::InstanceAccelerationStructure(n) => ResourceBinding {
+                    kind: ResourceKind::AccelerationStructure,
+                    metal_index: *n,
+                    descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
+                    param_index: Some(idx),
+                    stage_input_location: None,
+                    address_space: None,
+                    declared_size: None,
+                    extent: None,
+                    footprint: None,
+                    type_layout: None,
+                    type_name: Some("acceleration_structure<instancing>".into()),
+                    texture_shape: None,
+                    embedded_source: None,
+                    access: Some(ResourceAccess::ReadOnly),
+                    static_sampler: None,
+                },
+                VertRole::PrimitiveAccelerationStructure(n) => ResourceBinding {
+                    kind: ResourceKind::AccelerationStructure,
+                    metal_index: *n,
+                    descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
+                    param_index: Some(idx),
+                    stage_input_location: None,
+                    address_space: None,
+                    declared_size: None,
+                    extent: None,
+                    footprint: None,
+                    type_layout: None,
+                    type_name: Some("acceleration_structure<>".into()),
+                    texture_shape: None,
+                    embedded_source: None,
+                    access: Some(ResourceAccess::ReadOnly),
+                    static_sampler: None,
+                },
                 VertRole::VertexInput(_)
                 | VertRole::VertexId
                 | VertRole::InstanceId
@@ -2891,6 +4469,7 @@ impl ShaderReflection {
         append_embedded_resources(
             &mut bindings,
             &meta.embedded_textures,
+            &meta.embedded_samplers,
             &meta.embedded_arguments,
         );
         let vertex_attributes = meta
@@ -2915,12 +4494,18 @@ impl ShaderReflection {
                     type_name: meta.output_varying_types.get(loc).cloned(),
                     name: meta.output_varying_names.get(loc).cloned(),
                     user_semantic: meta.output_varying_user_semantics.get(loc).cloned(),
+                    per_primitive: false,
                 }),
                 _ => None,
             })
             .collect();
+        let acceleration_structures = collect_embedded_acceleration_structures(
+            &meta.embedded_acceleration_structures,
+            &bindings,
+        );
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
+            normalized_sampler_coordinates: false,
             descriptor_layout: DescriptorLayout::default(),
             stage: if is_tessellation {
                 ShaderStage::TessellationEvaluation
@@ -2928,7 +4513,12 @@ impl ShaderReflection {
                 ShaderStage::Vertex
             },
             entry_point: entry_point.map(str::to_string),
+            argument_buffer_roots: declared_argument_buffer_roots(
+                &meta.argument_buffer_params,
+                &bindings,
+            ),
             bindings,
+            argument_resource_tables: None,
             argument_buffer_fields: embedded_argument_fields(&meta.embedded_arguments),
             vertex_attributes,
             varyings,
@@ -2986,6 +4576,9 @@ impl ShaderReflection {
                     ),
                 }
             }),
+            object: None,
+            mesh: None,
+            acceleration_structures,
             imageblock_layouts: Vec::new(),
             implicit_imageblock_attachments: implicit_imageblock_planes(
                 &meta.implicit_imageblock_attachments,
@@ -3000,6 +4593,25 @@ impl ShaderReflection {
 
     /// Build reflection for a compute kernel from its parsed meta, entry name, and local size.
     pub fn from_kernel(meta: &KernMeta, entry_point: Option<&str>, local_size: [u32; 3]) -> Self {
+        Self::from_threadgroup_stage(ShaderStage::Kernel, meta, entry_point, local_size)
+    }
+
+    /// Build reflection for a Metal 3 object shader (`TaskEXT`) from its parsed meta.
+    pub fn from_object(meta: &KernMeta, entry_point: Option<&str>, local_size: [u32; 3]) -> Self {
+        Self::from_threadgroup_stage(ShaderStage::Object, meta, entry_point, local_size)
+    }
+
+    /// Build reflection for a Metal 3 mesh shader (`MeshEXT`) from its parsed meta.
+    pub fn from_mesh(meta: &KernMeta, entry_point: Option<&str>, local_size: [u32; 3]) -> Self {
+        Self::from_threadgroup_stage(ShaderStage::Mesh, meta, entry_point, local_size)
+    }
+
+    fn from_threadgroup_stage(
+        stage: ShaderStage,
+        meta: &KernMeta,
+        entry_point: Option<&str>,
+        local_size: [u32; 3],
+    ) -> Self {
         let mut bindings = Vec::new();
         let stage_input_bindings = meta.stage_input_bindings();
         for (idx, role) in &meta.roles {
@@ -3021,6 +4633,7 @@ impl ShaderReflection {
                         } else {
                             ResourceBinding::descriptor_at(buffer_resource_binding(*n))
                         },
+                        comparison_descriptor: None,
                         param_index: Some(idx),
                         stage_input_location: None,
                         address_space,
@@ -3043,7 +4656,15 @@ impl ShaderReflection {
                     }
                 }
                 KernRole::Texture(n) => texture_binding(*n, Some(idx), &meta.texture_type_names),
-                KernRole::Sampler(n) => sampler_binding(*n, Some(idx)),
+                KernRole::Sampler(n) => {
+                    push_direct_sampler_bindings(
+                        &mut bindings,
+                        *n,
+                        idx,
+                        meta.declared_descriptor_count(idx).unwrap_or(1),
+                    );
+                    continue;
+                }
                 KernRole::StageInput(location) => {
                     let metal_index = stage_input_bindings
                         .get(&idx)
@@ -3055,6 +4676,7 @@ impl ShaderReflection {
                         descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(
                             metal_index,
                         )),
+                        comparison_descriptor: None,
                         param_index: Some(idx),
                         stage_input_location: Some(*location),
                         address_space: None,
@@ -3073,6 +4695,7 @@ impl ShaderReflection {
                     kind: ResourceKind::AccelerationStructureShadow,
                     metal_index: *n,
                     descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
                     param_index: Some(idx),
                     stage_input_location: None,
                     address_space: None,
@@ -3086,10 +4709,29 @@ impl ShaderReflection {
                     access: None,
                     static_sampler: None,
                 },
+                KernRole::InstanceAccelerationStructure(n) => ResourceBinding {
+                    kind: ResourceKind::AccelerationStructure,
+                    metal_index: *n,
+                    descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
+                    param_index: Some(idx),
+                    stage_input_location: None,
+                    address_space: None,
+                    declared_size: None,
+                    extent: None,
+                    footprint: None,
+                    type_layout: None,
+                    type_name: Some("acceleration_structure<instancing>".into()),
+                    texture_shape: None,
+                    embedded_source: None,
+                    access: Some(ResourceAccess::ReadOnly),
+                    static_sampler: None,
+                },
                 KernRole::PrimitiveAccelerationStructure(n) => ResourceBinding {
                     kind: ResourceKind::PrimitiveAccelerationStructure,
                     metal_index: *n,
                     descriptor: None,
+                    comparison_descriptor: None,
                     param_index: Some(idx),
                     stage_input_location: None,
                     address_space: None,
@@ -3107,6 +4749,7 @@ impl ShaderReflection {
                     kind: ResourceKind::PrimitiveAccelerationStructure,
                     metal_index: *n,
                     descriptor: ResourceBinding::descriptor_at(buffer_resource_binding(*n)),
+                    comparison_descriptor: None,
                     param_index: Some(idx),
                     stage_input_location: None,
                     address_space: None,
@@ -3133,26 +4776,138 @@ impl ShaderReflection {
         append_embedded_resources(
             &mut bindings,
             &meta.embedded_textures,
+            &meta.embedded_samplers,
             &meta.embedded_arguments,
+        );
+        let payload_role = meta.roles.iter().find_map(|(idx, role)| match role {
+            KernRole::Payload { byte_size } => {
+                let sz = (*byte_size > 0)
+                    .then_some(*byte_size)
+                    .or_else(|| meta.buffer_type_sizes.get(idx).copied());
+                Some(sz)
+            }
+            _ => None,
+        });
+        let has_payload = payload_role.is_some();
+        let role_payload_size = payload_role.flatten();
+        let object = (stage == ShaderStage::Object).then(|| {
+            let om = meta.object_meta.as_ref();
+            ObjectReflection {
+                has_payload: has_payload || om.is_some_and(|m| m.has_payload),
+                payload_size: om
+                    .and_then(|m| (m.payload_size > 0).then_some(m.payload_size))
+                    .or(role_payload_size),
+                object_grid_dims: om.and_then(|m| m.object_grid_dims),
+                max_total_threadgroups_per_mesh_grid: om
+                    .and_then(|m| m.max_total_threadgroups_per_mesh_grid),
+                emulated_payload: false,
+                payload_stride: None,
+            }
+        });
+        let mut varyings = Vec::new();
+        let mesh = (stage == ShaderStage::Mesh).then(|| {
+            let mm = meta.mesh_meta.clone().unwrap_or_default();
+            let mut vertex_outputs = Vec::new();
+            let mut primitive_outputs = Vec::new();
+            let mut writes_position = false;
+            let mut writes_cull_primitive = false;
+            let mut writes_layer = false;
+            let mut writes_viewport_index = false;
+            for member in &mm.vertex_outputs {
+                match member.kind {
+                    crate::meta::MeshOutputKind::Position => writes_position = true,
+                    crate::meta::MeshOutputKind::VertexVarying(loc) => {
+                        vertex_outputs.push(MeshOutputLocation {
+                            location: loc,
+                            per_primitive: false,
+                            type_name: member.type_name.clone(),
+                            name: member.name.clone(),
+                            user_semantic: member.user_semantic.clone(),
+                        });
+                        varyings.push(Varying {
+                            location: loc,
+                            type_name: member.type_name.clone(),
+                            name: member.name.clone(),
+                            user_semantic: member.user_semantic.clone(),
+                            per_primitive: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            for member in &mm.primitive_outputs {
+                match member.kind {
+                    crate::meta::MeshOutputKind::CullPrimitive => writes_cull_primitive = true,
+                    crate::meta::MeshOutputKind::Layer => writes_layer = true,
+                    crate::meta::MeshOutputKind::ViewportIndex => writes_viewport_index = true,
+                    crate::meta::MeshOutputKind::PrimitiveVarying(loc) => {
+                        primitive_outputs.push(MeshOutputLocation {
+                            location: loc,
+                            per_primitive: true,
+                            type_name: member.type_name.clone(),
+                            name: member.name.clone(),
+                            user_semantic: member.user_semantic.clone(),
+                        });
+                        varyings.push(Varying {
+                            location: loc,
+                            type_name: member.type_name.clone(),
+                            name: member.name.clone(),
+                            user_semantic: member.user_semantic.clone(),
+                            per_primitive: true,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            MeshReflection {
+                topology: mm.topology,
+                max_vertices: mm.max_vertices,
+                max_primitives: mm.max_primitives,
+                has_payload: has_payload || mm.has_payload,
+                payload_size: (mm.payload_size > 0)
+                    .then_some(mm.payload_size)
+                    .or(role_payload_size),
+                writes_position,
+                writes_cull_primitive,
+                writes_layer,
+                writes_viewport_index,
+                vertex_outputs,
+                primitive_outputs,
+                emulated_payload: false,
+                payload_stride: None,
+            }
+        });
+        let acceleration_structures = collect_embedded_acceleration_structures(
+            &meta.embedded_acceleration_structures,
+            &bindings,
         );
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
+            normalized_sampler_coordinates: false,
             descriptor_layout: DescriptorLayout::default(),
-            stage: ShaderStage::Kernel,
+            stage,
             entry_point: entry_point.map(str::to_string),
+            argument_buffer_roots: declared_argument_buffer_roots(
+                &meta.argument_buffer_params,
+                &bindings,
+            ),
             bindings,
+            argument_resource_tables: None,
             argument_buffer_fields: embedded_argument_fields(&meta.embedded_arguments),
             vertex_attributes: Vec::new(),
-            varyings: Vec::new(),
+            varyings,
             render_targets: Vec::new(),
             depth_members: Vec::new(),
             depth_qualifier: None,
             stencil_members: Vec::new(),
             local_size: Some(local_size),
             max_work_group_size: meta.max_work_group_size,
-            kernel_dispatch: Some(KernelDispatch::safe_default()),
+            kernel_dispatch: (stage == ShaderStage::Kernel).then(KernelDispatch::safe_default),
             vertex_builtins: None,
             tessellation: None,
+            object,
+            mesh,
+            acceleration_structures,
             imageblock_layouts: {
                 let mut ibs: Vec<ImageblockLayout> = meta
                     .imageblock_layouts
@@ -3253,6 +5008,7 @@ impl ShaderReflection {
                     binding,
                     count: 1,
                 }),
+                comparison_descriptor: None,
                 param_index: None,
                 stage_input_location: None,
                 address_space: None,
@@ -3356,10 +5112,14 @@ fn llvm_arg_has_attribute(arg: &str, attribute: &str) -> bool {
         .any(|token| token == attribute)
 }
 
+pub(crate) const STATIC_SAMPLER_METADATA: &str = "!air.sampler_states = !{";
+
 fn parse_static_sampler_constants(ll: &str) -> Result<Vec<[u64; 2]>, String> {
-    let mut globals = std::collections::HashMap::<String, [u64; 2]>::new();
-    let mut nodes = std::collections::HashMap::<u32, String>::new();
-    let mut root = None;
+    let mut names = static_sampler_metadata_globals(ll)?;
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut globals = std::collections::HashMap::<&str, [u64; 2]>::new();
 
     for raw in ll.lines() {
         let line = raw.trim();
@@ -3374,11 +5134,33 @@ fn parse_static_sampler_constants(ll: &str) -> Result<Vec<[u64; 2]>, String> {
                     .map(|value| value as u64)
             });
             if let Some(first) = values.next() {
-                globals.insert(name.to_string(), [first, values.next().unwrap_or(0)]);
+                globals.insert(name, [first, values.next().unwrap_or(0)]);
             }
-            continue;
         }
-        if let Some(body) = line.strip_prefix("!air.sampler_states = !{") {
+    }
+    // The interface pass sorts the same globals with the same key, from SPIR-V `OpName` rather
+    // than from this root. The key is total, so both sequences agree and the state reported here
+    // belongs to the binding the module gave that global.
+    names.sort_by_key(|name| crate::meta::static_sampler_name_order(name));
+    names
+        .into_iter()
+        .map(|name| {
+            globals.get(name).copied().ok_or_else(|| {
+                format!("AIR sampler-state global {name} has no i64 initializer")
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn static_sampler_metadata_globals(ll: &str) -> Result<Vec<&str>, String> {
+    if !ll.contains(STATIC_SAMPLER_METADATA) {
+        return Ok(Vec::new());
+    }
+    let mut nodes = std::collections::HashMap::<u32, &str>::new();
+    let mut root = None;
+    for raw in ll.lines() {
+        let line = raw.trim();
+        if let Some(body) = line.strip_prefix(STATIC_SAMPLER_METADATA) {
             root = Some(metadata_refs(body));
             continue;
         }
@@ -3389,14 +5171,14 @@ fn parse_static_sampler_constants(ll: &str) -> Result<Vec<[u64; 2]>, String> {
             continue;
         };
         if let Ok(id) = id.parse::<u32>() {
-            nodes.insert(id, body.trim_end_matches('}').to_string());
+            nodes.insert(id, body.trim_end_matches('}'));
         }
     }
 
     let Some(root) = root else {
         return Ok(Vec::new());
     };
-    let mut constants = Vec::with_capacity(root.len());
+    let mut names = Vec::with_capacity(root.len());
     for node_id in root {
         let body = nodes
             .get(&node_id)
@@ -3406,19 +5188,10 @@ fn parse_static_sampler_constants(ll: &str) -> Result<Vec<[u64; 2]>, String> {
                 "AIR sampler-state root references non-sampler node !{node_id}"
             ));
         }
-        let name = global_name(body)
-            .ok_or_else(|| format!("AIR sampler-state node !{node_id} has no global"))?;
-        let words = globals
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("AIR sampler-state global {name} has no i64 initializer"))?;
-        constants.push((name.to_string(), words));
+        names.push(global_name(body)
+            .ok_or_else(|| format!("AIR sampler-state node !{node_id} has no global"))?);
     }
-    // The interface pass sorts the same globals with the same key, from SPIR-V `OpName` rather
-    // than from this root. The key is total, so both sequences agree and the state reported here
-    // belongs to the binding the module gave that global.
-    constants.sort_by_key(|(name, _)| crate::meta::static_sampler_name_order(name));
-    Ok(constants.into_iter().map(|(_, words)| words).collect())
+    Ok(names)
 }
 
 fn metadata_refs(body: &str) -> Vec<u32> {
@@ -3470,6 +5243,7 @@ fn texture_binding(
         kind,
         metal_index: n,
         descriptor,
+        comparison_descriptor: None,
         param_index,
         stage_input_location: None,
         address_space: None,
@@ -3539,6 +5313,7 @@ fn buffer_access(
 fn append_embedded_resources(
     bindings: &mut Vec<ResourceBinding>,
     textures: &[crate::meta::EmbeddedTexture],
+    samplers: &[crate::meta::EmbeddedSampler],
     arguments: &[crate::meta::EmbeddedArgument],
 ) {
     for embedded in textures {
@@ -3557,6 +5332,7 @@ fn append_embedded_resources(
                 binding: descriptor_binding,
                 count: embedded.array_length.unwrap_or(1),
             }),
+            comparison_descriptor: None,
             param_index: None,
             stage_input_location: None,
             address_space: None,
@@ -3569,6 +5345,7 @@ fn append_embedded_resources(
                 dimension: TextureDimension::from_spirv_dim(embedded.dim),
                 arrayed: embedded.arrayed,
                 multisampled: false,
+                depth: embedded.depth,
                 component: TextureComponent::from_image_comp(embedded.comp),
                 writable: embedded.storage_format.is_some(),
                 array_ref: embedded.array_length.is_some(),
@@ -3591,6 +5368,22 @@ fn append_embedded_resources(
             static_sampler: None,
         });
     }
+    for sampler in samplers {
+        let mut binding = sampler_binding(sampler.synthetic_sampler_index, None);
+        if let Some(descriptor) = &mut binding.descriptor {
+            descriptor.count = sampler.array_length.unwrap_or(1);
+        }
+        binding.kind = ResourceKind::EmbeddedArgBufferSampler;
+        binding.embedded_source = Some(EmbeddedArgBuffer {
+            buffer_param_index: sampler.buffer_param_index,
+            buffer_index: sampler.buffer_index,
+            field_offset: sampler.field_offset,
+            field_ordinal: sampler.field_ordinal,
+            argument_index: sampler.argument_index,
+            resource_buffer_index: None,
+        });
+        bindings.push(binding);
+    }
     for argument in arguments {
         let Some(resource_index) = argument.resource_buffer_index else {
             continue;
@@ -3599,6 +5392,7 @@ fn append_embedded_resources(
             kind: ResourceKind::EmbeddedArgBufferBuffer,
             metal_index: resource_index,
             descriptor: None,
+            comparison_descriptor: None,
             param_index: None,
             stage_input_location: None,
             address_space: argument.resource_address_space,
@@ -3636,11 +5430,33 @@ fn embedded_argument_fields(arguments: &[crate::meta::EmbeddedArgument]) -> Vec<
         .collect()
 }
 
+fn push_direct_sampler_bindings(
+    bindings: &mut Vec<ResourceBinding>,
+    base_slot: u32,
+    param_index: u32,
+    count: u32,
+) {
+    let fits = count > 0
+        && base_slot
+            .checked_add(count)
+            .is_some_and(|end| end <= SAMPLER_ARGUMENT_COUNT);
+    if !fits {
+        let mut rejected = sampler_binding(base_slot, Some(param_index));
+        rejected.descriptor = None;
+        bindings.push(rejected);
+        return;
+    }
+    for offset in 0..count {
+        bindings.push(sampler_binding(base_slot + offset, Some(param_index)));
+    }
+}
+
 fn sampler_binding(n: u32, param_index: Option<u32>) -> ResourceBinding {
     ResourceBinding {
         kind: ResourceKind::Sampler,
         metal_index: n,
         descriptor: ResourceBinding::descriptor_at(sampler_resource_binding(n)),
+        comparison_descriptor: None,
         param_index,
         stage_input_location: None,
         address_space: None,
@@ -3670,6 +5486,7 @@ fn function_table_binding(
         kind,
         metal_index,
         descriptor: None,
+        comparison_descriptor: None,
         param_index: Some(param_index),
         stage_input_location: None,
         address_space: None,

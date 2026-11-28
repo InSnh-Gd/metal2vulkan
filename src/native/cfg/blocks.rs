@@ -1615,6 +1615,25 @@ pub(in crate::native) fn lower_loop_exit_switches(blocks: &[BodyBlock]) -> Vec<B
     lower_switches(blocks, true)
 }
 
+pub(in crate::native) fn has_unmerged_switch(
+    blocks: &[BodyBlock],
+    switch_merges: &HashMap<String, String>,
+) -> bool {
+    blocks.iter().any(|block| {
+        switch_of(block).is_some_and(|switch| {
+            !switch_merges.contains_key(&block.name)
+                || switch_merges.get(&block.name) == Some(&switch.default_label)
+        })
+    })
+}
+
+pub(in crate::native) fn lower_unmerged_switches(
+    blocks: &[BodyBlock],
+    switch_merges: &HashMap<String, String>,
+) -> Vec<BodyBlock> {
+    lower_switches_with_merges(blocks.to_vec(), switch_merges, &HashSet::new())
+}
+
 fn lower_switches(blocks: &[BodyBlock], force_loop_exit_ladders: bool) -> Vec<BodyBlock> {
     let normalized = normalize_switch_bypass_merges(blocks);
     let blocks = normalized.as_slice();
@@ -1624,13 +1643,51 @@ fn lower_switches(blocks: &[BodyBlock], force_loop_exit_ladders: bool) -> Vec<Bo
     } else {
         Default::default()
     };
-    let successors: HashMap<String, Vec<String>> = blocks
+    lower_switches_with_merges(normalized, &switch_merges, &loop_exit_ladders)
+}
+
+fn lower_switches_with_merges(
+    normalized: Vec<BodyBlock>,
+    switch_merges: &HashMap<String, String>,
+    loop_exit_ladders: &HashSet<String>,
+) -> Vec<BodyBlock> {
+    let successors: HashMap<String, Vec<String>> = normalized
         .iter()
         .map(|b| (b.name.clone(), block_successors(b)))
         .collect();
     let mut lowered = Vec::new();
     let mut phi_rewrites: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
-    let mut synthetic_index = 0usize;
+    // Start above any synthetic switch index already allocated by an earlier pass so a second
+    // switch-lowering invocation (e.g. `lower_unmerged_switches` after `lower_unstructured_switches`)
+    // never collides on `%metal2vulkan_switch_<idx>_*` block labels or condition SSA names.
+    let mut synthetic_index = normalized
+        .iter()
+        .flat_map(|b| {
+            let block_idx = b
+                .name
+                .strip_prefix(SWITCH_BLOCK_PREFIX)
+                .and_then(|rest| rest.split('_').next())
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|n| n + 1);
+            let inst_idx = b.typed.as_ref().and_then(|carrier| {
+                carrier
+                    .insts
+                    .iter()
+                    .filter_map(|inst| {
+                        inst.result
+                            .as_deref()
+                            .and_then(|name| name.strip_prefix(SWITCH_BLOCK_PREFIX))
+                            .and_then(|rest| rest.split('_').next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .map(|n| n + 1)
+                    })
+                    .max()
+            });
+            [block_idx, inst_idx]
+        })
+        .flatten()
+        .max()
+        .unwrap_or(0);
 
     for block in normalized {
         // SPIR-V switch case constructs cannot converge at a shared intermediate block when another
@@ -2357,6 +2414,7 @@ mod tests {
                 ("%6".to_string(), LlType::Int(32)),
             ],
             byval_param_pointees: vec![None; 3],
+            constant_read_spans: HashMap::new(),
             is_static_initializer: false,
             blocks: Vec::new(),
         };
@@ -2368,6 +2426,7 @@ mod tests {
             ret: LlType::Void,
             params: vec![("%named".to_string(), LlType::Int(32))],
             byval_param_pointees: vec![None],
+            constant_read_spans: HashMap::new(),
             is_static_initializer: false,
             blocks: Vec::new(),
         };

@@ -58,6 +58,10 @@ pub struct EmbeddedTexture {
     /// Texture dimensionality (2D, with `arrayed` carrying the 2D-array distinction).
     pub dim: Dim,
     pub arrayed: bool,
+    /// A Metal `depth...` texture, emitted with `OpTypeImage` Depth=1.
+    pub depth: bool,
+    /// Whether read/query operations address individual samples of a multisample image.
+    pub multisampled: bool,
     /// Sampled/storage component type (Float for `texture2d<float, read/write>`).
     pub comp: ImageComp,
     /// Storage-image format for write/read_write textures; `None` for sampled/read textures.
@@ -68,6 +72,18 @@ pub struct EmbeddedTexture {
     pub array_length: Option<u32>,
     /// The synthetic texture index `K` this embedded texture binds at.
     pub synthetic_texture_index: u32,
+}
+
+/// A fixed sampler field owned by an AIR indirect argument buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbeddedSampler {
+    pub buffer_param_index: u32,
+    pub buffer_index: u32,
+    pub field_offset: u32,
+    pub field_ordinal: u32,
+    pub argument_index: u32,
+    pub array_length: Option<u32>,
+    pub synthetic_sampler_index: u32,
 }
 
 /// One resource-handle member of an AIR indirect argument buffer. This is the common structural
@@ -108,6 +124,8 @@ pub(super) fn body_uses_texture_intrinsic(ll: &str) -> bool {
         || ll.contains("@air.read_texture")
         || ll.contains("@air.write_texture")
         || ll.contains("@air.write_imageblock_slice_to_texture")
+        || ll.contains("@air.calculate_clamped_lod_texture")
+        || ll.contains("@air.calculate_unclamped_lod_texture")
 }
 
 /// Scan each `air.indirect_buffer`'s `air.struct_type_info` for members marked
@@ -139,6 +157,8 @@ pub(super) fn detect_embedded_textures(
                 argument_index: member.argument_index(tex_node),
                 dim: shape.dimension.to_spirv_dim(),
                 arrayed: shape.arrayed,
+                depth: shape.depth,
+                multisampled: shape.multisampled,
                 comp: shape.component.to_image_comp(),
                 storage_format: shape.storage_format,
                 array_length: shape.array_length,
@@ -148,6 +168,67 @@ pub(super) fn detect_embedded_textures(
         }
     }
     out
+}
+
+pub(super) fn detect_embedded_samplers(
+    nodes: &HashMap<u32, String>,
+    argument_buffers: &ArgumentBuffers,
+    top_level_sampler_locations: &[u32],
+) -> Vec<EmbeddedSampler> {
+    let mut next = top_level_sampler_locations
+        .iter()
+        .copied()
+        .max()
+        .map_or(0, |index| index.saturating_add(1));
+    let mut out = Vec::new();
+    for (buffer_param_index, buffer_index, sref) in argument_buffers.iter() {
+        for member in embedded_argument_members(nodes, sref) {
+            let Some(node) = nodes.get(&member.node_ref) else {
+                continue;
+            };
+            if !expressible_embedded_sampler(&member, node) {
+                continue;
+            }
+            out.push(EmbeddedSampler {
+                buffer_param_index,
+                buffer_index,
+                field_offset: member.field_offset,
+                field_ordinal: member.field_ordinal,
+                argument_index: member.argument_index(node),
+                array_length: embedded_sampler_length(&member, node).flatten(),
+                synthetic_sampler_index: next,
+            });
+            // Exhaustion is rejected against the selected descriptor layout in stage input.
+            next = next.saturating_add(1);
+        }
+    }
+    out
+}
+
+fn expressible_embedded_sampler(member: &ArgumentMember, node: &str) -> bool {
+    !member.in_array_wrapper
+        && role_strings(node).iter().any(|role| role == "sampler")
+        && embedded_sampler_length(member, node).is_some()
+}
+
+fn embedded_sampler_length(member: &ArgumentMember, node: &str) -> Option<Option<u32>> {
+    let name = arg_type_name(node).unwrap_or_default();
+    let compact = name
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>();
+    if compact.starts_with("array<sampler,") {
+        let length = compact
+            .strip_prefix("array<sampler,")?
+            .strip_suffix('>')?
+            .parse::<u32>()
+            .ok()?;
+        return (length > 0).then_some(Some(length));
+    }
+    if compact != "sampler" {
+        return None;
+    }
+    Some((member.array_len > 0).then_some(member.array_len))
 }
 
 /// The texture shape of an `air.indirect_argument` member the embedded lowering can materialize a
@@ -206,10 +287,15 @@ pub(super) fn detect_embedded_arguments(
         .flat_map(|(buffer_param_index, buffer_index, sref)| {
             embedded_argument_members(nodes, sref)
                 .into_iter()
-                // Flat members only. A wrapped `air.buffer` is a device address a consumer has to
-                // write into the owning argument buffer, and nothing binds one yet, so it stays a
-                // refusal reason in `unsurfaced_embedded_resources` rather than a silent descriptor.
-                .filter(|member| member.depth == 0)
+                .filter(|member| {
+                    member.depth == 0
+                        || (!member.in_array_wrapper
+                            && nodes.get(&member.node_ref).is_some_and(|node| {
+                                role_strings(node).iter().any(|role| {
+                                    matches!(role.as_str(), "buffer" | "indirect_constant")
+                                })
+                            }))
+                })
                 .flat_map(move |member| {
                     let node = nodes.get(&member.node_ref);
                     let is_buffer = node
@@ -218,9 +304,8 @@ pub(super) fn detect_embedded_arguments(
                     // element, at consecutive argument ids and consecutive 8-byte slots, and states
                     // its length only in the member tuple. A consumer given the first element alone
                     // leaves every later slot of the argument buffer unwritten, so a runtime index
-                    // into the member reads a device address nothing ever populated. Only the
-                    // handle roles repeat this way: `air.indirect_constant` is stored INLINE, so its
-                    // array is one span of data rather than N resources.
+                    // into the member reads a device address nothing ever populated. Inline
+                    // constants repeat too, using the AIR element size instead of a handle stride.
                     let elements = match node {
                         // A texture array is already counted ONCE, by
                         // `EmbeddedTexture::array_length`, and every consumer derives its elements
@@ -228,7 +313,20 @@ pub(super) fn detect_embedded_arguments(
                         // for no reader, and 512 entries wide in the corpus's largest atlas.
                         Some(node) if expressible_embedded_texture(&member, node).is_some() => 1,
                         Some(node) if member.repeats_a_handle(node) => member.array_len,
+                        Some(node)
+                            if member.array_len > 1
+                                && role_strings(node)
+                                    .iter()
+                                    .any(|role| role == "indirect_constant") =>
+                        {
+                            member.array_len
+                        }
                         _ => 1,
+                    };
+                    let stride = if node.is_some_and(|node| member.repeats_a_handle(node)) {
+                        HANDLE_BYTES
+                    } else {
+                        member.element_size
                     };
                     (0..elements).filter_map(move |element| {
                         let node = node?;
@@ -239,7 +337,7 @@ pub(super) fn detect_embedded_arguments(
                             field_ordinal: member.field_ordinal,
                             field_offset: member
                                 .field_offset
-                                .checked_add(element.checked_mul(HANDLE_BYTES)?)?,
+                                .checked_add(element.checked_mul(stride)?)?,
                             argument_index,
                             resource_buffer_index: is_buffer.then_some(argument_index),
                             resource_address_space: is_buffer
@@ -258,6 +356,54 @@ pub(super) fn detect_embedded_arguments(
         .collect()
 }
 
+/// One acceleration structure handle declared inside an `air.indirect_buffer` argument buffer.
+/// Under hardware ray query (`SPV_KHR_ray_query`), the shader loads the 64-bit GPU device address
+/// at `field_offset` inside argument buffer `buffer_index` and converts it via
+/// `OpConvertUToAccelerationStructureKHR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbeddedAccelerationStructure {
+    pub buffer_param_index: u32,
+    pub buffer_index: u32,
+    pub field_ordinal: u32,
+    pub field_offset: u32,
+    pub argument_index: u32,
+    pub is_instance: bool,
+}
+
+pub(super) fn detect_embedded_acceleration_structures(
+    nodes: &HashMap<u32, String>,
+    argument_buffers: &ArgumentBuffers,
+) -> Vec<EmbeddedAccelerationStructure> {
+    argument_buffers
+        .iter()
+        .flat_map(|(buffer_param_index, buffer_index, sref)| {
+            embedded_argument_members(nodes, sref)
+                .into_iter()
+                .filter(|member| member.depth == 0)
+                .filter_map(move |member| {
+                    let node = nodes.get(&member.node_ref)?;
+                    let roles = role_strings(node);
+                    let is_instance = if roles.iter().any(|r| r == "instance_acceleration_structure")
+                    {
+                        true
+                    } else if roles.iter().any(|r| r == "primitive_acceleration_structure") {
+                        false
+                    } else {
+                        return None;
+                    };
+                    Some(EmbeddedAccelerationStructure {
+                        buffer_param_index,
+                        buffer_index,
+                        field_ordinal: member.field_ordinal,
+                        field_offset: member.field_offset,
+                        argument_index: member.argument_index(node),
+                        is_instance,
+                    })
+                })
+        })
+        .collect()
+}
+
 /// The AIR roles that name a resource an argument buffer references by HANDLE, rather than a value
 /// it stores inline. `air.indirect_constant` is the one role that means "stored inline".
 const EMBEDDED_RESOURCE_ROLES: &[&str] = &[
@@ -265,6 +411,7 @@ const EMBEDDED_RESOURCE_ROLES: &[&str] = &[
     "command_buffer",
     "compute_pipeline_state",
     "indirect_buffer",
+    "instance_acceleration_structure",
     "intersection_function_table",
     "primitive_acceleration_structure",
     "render_pipeline_state",
@@ -278,8 +425,9 @@ const EMBEDDED_RESOURCE_ROLES: &[&str] = &[
 ///
 /// Metal lets an argument-buffer member be a user struct that itself holds a texture, sampler or
 /// buffer -- `struct texture2d_wrapper { texture2d<half> t; };` as one member. A wrapped texture is
-/// surfaced like a flat one, at the argument id [`ArgumentMember::argument_index`] derives; anything
-/// else wrapped -- a buffer, a sampler, a function table, or any member of a wrapper declared as an
+/// or buffer is surfaced like a flat one, at the argument id
+/// [`ArgumentMember::argument_index`] derives; anything
+/// else wrapped -- a sampler, a function table, or any member of a wrapper declared as an
 /// ARRAY of structs -- has no descriptor. Nor does a flat `air.texture` whose access class the
 /// read/write lowerings cannot express.
 ///
@@ -311,6 +459,16 @@ pub(super) fn unsurfaced_embedded_resources(
                 continue;
             };
             let offset = member.field_offset;
+            if role == "sampler" && !expressible_embedded_sampler(&member, node) {
+                out.push(format!(
+                    "argument buffer parameter {buffer_param_index} holds an unsupported sampler \
+                     array or nested sampler at byte offset {offset}"
+                ));
+                continue;
+            }
+            if role == "buffer" && !member.in_array_wrapper {
+                continue;
+            }
             match (member.depth, role.as_str()) {
                 (0, "texture") => out.push(format!(
                     "argument buffer parameter {buffer_param_index} holds an air.texture at byte \
@@ -352,6 +510,8 @@ struct ArgumentMember {
     /// a single handle. This is a third, independent statement of a descriptor-array length -- see
     /// [`expressible_embedded_texture`] for why the type name cannot answer it.
     array_len: u32,
+    /// AIR's byte size of one inline array element, independent of its argument id.
+    element_size: u32,
 }
 
 impl ArgumentMember {
@@ -452,6 +612,7 @@ fn collect_argument_members(
                         depth: enclosing.depth,
                         in_array_wrapper: enclosing.in_array_wrapper,
                         array_len: member.array_len,
+                        element_size: member.size,
                     });
                 }
             }
@@ -471,6 +632,12 @@ mod tests {
         ));
         assert!(body_uses_texture_intrinsic(
             "call <4 x float> @air.gather_texture_2d(...)"
+        ));
+        assert!(body_uses_texture_intrinsic(
+            "call float @air.calculate_clamped_lod_texture_2d(...)"
+        ));
+        assert!(body_uses_texture_intrinsic(
+            "call float @air.calculate_unclamped_lod_texture_2d(...)"
         ));
         assert!(!body_uses_texture_intrinsic(
             "declare void @unrelated_texture_helper()"
@@ -528,6 +695,7 @@ mod tests {
         assert_eq!(textures[0].argument_index, 4);
         assert_eq!(textures[0].array_length, Some(2));
         assert!(textures[0].arrayed);
+        assert!(textures[0].depth);
         assert_eq!(textures[0].storage_format, None);
     }
 
@@ -594,7 +762,14 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             coordinates,
-            vec![(0, 12, Some(12)), (8, 13, Some(13)), (16, 14, None)]
+            vec![
+                (0, 12, Some(12)),
+                (8, 13, Some(13)),
+                (16, 14, None),
+                (20, 15, None),
+                (24, 16, None),
+                (28, 17, None)
+            ]
         );
     }
 
@@ -695,11 +870,9 @@ mod tests {
         );
     }
 
-    /// A wrapped `air.buffer` is a device address a consumer has to write into the owning argument
-    /// buffer, and nothing binds one, so it is named as unsurfaced rather than becoming a silent
-    /// `EmbeddedArgument` beside the flat members.
+    /// Wrapped buffers use the same physical address representation as flat buffers.
     #[test]
-    fn a_wrapped_buffer_is_named_unsurfaced_and_is_not_an_embedded_argument() {
+    fn a_wrapped_buffer_keeps_its_absolute_offset_and_summed_argument_id() {
         let nodes = HashMap::from([
             (
                 10_u32,
@@ -724,16 +897,21 @@ mod tests {
                 .iter()
                 .map(|argument| (argument.field_offset, argument.resource_buffer_index))
                 .collect::<Vec<_>>(),
-            vec![(24, Some(7))],
+            vec![(16, Some(5)), (24, Some(7))],
         );
-        assert_eq!(
-            unsurfaced_embedded_resources(&nodes, &buffers),
-            vec![
-                "argument buffer parameter 0 holds an air.buffer at byte offset 16 inside a nested \
-                 struct member"
-                    .to_string()
-            ],
-        );
+        assert!(unsurfaced_embedded_resources(&nodes, &buffers).is_empty());
+    }
+
+    #[test]
+    fn an_array_of_structs_containing_buffers_stays_unsurfaced() {
+        let nodes = HashMap::from([
+            (10, r#"!"air.struct_type_info", !11, i32 0, i32 8, i32 2, !"Wrapper", !"items", !"air.indirect_argument", i32 5"#.to_string()),
+            (11, r#"i32 0, i32 8, i32 0, !"uint", !"pointer", !"air.indirect_argument", !12"#.to_string()),
+            (12, r#"i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 1"#.to_string()),
+        ]);
+        let buffers = ArgumentBuffers::new(vec![(0, 3, 10)]);
+        assert!(detect_embedded_arguments(&nodes, &buffers).is_empty());
+        assert_eq!(unsurfaced_embedded_resources(&nodes, &buffers).len(), 1);
     }
 
     /// A nested struct with no `air.indirect_argument` suffix is an inline value, not a wrapped

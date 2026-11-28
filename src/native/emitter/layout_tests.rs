@@ -84,6 +84,32 @@ fn raw_rule_errors_on_uncovered_types() {
 }
 
 #[test]
+fn raw_memory_store_size_keeps_vec3_stride_separate_from_its_tail_access() {
+    let e = emitter();
+    let vec3_i32 = vec(LlType::Int(32), 3);
+    assert_eq!(
+        e.raw_type_size_align(&vec3_i32)
+            .expect("vec3 allocation layout"),
+        (16, 16)
+    );
+    assert_eq!(
+        e.raw_memory_store_size(&vec3_i32)
+            .expect("vec3 memory operation size"),
+        12
+    );
+    assert_eq!(
+        e.raw_type_size_align(&LlType::Array(Box::new(vec3_i32), 2))
+            .expect("array allocation layout"),
+        (32, 16)
+    );
+    assert_eq!(
+        e.raw_memory_store_size(&LlType::Array(Box::new(vec(LlType::Int(32), 3)), 2))
+            .expect("array memory operation size"),
+        32
+    );
+}
+
+#[test]
 fn workgroup_struct_padding_ranges_exclude_members_and_allocation_escape() {
     let e = emitter();
     let padded = LlType::Struct(vec![LlType::Int(32), LlType::Int(8)]);

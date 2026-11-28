@@ -438,15 +438,22 @@ impl Emitter {
                 self.gep_provenance.insert(name.clone(), provenance.clone());
                 Ok(Some(provenance))
             }
-            LlValue::Undef => {
+            LlValue::Undef | LlValue::Zero => {
                 let Some(mut provenance) = template.cloned() else {
                     return Ok(None);
                 };
-                // An undefined pointer arm shares the concrete arm's structural path, but it does
-                // not carry that arm's dynamic indices. Copying those SSA values into the undefined
-                // arm can move a branch-local index across the merge without a phi, violating
-                // dominance. Preserve only literal struct/array selectors and make every dynamic
-                // index explicitly undefined so merge construction emits the required index phis.
+                // An undefined or null pointer arm shares the concrete arm's structural path, but
+                // does not carry that arm's dynamic indices. Copying those SSA values into the
+                // undefined/null arm can move a branch-local index across the merge without a phi,
+                // violating dominance. Preserve only literal struct/array selectors and substitute
+                // an explicit placeholder (`undef` for undef, `0` for null) on every dynamic index
+                // so merge construction emits the required index phis while nullness stays tracked
+                // separately by `emit_pointer_nullness_phi`.
+                let placeholder = if matches!(value, LlValue::Zero) {
+                    LlValue::Int(0)
+                } else {
+                    LlValue::Undef
+                };
                 let mut selected_ty = provenance.source_ty.clone();
                 for (position, index) in provenance.indices.iter_mut().enumerate() {
                     let structural =
@@ -456,7 +463,7 @@ impl Emitter {
                                 .to_string()
                         })?;
                     if !structural {
-                        index.value = LlValue::Undef;
+                        index.value = placeholder.clone();
                     }
                 }
                 Ok(Some(provenance))
@@ -730,9 +737,30 @@ impl Emitter {
     }
 
     pub(in crate::native::emitter) fn pointer_nullness_for_compare(
-        &self,
+        &mut self,
         value: &LlValue,
+        instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
+        if let LlValue::Local(name) = value {
+            if let Some(raw) = self
+                .raw_offsets
+                .get(name)
+                .cloned()
+                .filter(|raw| raw.device_addr_base.is_some())
+            {
+                let address = self.materialize_device_address(&raw, instructions)?;
+                let zero = self.const_int(64, 0)?;
+                let boolean = self.type_id(&LlType::Bool)?;
+                let result = self.fresh();
+                instructions.push(Self::inst(
+                    Op::IEqual,
+                    Some(boolean),
+                    Some(result),
+                    vec![Operand::IdRef(address), Operand::IdRef(zero)],
+                ));
+                return Ok(result);
+            }
+        }
         match value {
             LlValue::Zero => Err("native emitter: degenerate null pointer comparison".to_string()),
             LlValue::Local(name) => self.pointer_nullness.get(name).copied().ok_or_else(|| {

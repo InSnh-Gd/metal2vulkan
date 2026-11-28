@@ -23,7 +23,7 @@ fn is_gradient_family(name: &str) -> bool {
 /// an arrayed family, its layer), then a single scalar `min_lod_clamp` float. Without this the
 /// generic LOD search reads that clamp as an explicit level and the derivatives are dropped, which
 /// is a sample of the wrong mip in every module that asked for one.
-fn sample_gradient_pair(
+pub(in crate::passes) fn sample_gradient_pair(
     ctx: &Ctx,
     name: &str,
     arrayed: bool,
@@ -79,6 +79,7 @@ pub(in crate::passes) fn lower_sample(
     if args.len() < 3 {
         return Err("air.sample missing texture/sampler/coord".into());
     }
+    let sparse = is_sparse_texture_call(ctx, name, res, rty);
     let (mut img, samp, coord) = (resolve_image_value(ctx, args[0]), args[1], args[2]);
     if texture_operand_is_absent(ctx, img) {
         if let Some(sampled_img) =
@@ -86,7 +87,7 @@ pub(in crate::passes) fn lower_sample(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result_with_sparse(ctx, res, rty, sparse);
         }
     }
     let mut out = vec![];
@@ -96,16 +97,22 @@ pub(in crate::passes) fn lower_sample(
     let (fallback_dim, fallback_arrayed, fallback_comp) = image_shape_or_recorded(ctx, img);
     let (img_ty, dim, arrayed, comp) =
         sampled_operand_image_info(ctx, img, fallback_dim, fallback_arrayed, fallback_comp);
+    validate_cube_sample_operands(ctx, dim, arrayed, args)?;
+    // ABI 8 keeps the source coordinate domain in the sampler's Metal state and presents every
+    // backend sampler through normalized coordinates. ABI 7 and earlier leave the coordinate
+    // untouched and continue through the pixel-emulation paths below.
+    let zero_lod = ctx.const_uint(0);
+    let coord =
+        normalize_sampler_coordinate(ctx, samp, img, dim, arrayed, coord, zero_lod, &mut out)?;
     // The sample result vector component type must match the image's sampled type (v4uint/v4int for
     // integer textures); a float sample with explicit LOD is needed at fragment scope for integer
     // textures (implicit-LOD sampling of integer images is invalid).
     let sample_v4 = image_fetch_v4(ctx, img, v4);
     let is_int_tex = comp != crate::passes::ImageComp::Float;
 
-    if let Some(sampler_state) = ctx
-        .sampler_states
-        .get(&samp)
-        .copied()
+    if let Some(sampler_state) = (!ctx.normalized_sampler_coordinates)
+        .then(|| ctx.sampler_states.get(&samp).copied())
+        .flatten()
         .filter(|state| state.uses_pixel_coordinates())
     {
         // Pixel-coordinate linear float sampling is emulated in-shader (per-tap fetch + lerp) for
@@ -135,7 +142,7 @@ pub(in crate::passes) fn lower_sample(
                 None => ctx.const_uint(0),
             };
             if pixel_linear {
-                let color = lower_pixel_linear_sample(
+                let (color, resident_bool) = lower_pixel_linear_sample_maybe_sparse(
                     ctx,
                     sampler_state,
                     img,
@@ -145,12 +152,21 @@ pub(in crate::passes) fn lower_sample(
                     args,
                     lod,
                     sample_v4,
+                    sparse,
                     &mut out,
                 )?;
-                return finish_sample_result(ctx, res, rty, color, sample_v4, out);
+                return finish_sample_result_with_residency(
+                    ctx,
+                    res,
+                    rty,
+                    color,
+                    sample_v4,
+                    resident_bool,
+                    out,
+                );
             }
             if pixel_bicubic {
-                let color = lower_pixel_bicubic_sample(
+                let (color, resident_bool) = lower_pixel_bicubic_sample_maybe_sparse(
                     ctx,
                     sampler_state,
                     img,
@@ -161,9 +177,18 @@ pub(in crate::passes) fn lower_sample(
                     lod,
                     sample_v4,
                     false,
+                    sparse,
                     &mut out,
                 )?;
-                return finish_sample_result(ctx, res, rty, color, sample_v4, out);
+                return finish_sample_result_with_residency(
+                    ctx,
+                    res,
+                    rty,
+                    color,
+                    sample_v4,
+                    resident_bool,
+                    out,
+                );
             }
             let fetch = build_pixel_fetch_coord(
                 ctx,
@@ -176,8 +201,15 @@ pub(in crate::passes) fn lower_sample(
                 lod,
                 &mut out,
             )?;
-            let mut color = ctx.module.fresh_id();
-            push_image_read_or_fetch(ctx, &mut out, img, fetch.coord, Some(lod), sample_v4, color)?;
+            let (mut color, mut resident_bool) = push_image_read_or_fetch_maybe_sparse(
+                ctx,
+                &mut out,
+                img,
+                fetch.coord,
+                Some(lod),
+                sample_v4,
+                sparse,
+            )?;
             if let Some(in_bounds) = fetch.in_bounds {
                 let guarded = ctx.module.fresh_id();
                 let zero_color = const_null_of(ctx, sample_v4);
@@ -192,8 +224,17 @@ pub(in crate::passes) fn lower_sample(
                     ],
                 ));
                 color = guarded;
+                resident_bool = guard_residency_in_bounds(ctx, &mut out, resident_bool, in_bounds);
             }
-            return finish_sample_result(ctx, res, rty, color, sample_v4, out);
+            return finish_sample_result_with_residency(
+                ctx,
+                res,
+                rty,
+                color,
+                sample_v4,
+                resident_bool,
+                out,
+            );
         }
         return Err(format!(
             "pixel-coordinate sampling does not support {dim:?} with {:?} filtering",
@@ -211,7 +252,7 @@ pub(in crate::passes) fn lower_sample(
                 Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
                 None => ctx.const_uint(0),
             };
-            let color = lower_pixel_bicubic_sample(
+            let (color, resident_bool) = lower_pixel_bicubic_sample_maybe_sparse(
                 ctx,
                 sampler_state,
                 img,
@@ -222,9 +263,18 @@ pub(in crate::passes) fn lower_sample(
                 lod,
                 sample_v4,
                 true,
+                sparse,
                 &mut out,
             )?;
-            return finish_sample_result(ctx, res, rty, color, sample_v4, out);
+            return finish_sample_result_with_residency(
+                ctx,
+                res,
+                rty,
+                color,
+                sample_v4,
+                resident_bool,
+                out,
+            );
         }
         return Err(
             "air.sample_texture bicubic filtering is supported only for 1D/2D float textures"
@@ -254,8 +304,15 @@ pub(in crate::passes) fn lower_sample(
                 lod,
                 &mut out,
             )?;
-            let mut color = ctx.module.fresh_id();
-            push_image_read_or_fetch(ctx, &mut out, img, fetch.coord, Some(lod), sample_v4, color)?;
+            let (mut color, mut resident_bool) = push_image_read_or_fetch_maybe_sparse(
+                ctx,
+                &mut out,
+                img,
+                fetch.coord,
+                Some(lod),
+                sample_v4,
+                sparse,
+            )?;
             if let Some(in_bounds) = fetch.in_bounds {
                 let guarded = ctx.module.fresh_id();
                 let zero_color = const_null_of(ctx, sample_v4);
@@ -270,14 +327,22 @@ pub(in crate::passes) fn lower_sample(
                     ],
                 ));
                 color = guarded;
+                resident_bool = guard_residency_in_bounds(ctx, &mut out, resident_bool, in_bounds);
             }
-            return finish_sample_result(ctx, res, rty, color, sample_v4, out);
+            return finish_sample_result_with_residency(
+                ctx,
+                res,
+                rty,
+                color,
+                sample_v4,
+                resident_bool,
+                out,
+            );
         }
     }
 
     let si_ty = ctx.ty_sampled_image(img_ty);
     let si = ctx.module.fresh_id();
-    let color = ctx.module.fresh_id();
     let samp = valid_sampler_value(ctx, samp, &mut out)?;
     out.push(Instruction::new(
         Op::SampledImage,
@@ -291,10 +356,12 @@ pub(in crate::passes) fn lower_sample(
     // coordinate has (#spatial-dims + arrayed) float components.
     let mut coord_for_sample = build_sample_coord(ctx, dim, arrayed, coord, args, &mut out)?;
     let spatial = sample_spatial_dims(dim);
-    let grad = match spatial {
-        Some(spatial) => sample_gradient_pair(ctx, name, arrayed, args, spatial)?,
-        None => sample_gradient_pair(ctx, name, arrayed, args, 0)?,
+    let derivative_dims = if dim == Dim::DimCube {
+        3
+    } else {
+        spatial.unwrap_or(0)
     };
+    let grad = sample_gradient_pair(ctx, name, arrayed, args, derivative_dims)?;
     let level = if grad.is_some() {
         None
     } else {
@@ -325,23 +392,26 @@ pub(in crate::passes) fn lower_sample(
             &mut out,
         )?;
     }
-    push_image_sample(
+    let (color, sample_inst_id, resident_bool) = push_image_sample_maybe_sparse(
         ctx,
         &mut out,
         sample_v4,
-        color,
         si,
         coord_for_sample,
+        None,
         level,
         is_int_tex,
         const_offset,
         grad,
+        sparse,
     );
+    record_source_sample_coordinate(ctx, &out, sample_inst_id, args[2]);
 
-    finish_sample_result(ctx, res, rty, color, sample_v4, out)
+    finish_sample_result_with_residency(ctx, res, rty, color, sample_v4, resident_bool, out)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn lower_pixel_bicubic_sample(
     ctx: &mut Ctx,
     sampler_state: StaticSamplerState,
@@ -355,6 +425,38 @@ fn lower_pixel_bicubic_sample(
     normalized_coordinates: bool,
     out: &mut Vec<Instruction>,
 ) -> Result<Word, String> {
+    lower_pixel_bicubic_sample_maybe_sparse(
+        ctx,
+        sampler_state,
+        img,
+        dim,
+        arrayed,
+        coord,
+        args,
+        lod,
+        sample_v4,
+        normalized_coordinates,
+        false,
+        out,
+    )
+    .map(|(color, _)| color)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_pixel_bicubic_sample_maybe_sparse(
+    ctx: &mut Ctx,
+    sampler_state: StaticSamplerState,
+    img: Word,
+    dim: Dim,
+    arrayed: bool,
+    coord: Word,
+    args: &[Word],
+    lod: Word,
+    sample_v4: Word,
+    normalized_coordinates: bool,
+    sparse: bool,
+    out: &mut Vec<Instruction>,
+) -> Result<(Word, Option<Word>), String> {
     let spatial = match dim {
         Dim::Dim1D => 1,
         Dim::Dim2D => 2,
@@ -490,6 +592,7 @@ fn lower_pixel_bicubic_sample(
 
     let zero_color = const_null_of(ctx, sample_v4);
     let mut acc = zero_color;
+    let mut all_resident: Option<Word> = None;
     for tap in 0..4usize.pow(spatial as u32) {
         let tap_indices = (0..spatial)
             .map(|axis| (tap / 4usize.pow(axis as u32)) % 4)
@@ -509,16 +612,36 @@ fn lower_pixel_bicubic_sample(
             size,
             out,
         )?;
-        let fetched = ctx.module.fresh_id();
-        push_image_read_or_fetch(
+        let (fetched, tap_res) = push_image_read_or_fetch_maybe_sparse(
             ctx,
             out,
             img,
             tap_coord.coord,
             Some(lod),
             sample_v4,
-            fetched,
+            sparse,
         )?;
+        if let Some(mut tap_res) = tap_res {
+            if let Some(in_bounds) = tap_coord.in_bounds {
+                let true_c = ctx.const_bool_of(bool_ty, true);
+                let guarded_res = ctx.module.fresh_id();
+                out.push(Instruction::new(
+                    Op::Select,
+                    Some(bool_ty),
+                    Some(guarded_res),
+                    vec![
+                        Operand::IdRef(in_bounds),
+                        Operand::IdRef(tap_res),
+                        Operand::IdRef(true_c),
+                    ],
+                ));
+                tap_res = guarded_res;
+            }
+            all_resident = Some(match all_resident {
+                None => tap_res,
+                Some(prev) => logical_and(ctx, prev, tap_res, out),
+            });
+        }
         let color = if let Some(in_bounds) = tap_coord.in_bounds {
             let guarded = ctx.module.fresh_id();
             out.push(Instruction::new(
@@ -583,7 +706,7 @@ fn lower_pixel_bicubic_sample(
         ));
         acc = sum;
     }
-    Ok(acc)
+    Ok((acc, all_resident))
 }
 
 fn catmull_rom_weights(ctx: &mut Ctx, t: Word, out: &mut Vec<Instruction>) -> [Word; 4] {
@@ -779,7 +902,7 @@ fn nclamp_float(ctx: &mut Ctx, x: Word, lo: Word, hi: Word, out: &mut Vec<Instru
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::passes) fn lower_pixel_linear_sample(
+pub(in crate::passes) fn lower_pixel_linear_sample_maybe_sparse(
     ctx: &mut Ctx,
     sampler_state: StaticSamplerState,
     img: Word,
@@ -789,8 +912,9 @@ pub(in crate::passes) fn lower_pixel_linear_sample(
     args: &[Word],
     lod: Word,
     sample_v4: Word,
+    sparse: bool,
     out: &mut Vec<Instruction>,
-) -> Result<Word, String> {
+) -> Result<(Word, Option<Word>), String> {
     let spatial: usize = match dim {
         Dim::Dim1D => 1,
         Dim::Dim2D => 2,
@@ -911,6 +1035,7 @@ pub(in crate::passes) fn lower_pixel_linear_sample(
     }
     let zero_color = const_null_of(ctx, sample_v4);
     let mut acc = zero_color;
+    let mut all_resident: Option<Word> = None;
     for tap in 0..(1usize << spatial) {
         let tap_offset: Vec<i32> = (0..spatial)
             .map(|axis| ((tap >> axis) & 1) as i32)
@@ -926,16 +1051,36 @@ pub(in crate::passes) fn lower_pixel_linear_sample(
             size,
             out,
         )?;
-        let fetched = ctx.module.fresh_id();
-        push_image_read_or_fetch(
+        let (fetched, tap_res) = push_image_read_or_fetch_maybe_sparse(
             ctx,
             out,
             img,
             tap_coord.coord,
             Some(lod),
             sample_v4,
-            fetched,
+            sparse,
         )?;
+        if let Some(mut tap_res) = tap_res {
+            if let Some(in_bounds) = tap_coord.in_bounds {
+                let true_c = ctx.const_bool_of(bool_ty, true);
+                let guarded_res = ctx.module.fresh_id();
+                out.push(Instruction::new(
+                    Op::Select,
+                    Some(bool_ty),
+                    Some(guarded_res),
+                    vec![
+                        Operand::IdRef(in_bounds),
+                        Operand::IdRef(tap_res),
+                        Operand::IdRef(true_c),
+                    ],
+                ));
+                tap_res = guarded_res;
+            }
+            all_resident = Some(match all_resident {
+                None => tap_res,
+                Some(prev) => logical_and(ctx, prev, tap_res, out),
+            });
+        }
         let color = if let Some(in_bounds) = tap_coord.in_bounds {
             let guarded = ctx.module.fresh_id();
             out.push(Instruction::new(
@@ -1000,15 +1145,16 @@ pub(in crate::passes) fn lower_pixel_linear_sample(
         ));
         acc = sum;
     }
-    Ok(acc)
+    Ok((acc, all_resident))
 }
 
-pub(in crate::passes) fn finish_sample_result(
+pub(in crate::passes) fn finish_sample_result_with_residency(
     ctx: &mut Ctx,
     res: Word,
     rty: Word,
     color: Word,
     color_ty: Word,
+    resident_bool: Option<Word>,
     mut out: Vec<Instruction>,
 ) -> Result<Vec<Instruction>, String> {
     // The AIR sample result shape varies by texture component type:
@@ -1045,14 +1191,12 @@ pub(in crate::passes) fn finish_sample_result(
             Some(m) => coerce_same_shape_integer(ctx, &mut out, color, color_ty, m)?,
             _ => color,
         };
-        let i8u = ctx.ty_int8();
-        let undef8 = ctx.module.fresh_id();
-        out.push(Instruction::new(Op::Undef, Some(i8u), Some(undef8), vec![]));
+        let res_field = encode_residency_member(ctx, &mut out, rdef.as_ref(), resident_bool);
         out.push(Instruction::new(
             Op::CompositeConstruct,
             Some(rty),
             Some(res),
-            vec![Operand::IdRef(color_for_struct), Operand::IdRef(undef8)],
+            vec![Operand::IdRef(color_for_struct), Operand::IdRef(res_field)],
         ));
     } else if rty != color_ty && is_half_vector(ctx, rty) {
         // Bare half-vector result: FConvert the v4float sample to v4half.

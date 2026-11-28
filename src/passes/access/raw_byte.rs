@@ -251,7 +251,9 @@ pub(in crate::passes) fn rewrite_raw_byte_pointer_direct_loads(ctx: &mut Ctx, en
             };
             if !matches!(
                 storage,
-                StorageClass::StorageBuffer | StorageClass::Workgroup
+                StorageClass::StorageBuffer
+                    | StorageClass::Workgroup
+                    | StorageClass::TaskPayloadWorkgroupEXT
             ) {
                 continue;
             }
@@ -2190,7 +2192,12 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
             let Some(&(sc, pointee_ty)) = ptr_info.get(&ptr_ty) else {
                 continue;
             };
-            if !matches!(sc, StorageClass::StorageBuffer | StorageClass::Workgroup) {
+            if !matches!(
+                sc,
+                StorageClass::StorageBuffer
+                    | StorageClass::Workgroup
+                    | StorageClass::TaskPayloadWorkgroupEXT
+            ) {
                 continue;
             }
             // Currently-INVALID only: a valid scalar load has Result Type == declared pointee.
@@ -2346,7 +2353,10 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
                         // arrays use the SPIR-V logical type's natural scalar element stride; for a
                         // direct scalar element that is exactly its byte width.
                         if array_stride.get(&parent_ty).copied() != Some(slot_bytes)
-                            && sc != StorageClass::Workgroup
+                            && !matches!(
+                                sc,
+                                StorageClass::Workgroup | StorageClass::TaskPayloadWorkgroupEXT
+                            )
                         {
                             continue;
                         }
@@ -2603,7 +2613,9 @@ pub(in crate::passes) fn rewrite_raw_byte_pointer_wide_stores(ctx: &mut Ctx, ent
             };
             if !matches!(
                 storage,
-                StorageClass::StorageBuffer | StorageClass::Workgroup
+                StorageClass::StorageBuffer
+                    | StorageClass::Workgroup
+                    | StorageClass::TaskPayloadWorkgroupEXT
             ) || !is_unsigned_byte_scalar(ctx, byte_ty)
             {
                 continue;

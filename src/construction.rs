@@ -35,6 +35,10 @@ impl<'a> ConstructionCtx<'a> {
         stage_buffer_layouts(self.stage, self.frag, self.vert, self.kern)
     }
 
+    fn direct_buffers(&self) -> std::collections::HashSet<u32> {
+        crate::stage_direct_buffers(self.stage, self.frag, self.vert)
+    }
+
     /// Build the construction context shared by primary and structurally selected representations.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -192,6 +196,7 @@ impl<'a> ConstructionCtx<'a> {
             self.kern,
             self.entry_name,
             self.buffer_layouts(),
+            &self.direct_buffers(),
             &ordinary_rejections,
             &ownership_rejections,
         )?;
@@ -213,6 +218,7 @@ impl<'a> ConstructionCtx<'a> {
             self.kern,
             self.entry_name,
             self.buffer_layouts(),
+            &self.direct_buffers(),
         )?;
         emitted.sidecar.construct_cross_binding_addresses = true;
         self.finish_carrier_with_construction(emitted, FinishConstruction::RawRelooper)

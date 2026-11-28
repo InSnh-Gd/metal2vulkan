@@ -30,10 +30,11 @@ pub enum ToolingRequirement {
     FragmentVaryingLinkage,
     FragmentOutputObservationType,
     SynthesizedPlaceholderDescriptor,
+    EmbeddedArgumentSampler,
 }
 
 impl ToolingRequirement {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::FunctionConstantLiteral,
         Self::VertexAttributeLiteral,
         Self::TessellationAttributeLiteral,
@@ -55,6 +56,7 @@ impl ToolingRequirement {
         Self::FragmentVaryingLinkage,
         Self::FragmentOutputObservationType,
         Self::SynthesizedPlaceholderDescriptor,
+        Self::EmbeddedArgumentSampler,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -80,6 +82,7 @@ impl ToolingRequirement {
             Self::FragmentVaryingLinkage => "fragment_varying_linkage",
             Self::FragmentOutputObservationType => "fragment_output_observation_type",
             Self::SynthesizedPlaceholderDescriptor => "synthesized_placeholder_descriptor",
+            Self::EmbeddedArgumentSampler => "embedded_argument_sampler",
         }
     }
 }

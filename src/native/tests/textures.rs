@@ -961,10 +961,8 @@ attributes #3 = { convergent nounwind memory(argmem: write) }
 }
 
 #[test]
-fn native_get_null_texture_models_unmodeled_placeholder() {
-    // `air.get_null_texture_2d()` yields a synthesized image in the texture descriptor band. A
-    // kernel that reads through the placeholder keeps that descriptor, and the translator-owned
-    // resource must not escape into sampler/color-input bindings. The opposite case -- a
+fn native_get_null_texture_keeps_shape_descriptor_and_stage_remap() {
+    // A consumed null image keeps its ABI9 descriptor and stage-local remap. The opposite case -- a
     // placeholder nothing consumes, whose descriptor is retracted -- is
     // `tests/reflection_covers_declared_bindings.rs`.
     let ll = r#"
@@ -994,7 +992,10 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
         .expect("null-texture kernel must translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpFunction"), "{asm}");
-    assert!(asm.contains("Binding 32"), "{asm}");
+    assert!(asm.contains("DescriptorSet 2"), "{asm}");
+    assert!(asm.contains("Binding 674"), "{asm}");
+    assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+    assert!(asm.contains("OpImageQuerySizeLod"), "{asm}");
     for line in asm.lines() {
         let Some(binding) = line
             .split_whitespace()
@@ -1011,7 +1012,7 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
         assert!(
             !crate::reflect::SAMPLER_BINDING_RANGE.contains(binding)
                 && !crate::reflect::COLOR_INPUT_BINDING_RANGE.contains(binding),
-            "the translator-owned placeholder must stay in the texture band; got:\n{asm}"
+            "the translator-owned null resources must avoid sampler/color-input bands; got:\n{asm}"
         );
     }
     let _ = std::fs::remove_dir_all(tmp);
@@ -1172,7 +1173,7 @@ entry:
     let asm = disassemble(&spv).expect("disassemble");
     assert!(
         asm.lines()
-            .any(|line| line.contains("OpTypeImage") && line.contains(" 2D ")),
+            .any(|line| line.contains("OpTypeImage") && line.contains(" 2D 0 0 0 1 ")),
         "{asm}"
     );
     assert!(asm.contains("OpTypeSampler"), "{asm}");
@@ -1865,7 +1866,7 @@ declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr add
     tools::spirv_val_bytes(&spv, &tmp).expect("comparison spirv-val");
 
     state.compare_function = crate::reflect::SamplerCompareFunction::None;
-    let error = crate::translate_sanitized_native_with_options(
+    let spv = crate::translate_sanitized_native_with_options(
         ll,
         Stage::Kernel,
         &tmp,
@@ -1873,8 +1874,14 @@ declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr add
             .with_runtime_sampler(0, state)
             .unwrap(),
     )
-    .expect_err("comparison-disabled sampler must be refused");
-    assert!(error.contains("comparison enabled"), "{error}");
+    .expect("comparison-disabled sampler uses the Metal default Never compare");
+    let asm = disassemble(&spv).expect("disassemble default-Never comparison");
+    assert!(asm.contains("OpImageFetch"), "{asm}");
+    assert!(asm.contains("OpSelect"), "{asm}");
+    assert!(!asm.contains("OpFOrd"), "{asm}");
+    assert!(!asm.contains("OpSampledImage"), "{asm}");
+    assert!(!asm.contains("OpImageSample"), "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("default-Never comparison spirv-val");
 }
 
 #[test]
@@ -2705,9 +2712,9 @@ declare { float, i8 } @air.sample_compare_depth_2d_array.f32(ptr addrspace(1), p
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpImageSampleImplicitLod"), "{asm}");
+    assert!(asm.contains("OpImageSampleDrefImplicitLod"), "{asm}");
     assert!(asm.contains("OpConvertUToF"), "{asm}");
-    assert!(asm.contains("OpFOrdLessThanEqual"), "{asm}");
+    assert!(!asm.contains("OpFOrd"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()

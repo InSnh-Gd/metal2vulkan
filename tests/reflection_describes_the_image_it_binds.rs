@@ -1,8 +1,8 @@
 //! A reflected `texture_shape` describes the image the module binds, not the Metal type name.
 //!
 //! `ShaderReflection::texture_shape` exists so a consumer does not have to walk the emitted
-//! `OpTypeImage` itself. What it decides — dimensionality, arrayedness, multisampling, component
-//! class, storage format — is what a consumer feeds into `VkImageViewCreateInfo`, and Vulkan
+//! `OpTypeImage` itself. What it decides — dimensionality, arrayedness, multisampling, depth,
+//! component class, storage format — is what a consumer feeds into `VkImageViewCreateInfo`, and Vulkan
 //! requires the created view's type to match the `Dim` and `Arrayed` of the image variable the
 //! descriptor is read through. So a shape that disagrees with the module is not a cosmetic
 //! difference: it is a view the driver will reject at dispatch.
@@ -204,6 +204,7 @@ fn assert_shapes_match_the_module(
                 shape.dimension,
                 shape.arrayed,
                 shape.multisampled,
+                shape.depth,
                 shape.component,
                 shape.writable
             ),
@@ -211,6 +212,7 @@ fn assert_shapes_match_the_module(
                 image.dimension,
                 image.arrayed,
                 image.multisampled,
+                image.depth,
                 image.component,
                 image.writable
             ),
@@ -265,7 +267,7 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
             [result, "=", "OpVariable", pointer, _] => {
                 variables.insert((*result).to_string(), (*pointer).to_string());
             }
-            [result, "=", "OpTypeImage", sampled, dimension, _, arrayed, multisampled, sampled_operand, format] =>
+            [result, "=", "OpTypeImage", sampled, dimension, depth, arrayed, multisampled, sampled_operand, format] =>
             {
                 let component = if floats.iter().any(|id| id == sampled) {
                     TextureComponent::Float
@@ -290,6 +292,7 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
                         dimension,
                         arrayed: *arrayed != "0",
                         multisampled: *multisampled != "0",
+                        depth: *depth != "0",
                         component,
                         writable: *sampled_operand == "2",
                         array_ref: false,

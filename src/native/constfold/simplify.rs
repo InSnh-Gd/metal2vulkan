@@ -351,6 +351,8 @@ pub(in crate::native) fn is_pure(op: Op) -> bool {
             | Op::Load
             | Op::CopyObject
             | Op::Bitcast
+            | Op::ConvertPtrToU
+            | Op::ConvertUToPtr
             | Op::UConvert
             | Op::SConvert
             | Op::FConvert

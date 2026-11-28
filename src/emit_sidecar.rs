@@ -12,6 +12,11 @@ pub(crate) struct EmitSidecar {
     /// representation. Interface construction uses this typed fact to preserve that representation's
     /// established closure ordering rather than applying the default typed-buffer fallback early.
     pub(crate) all_device_buffers_raw: bool,
+    /// At least one direct device/constant buffer has a GEP that can exceed 32-bit byte offsets.
+    /// Those roots are addressed through their 64-bit Vulkan device addresses, so runtime offsets
+    /// are never narrowed to a StorageBuffer access-chain index. This also selects the v2
+    /// buffer-address table metadata contract (addresses, lengths, access flags).
+    pub(crate) large_buffer_addressing: bool,
     /// Final interface construction must represent any remaining cross-binding StorageBuffer
     /// closure in the address domain. Both all-raw constructors set this before passes begin so the
     /// resource phase owns the complete descriptor-pointer graph.
@@ -37,6 +42,11 @@ pub(crate) struct EmitSidecar {
     /// 0 of the existing `{ RuntimeArray<uint> }` interface block.
     pub(crate) flat_raw_buffer_params: HashSet<u32>,
     pub(crate) buffer_address_words: Vec<BufferAddressWord>,
+    /// The length and access words of the same v2 address-table rows as `buffer_address_words`.
+    /// The emitter uses them to materialize per-root bounds/permission checks; interface
+    /// construction replaces each marker with a load from the corresponding table row.
+    pub(crate) buffer_range_words: Vec<BufferRangeWord>,
+    pub(crate) buffer_registry_guards: Vec<BufferRegistryGuard>,
     /// Exact constant byte address of a GEP result relative to one buffer root. This preserves the
     /// source aggregate layout across the native-emitter → remodeled-interface seam, where an
     /// overlapping struct/union may intentionally become a raw word block.
@@ -55,6 +65,12 @@ pub(crate) struct EmitSidecar {
     /// Pointer handle loaded from element `index` of a buffer parameter whose AIR element is one
     /// serialized 64-bit opaque handle (for example `array_ref<texture2d<...>>`).
     pub(crate) buffer_pointer_dynamic_field_loads: Vec<BufferPointerDynamicFieldLoad>,
+    /// Actual serialized token words, independent of the pointer path that reached a resource.
+    pub(crate) opaque_resource_payloads: Vec<OpaqueResourcePayload>,
+    /// Opaque texture/sampler values merged by typed AIR `select` or `phi`. The emitted pointer
+    /// placeholder is not itself a legal resource selection in Logical SPIR-V; this fact lets the
+    /// resource-graph pass materialize the selection in the two serialized-token word lanes.
+    pub(crate) opaque_resource_merges: Vec<OpaqueResourceMerge>,
     pub(crate) local_pointer_field_stores: Vec<LocalPointerFieldStore>,
     pub(crate) local_pointer_field_loads: Vec<LocalPointerFieldLoad>,
     pub(crate) local_pointer_dynamic_field_loads: Vec<LocalPointerDynamicFieldLoad>,
@@ -67,6 +83,19 @@ pub(crate) struct EmitSidecar {
     /// emitter cannot reach the descriptor-backed planes that represent those; `aliased_imageblock`
     /// fills every cell from them on entry and writes it back on return.
     pub(crate) aliased_imageblock_staging: Option<Word>,
+    /// Values a source `air.is_uniform` assertion declared equal for every thread executing the
+    /// function. `function` is the function result id the assertion was lowered in; both ids are
+    /// remapped by canonicalization so the fact can cross the cached GPU-argument metadata boundary.
+    ///
+    /// This is a source-language fact, not the weaker subgroup-scope assertion expressed by the
+    /// SPIR-V `Uniform` decoration. Consumers must not infer it from decorations or names.
+    pub(crate) uniform_value_facts: Vec<UniformValueFact>,
+    /// Direct constant-buffer pointers or physical base addresses, identical for the entry's
+    /// derivative group. Addresses loaded from buffer contents never establish this provenance.
+    pub(crate) readonly_uniform_addresses: Vec<UniformValueFact>,
+    /// Original spatial AIR coordinate for each remaining implicit sample. This is independent of
+    /// backend normalization and array-layer composition, and is remapped with its sample result.
+    pub(crate) source_sample_coordinates: Vec<crate::SourceSampleCoordinate>,
 }
 
 #[derive(Debug)]
@@ -134,9 +163,31 @@ pub(crate) enum AirStructLayoutMappingStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BufferRegistryGuard {
+    pub(crate) id: Word,
+    pub(crate) address: Word,
+    pub(crate) size: u64,
+    pub(crate) access: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BufferAddressWord {
     pub(crate) id: Word,
     pub(crate) param_index: u32,
+    pub(crate) component: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferRangeField {
+    Length,
+    Access,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BufferRangeWord {
+    pub(crate) id: Word,
+    pub(crate) param_index: u32,
+    pub(crate) field: BufferRangeField,
     pub(crate) component: u32,
 }
 
@@ -171,6 +222,34 @@ pub(crate) struct BufferPointerDynamicFieldLoad {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpaqueResourcePayload {
+    pub(crate) id: Word,
+    pub(crate) low: Word,
+    pub(crate) high: Word,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpaqueResourceMerge {
+    pub(crate) result: Word,
+    /// Emitted block containing the source select/phi. The emitter may deliberately omit the
+    /// pointer-typed merge instruction, so this label preserves where its integer-word form belongs.
+    pub(crate) block: Word,
+    pub(crate) kind: OpaqueResourceMergeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpaqueResourceMergeKind {
+    Select {
+        condition: Word,
+        true_value: Word,
+        false_value: Word,
+    },
+    Phi {
+        incoming: Vec<(Word, Word)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocalPointerFieldStore {
     pub(crate) id: Word,
     pub(crate) source: Word,
@@ -201,6 +280,12 @@ pub(crate) struct AggregatePointerValue {
     pub(crate) indices: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UniformValueFact {
+    pub(crate) function: Word,
+    pub(crate) value: Word,
+}
+
 impl EmitSidecar {
     /// Every SPIR-V id referenced by a typed fact crossing the emitter-to-passes seam.
     pub(crate) fn referenced_ids(&self) -> HashSet<Word> {
@@ -209,6 +294,10 @@ impl EmitSidecar {
             .iter()
             .map(|fact| fact.id)
             .collect::<HashSet<_>>();
+        ids.extend(self.buffer_range_words.iter().map(|fact| fact.id));
+        for fact in &self.buffer_registry_guards {
+            ids.extend([fact.id, fact.address]);
+        }
         for fact in &self.buffer_access_offsets {
             ids.extend([fact.id, fact.root]);
         }
@@ -222,6 +311,24 @@ impl EmitSidecar {
         for fact in &self.buffer_pointer_dynamic_field_loads {
             ids.extend([fact.id, fact.root, fact.index]);
         }
+        for fact in &self.opaque_resource_payloads {
+            ids.extend([fact.id, fact.low, fact.high]);
+        }
+        for fact in &self.opaque_resource_merges {
+            ids.extend([fact.result, fact.block]);
+            match &fact.kind {
+                OpaqueResourceMergeKind::Select {
+                    condition,
+                    true_value,
+                    false_value,
+                } => ids.extend([*condition, *true_value, *false_value]),
+                OpaqueResourceMergeKind::Phi { incoming } => {
+                    for (value, label) in incoming {
+                        ids.extend([*value, *label]);
+                    }
+                }
+            }
+        }
         for fact in &self.local_pointer_field_stores {
             ids.extend([fact.id, fact.source, fact.root]);
         }
@@ -233,6 +340,9 @@ impl EmitSidecar {
         }
         for fact in &self.aggregate_pointer_values {
             ids.extend([fact.aggregate, fact.source]);
+        }
+        for fact in &self.source_sample_coordinates {
+            ids.extend([fact.sample, fact.coordinate]);
         }
         ids.extend(self.aliased_imageblock_staging);
         ids.extend(self.air_struct_offsets.keys().copied());
@@ -261,6 +371,13 @@ impl EmitSidecar {
         for fact in &mut self.buffer_address_words {
             replace(&mut fact.id);
         }
+        for fact in &mut self.buffer_range_words {
+            replace(&mut fact.id);
+        }
+        for fact in &mut self.buffer_registry_guards {
+            replace(&mut fact.id);
+            replace(&mut fact.address);
+        }
         for fact in &mut self.buffer_access_offsets {
             replace(&mut fact.id);
             replace(&mut fact.root);
@@ -281,6 +398,32 @@ impl EmitSidecar {
             replace(&mut fact.root);
             replace(&mut fact.index);
         }
+        for fact in &mut self.opaque_resource_payloads {
+            replace(&mut fact.id);
+            replace(&mut fact.low);
+            replace(&mut fact.high);
+        }
+        for fact in &mut self.opaque_resource_merges {
+            replace(&mut fact.result);
+            replace(&mut fact.block);
+            match &mut fact.kind {
+                OpaqueResourceMergeKind::Select {
+                    condition,
+                    true_value,
+                    false_value,
+                } => {
+                    replace(condition);
+                    replace(true_value);
+                    replace(false_value);
+                }
+                OpaqueResourceMergeKind::Phi { incoming } => {
+                    for (value, label) in incoming {
+                        replace(value);
+                        replace(label);
+                    }
+                }
+            }
+        }
         for fact in &mut self.local_pointer_field_stores {
             replace(&mut fact.id);
             replace(&mut fact.source);
@@ -299,8 +442,20 @@ impl EmitSidecar {
             replace(&mut fact.aggregate);
             replace(&mut fact.source);
         }
+        for fact in self
+            .uniform_value_facts
+            .iter_mut()
+            .chain(&mut self.readonly_uniform_addresses)
+        {
+            replace(&mut fact.function);
+            replace(&mut fact.value);
+        }
         if let Some(id) = &mut self.aliased_imageblock_staging {
             replace(id);
+        }
+        for fact in &mut self.source_sample_coordinates {
+            replace(&mut fact.sample);
+            replace(&mut fact.coordinate);
         }
         for mapping in &mut self.air_struct_layout_mappings {
             if let Some(struct_ty) = &mut mapping.struct_ty {
@@ -325,6 +480,33 @@ impl EmitSidecar {
     }
 
     pub(crate) fn clone_inlined_facts(&mut self, remap: &HashMap<Word, Word>) {
+        let coordinates = self
+            .source_sample_coordinates
+            .iter()
+            .filter_map(|fact| {
+                Some(crate::SourceSampleCoordinate {
+                    sample: *remap.get(&fact.sample)?,
+                    coordinate: remap
+                        .get(&fact.coordinate)
+                        .copied()
+                        .unwrap_or(fact.coordinate),
+                })
+            })
+            .collect::<Vec<_>>();
+        self.source_sample_coordinates.extend(coordinates);
+        let guards = self
+            .buffer_registry_guards
+            .iter()
+            .filter_map(|fact| {
+                Some(BufferRegistryGuard {
+                    id: remap.get(&fact.id).copied()?,
+                    address: remap.get(&fact.address).copied().unwrap_or(fact.address),
+                    size: fact.size,
+                    access: fact.access,
+                })
+            })
+            .collect::<Vec<_>>();
+        self.buffer_registry_guards.extend(guards);
         let clones = self
             .buffer_access_offsets
             .iter()
@@ -394,6 +576,53 @@ impl EmitSidecar {
             })
             .collect::<Vec<_>>();
         self.buffer_pointer_dynamic_field_loads.extend(clones);
+        let clones = self
+            .opaque_resource_payloads
+            .iter()
+            .filter_map(|fact| {
+                Some(OpaqueResourcePayload {
+                    id: remap.get(&fact.id).copied()?,
+                    low: remap.get(&fact.low).copied().unwrap_or(fact.low),
+                    high: remap.get(&fact.high).copied().unwrap_or(fact.high),
+                })
+            })
+            .collect::<Vec<_>>();
+        self.opaque_resource_payloads.extend(clones);
+        let clones = self
+            .opaque_resource_merges
+            .iter()
+            .filter_map(|fact| {
+                let result = remap.get(&fact.result).copied()?;
+                let kind = match &fact.kind {
+                    OpaqueResourceMergeKind::Select {
+                        condition,
+                        true_value,
+                        false_value,
+                    } => OpaqueResourceMergeKind::Select {
+                        condition: remap.get(condition).copied().unwrap_or(*condition),
+                        true_value: remap.get(true_value).copied().unwrap_or(*true_value),
+                        false_value: remap.get(false_value).copied().unwrap_or(*false_value),
+                    },
+                    OpaqueResourceMergeKind::Phi { incoming } => OpaqueResourceMergeKind::Phi {
+                        incoming: incoming
+                            .iter()
+                            .map(|(value, label)| {
+                                (
+                                    remap.get(value).copied().unwrap_or(*value),
+                                    remap.get(label).copied().unwrap_or(*label),
+                                )
+                            })
+                            .collect(),
+                    },
+                };
+                Some(OpaqueResourceMerge {
+                    result,
+                    block: remap.get(&fact.block).copied().unwrap_or(fact.block),
+                    kind,
+                })
+            })
+            .collect::<Vec<_>>();
+        self.opaque_resource_merges.extend(clones);
         let clones = self
             .local_pointer_field_loads
             .iter()
@@ -468,6 +697,26 @@ mod tests {
     #[test]
     fn inlining_clones_load_facts_and_remaps_store_sources() {
         let mut sidecar = EmitSidecar {
+            buffer_registry_guards: vec![BufferRegistryGuard {
+                id: 80,
+                address: 90,
+                size: 16,
+                access: 3,
+            }],
+            opaque_resource_payloads: vec![OpaqueResourcePayload {
+                id: 80,
+                low: 71,
+                high: 91,
+            }],
+            opaque_resource_merges: vec![OpaqueResourceMerge {
+                result: 84,
+                block: 95,
+                kind: OpaqueResourceMergeKind::Select {
+                    condition: 83,
+                    true_value: 80,
+                    false_value: 81,
+                },
+            }],
             ordinary_plan_rejected_functions: HashSet::new(),
             ownership_plan_rejected_functions: HashSet::new(),
             post_lowering_cfg_construction_functions: HashSet::new(),
@@ -517,12 +766,70 @@ mod tests {
             (90, 190),
             (81, 181),
             (91, 191),
+            (83, 183),
+            (84, 184),
+            (95, 195),
             (82, 182),
             (92, 192),
         ]);
 
         sidecar.clone_inlined_facts(&remap);
+        assert_eq!(
+            sidecar.buffer_registry_guards,
+            vec![
+                BufferRegistryGuard {
+                    id: 80,
+                    address: 90,
+                    size: 16,
+                    access: 3
+                },
+                BufferRegistryGuard {
+                    id: 180,
+                    address: 190,
+                    size: 16,
+                    access: 3
+                },
+            ]
+        );
         sidecar.remap_local_pointer_field_store_sources(&remap);
+        assert_eq!(
+            sidecar.opaque_resource_payloads,
+            vec![
+                OpaqueResourcePayload {
+                    id: 80,
+                    low: 71,
+                    high: 91
+                },
+                OpaqueResourcePayload {
+                    id: 180,
+                    low: 71,
+                    high: 191
+                },
+            ]
+        );
+        assert_eq!(
+            sidecar.opaque_resource_merges,
+            vec![
+                OpaqueResourceMerge {
+                    result: 84,
+                    block: 95,
+                    kind: OpaqueResourceMergeKind::Select {
+                        condition: 83,
+                        true_value: 80,
+                        false_value: 81,
+                    },
+                },
+                OpaqueResourceMerge {
+                    result: 184,
+                    block: 195,
+                    kind: OpaqueResourceMergeKind::Select {
+                        condition: 183,
+                        true_value: 180,
+                        false_value: 181,
+                    },
+                },
+            ]
+        );
 
         assert_eq!(
             sidecar.buffer_access_offsets,
@@ -629,7 +936,31 @@ mod tests {
     #[test]
     fn whole_module_substitution_remaps_every_sidecar_id_field() {
         let mut sidecar = EmitSidecar {
+            opaque_resource_payloads: vec![OpaqueResourcePayload {
+                id: 53,
+                low: 54,
+                high: 55,
+            }],
+            opaque_resource_merges: vec![
+                OpaqueResourceMerge {
+                    result: 56,
+                    block: 61,
+                    kind: OpaqueResourceMergeKind::Select {
+                        condition: 57,
+                        true_value: 54,
+                        false_value: 55,
+                    },
+                },
+                OpaqueResourceMerge {
+                    result: 58,
+                    block: 62,
+                    kind: OpaqueResourceMergeKind::Phi {
+                        incoming: vec![(53, 59), (58, 60)],
+                    },
+                },
+            ],
             all_device_buffers_raw: false,
+            large_buffer_addressing: true,
             construct_cross_binding_addresses: false,
             ordinary_plan_rejected_functions: HashSet::new(),
             ownership_plan_rejected_functions: HashSet::new(),
@@ -645,6 +976,18 @@ mod tests {
             buffer_address_words: vec![BufferAddressWord {
                 id: 10,
                 param_index: 2,
+                component: 1,
+            }],
+            buffer_registry_guards: vec![BufferRegistryGuard {
+                id: 53,
+                address: 54,
+                size: 4,
+                access: 1,
+            }],
+            buffer_range_words: vec![BufferRangeWord {
+                id: 52,
+                param_index: 2,
+                field: BufferRangeField::Length,
                 component: 1,
             }],
             buffer_access_offsets: vec![BufferAccessOffset {
@@ -693,10 +1036,32 @@ mod tests {
                 source: 44,
                 indices: vec![1, 0],
             }],
+            uniform_value_facts: vec![UniformValueFact {
+                function: 45,
+                value: 46,
+            }],
+            readonly_uniform_addresses: vec![UniformValueFact {
+                function: 45,
+                value: 52,
+            }],
             aliased_imageblock_staging: Some(51),
+            source_sample_coordinates: vec![crate::SourceSampleCoordinate {
+                sample: 45,
+                coordinate: 52,
+            }],
         };
         let remap = HashMap::from([
             (10, 110),
+            (53, 153),
+            (54, 154),
+            (55, 155),
+            (56, 156),
+            (57, 157),
+            (58, 158),
+            (59, 159),
+            (60, 160),
+            (61, 161),
+            (62, 162),
             (11, 111),
             (12, 112),
             (13, 113),
@@ -719,18 +1084,57 @@ mod tests {
             (42, 142),
             (43, 143),
             (44, 144),
+            (45, 145),
+            (46, 146),
             (5, 105),
             (50, 150),
             (51, 151),
+            (52, 152),
         ]);
 
         sidecar.remap_ids(&remap);
+        assert_eq!(
+            sidecar.opaque_resource_payloads,
+            vec![OpaqueResourcePayload {
+                id: 153,
+                low: 154,
+                high: 155
+            }]
+        );
+        assert_eq!(
+            sidecar.opaque_resource_merges,
+            vec![
+                OpaqueResourceMerge {
+                    result: 156,
+                    block: 161,
+                    kind: OpaqueResourceMergeKind::Select {
+                        condition: 157,
+                        true_value: 154,
+                        false_value: 155,
+                    },
+                },
+                OpaqueResourceMerge {
+                    result: 158,
+                    block: 162,
+                    kind: OpaqueResourceMergeKind::Phi {
+                        incoming: vec![(153, 159), (158, 160)],
+                    },
+                },
+            ]
+        );
         assert_eq!(
             sidecar.aggregate_pointer_values,
             vec![AggregatePointerValue {
                 aggregate: 143,
                 source: 144,
                 indices: vec![1, 0],
+            }]
+        );
+        assert_eq!(
+            sidecar.uniform_value_facts,
+            vec![UniformValueFact {
+                function: 145,
+                value: 146,
             }]
         );
         assert_eq!(
@@ -742,6 +1146,7 @@ mod tests {
         assert!(!sidecar.air_struct_offsets.contains_key(&5));
         assert_eq!(sidecar.air_struct_layout_mappings[0].struct_ty, Some(105));
         assert_eq!(sidecar.buffer_address_words[0].id, 110);
+        assert_eq!(sidecar.buffer_range_words[0].id, 152);
         assert_eq!(sidecar.buffer_access_offsets[0].id, 116);
         assert_eq!(sidecar.buffer_access_offsets[0].root, 117);
         assert_eq!(sidecar.buffer_access_affine_offsets[0].id, 123);
@@ -763,6 +1168,18 @@ mod tests {
         assert_eq!(sidecar.local_pointer_dynamic_field_loads[0].id, 140);
         assert_eq!(sidecar.local_pointer_dynamic_field_loads[0].root, 141);
         assert_eq!(sidecar.local_pointer_dynamic_field_loads[0].index, 142);
+        assert_eq!(sidecar.readonly_uniform_addresses[0].function, 145);
+        assert_eq!(sidecar.readonly_uniform_addresses[0].value, 152);
+        assert_eq!(sidecar.buffer_registry_guards[0].id, 153);
+        assert_eq!(sidecar.buffer_registry_guards[0].address, 154);
+        assert_eq!(sidecar.buffer_registry_guards[0].size, 4);
         assert_eq!(sidecar.aliased_imageblock_staging, Some(151));
+        assert_eq!(
+            sidecar.source_sample_coordinates,
+            vec![crate::SourceSampleCoordinate {
+                sample: 145,
+                coordinate: 152
+            }]
+        );
     }
 }

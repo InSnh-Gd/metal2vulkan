@@ -2590,56 +2590,52 @@ declare i32 @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i1)
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
 
-    let mut pointer_class = std::collections::HashMap::new();
-    let mut result_type = std::collections::HashMap::new();
-    for line in asm.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            [result, "=", "OpTypePointer", storage, _] => {
-                pointer_class.insert(result.to_string(), storage.to_string());
-            }
-            [result, "=", opcode, ty, ..] if opcode.starts_with("Op") => {
-                result_type.insert(result.to_string(), ty.to_string());
-            }
-            _ => {}
-        }
-    }
-
-    // The chosen pointer is a physical one, and it is chosen by an OpSelect rather than replaced.
-    let selected: Vec<&str> = asm
-        .lines()
-        .filter_map(|line| line.trim().split_once(" = OpSelect "))
-        .filter(|(result, _)| {
-            result_type
-                .get(*result)
-                .and_then(|ty| pointer_class.get(ty))
-                .is_some_and(|storage| storage == "PhysicalStorageBuffer")
-        })
-        .map(|(result, _)| result)
-        .collect();
+    let module = load_bytes(&spv).unwrap();
+    let loads = physical_memory_operations(&module, Op::Load);
     assert_eq!(
-        selected.len(),
+        loads.len(),
         1,
-        "expected exactly one physical pointer select\n{asm}"
+        "one selected data read, with the condition supplied by atomic add: {asm}"
     );
-
-    // And the load reads THROUGH it, with the Aligned operand a physical access must carry.
-    let loaded = asm
-        .lines()
-        .map(str::trim)
-        .find(|line| {
-            line.contains("= OpLoad ") && line.split_whitespace().any(|w| w == selected[0])
-        })
-        .unwrap_or_else(|| panic!("no load through the selected pointer\n{asm}"));
-    assert!(
-        loaded.contains("Aligned"),
-        "a physical load must carry Aligned: {loaded}\n{asm}"
+    assert_eq!(
+        physical_memory_operations(&module, Op::AtomicIAdd).len(),
+        1,
+        "{asm}"
     );
-
-    // Nothing in the module folds a value to a null constant: that fold IS the old bug.
+    let physical_pointer = loads
+        .last()
+        .unwrap()
+        .operands
+        .first()
+        .and_then(id_ref_operand)
+        .unwrap();
+    let conversion = module
+        .all_inst_iter()
+        .find(|inst| inst.result_id == Some(physical_pointer))
+        .unwrap();
+    assert_eq!(conversion.class.opcode, Op::ConvertUToPtr, "{asm}");
+    let address = conversion
+        .operands
+        .first()
+        .and_then(id_ref_operand)
+        .unwrap();
+    let selected = module
+        .all_inst_iter()
+        .find(|inst| inst.result_id == Some(address))
+        .unwrap();
+    assert_eq!(
+        selected.class.opcode,
+        Op::Select,
+        "the selected address must feed the actual load: {asm}"
+    );
     assert!(
-        !asm.contains("OpConstantNull"),
-        "the load was replaced by a null rather than performed\n{asm}"
+        loads
+            .last()
+            .unwrap()
+            .operands
+            .iter()
+            .any(|operand| matches!(operand, Operand::MemoryAccess(_))),
+        "{asm}"
     );
 
     if std::process::Command::new("spirv-val")
@@ -2758,26 +2754,12 @@ entry:
         from_offset.contains(&stored),
         "the stored word does not depend on the byte offset the round trip added\n{asm}"
     );
-    let from_base = reached_from(&[bound_variable("0").as_str()]);
+    let from_base = reached_from(&[bound_variable("640").as_str()]);
     assert!(
         from_base.contains(&stored),
-        "the stored word does not come from the buffer the address named\n{asm}"
+        "the stored word does not come from the buffer address table\n{asm}"
     );
-
-    // The integer address is still folded, and folding it is still correct -- but nothing the store
-    // depends on may be built from that fold.
-    let nulls: Vec<&str> = asm
-        .lines()
-        .map(str::trim)
-        .filter_map(|line| line.split_once(" = OpConstantNull "))
-        .map(|(result, _)| result)
-        .collect();
-    if !nulls.is_empty() {
-        assert!(
-            !reached_from(&nulls).contains(&stored),
-            "the stored word is a folded zero rather than a load\n{asm}"
-        );
-    }
+    assert_physical_memory_bytes(&load_bytes(&spv).unwrap(), 2, 4, true);
 
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -2789,18 +2771,7 @@ entry:
 }
 
 #[test]
-fn native_a_buffer_address_round_trip_refuses_an_untyped_byte_root() {
-    // Same round trip as
-    // `native_a_buffer_address_round_trip_still_names_its_buffer`, on a buffer whose
-    // ONLY use is `ptrtoint`. Nothing then names its element type, so the emitter declares it as a
-    // bare `uchar` pointer and its descriptor block becomes a BYTE array -- while the raw word path
-    // would index it in WORDS. `plan_raw_word_pointer_rewrite` reads that same chain's index as a
-    // byte index and divides it by four a second time, and the load lands a quarter of the way into
-    // the buffer with nothing invalid to see: two `OpUDiv`s in a row and spirv-val happy.
-    //
-    // No corpus source reaches this (14579 translate identically with and without the refusal, and
-    // zero of them contain a chained `OpUDiv` at all), so the honest answer is to refuse rather
-    // than to answer the wrong word.
+fn native_a_buffer_address_round_trip_preserves_an_untyped_byte_root() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 
@@ -2835,12 +2806,15 @@ entry:
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let error = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp)
-        .expect_err("an untyped byte root must not be addressed as words");
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp)
+        .expect("physical byte root translates");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_physical_memory_bytes(&load_bytes(&spv).unwrap(), 4, 4, true);
     assert!(
-        error.contains("untyped byte root"),
-        "refused for the wrong reason: {error}"
+        !asm.contains("OpUDiv"),
+        "a byte address must not be divided into words twice: {asm}"
     );
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
 
 #[test]

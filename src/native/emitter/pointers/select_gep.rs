@@ -492,6 +492,28 @@ impl Emitter {
         false_raw: RawBufferOffset,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        if let Some(raw) =
+            self.emit_raw_device_address_merge(name, &true_raw, &false_raw, cond, instructions)?
+        {
+            let placeholder = self.result_id(name, &LlType::Ptr(addrspace))?;
+            self.emit_private_zero_pointer_value_at(
+                placeholder,
+                pointee,
+                &format!("select_raw_pointer_placeholder name={name}"),
+            )?;
+            self.pointer_storage.insert(name.to_string(), storage);
+            self.pointer_pointees
+                .insert(name.to_string(), pointee.clone());
+            self.unmodeled_pointers.insert(name.to_string());
+            self.raw_offsets.insert(name.to_string(), raw);
+            return Ok(true);
+        }
+        let table_bounds = self.emit_selected_raw_table_bounds(
+            true_raw.table_bounds.as_ref(),
+            false_raw.table_bounds.as_ref(),
+            cond,
+            instructions,
+        )?;
         if true_raw.root != false_raw.root
             || true_raw.addrspace != false_raw.addrspace
             || true_raw.unmodelable
@@ -545,6 +567,8 @@ impl Emitter {
                 addrspace: true_raw.addrspace,
                 unmodelable: false,
                 device_addr_base: true_raw.device_addr_base,
+                table_bounds,
+                trusted_ro_bda: true_raw.trusted_ro_bda && false_raw.trusted_ro_bda,
             },
         );
         let placeholder = self.result_id(name, &LlType::Ptr(addrspace))?;

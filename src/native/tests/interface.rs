@@ -1554,10 +1554,11 @@ entry:
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("BuiltIn GlobalInvocationId"), "{asm}");
-    assert!(asm.contains("Binding 0"), "{asm}");
+    assert!(asm.contains("Binding 640"), "{asm}");
     assert!(asm.contains("Binding 1"), "{asm}");
     assert!(asm.contains("ArrayStride 16"), "{asm}");
     assert!(asm.contains("OpAccessChain"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).unwrap(), 0, 4, true);
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -1607,8 +1608,8 @@ exit:
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("Binding 0"), "{asm}");
-    assert!(asm.contains("Binding 1"), "{asm}");
+    assert!(asm.contains("Binding 640"), "{asm}");
+    assert_physical_memory_bytes(&load_bytes(&spv).unwrap(), 12, 4, true);
     assert!(asm.contains("Binding 4"), "{asm}");
     assert!(asm.contains("BuiltIn GlobalInvocationId"), "{asm}");
     assert!(asm.contains("StorageBuffer"), "{asm}");
@@ -2661,5 +2662,426 @@ attributes #0 = {{ nounwind }}
         err.to_string().contains("air.render_target_array_index"),
         "the refusal names the role whose value is missing: {err}"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_fragment_dual_source_and_raster_order_group_lower_cleanly() {
+    let dual_ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%DualOut = type { <4 x float>, <4 x float> }
+
+define %DualOut @f() {
+entry:
+  %a = insertvalue %DualOut poison, <4 x float> <float 0.5, float 0.5, float 0.5, float 1.0>, 0
+  %b = insertvalue %DualOut %a, <4 x float> <float 0.4, float 0.2, float 0.0, float 1.0>, 1
+  ret %DualOut %b
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @f, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"c0"}
+!3 = !{!"air.render_target", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"c1"}
+!4 = !{}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_dual_rog_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (dual_spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        dual_ll,
+        Stage::Fragment,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("dual");
+    let dual_asm = disassemble(&dual_spv).expect("disassemble dual");
+    assert_eq!(
+        dual_asm.matches("Location 0").count(),
+        2,
+        "expected both dual-source outputs at Location 0:\n{dual_asm}"
+    );
+    assert!(
+        dual_asm.contains("Index 1"),
+        "expected second output decorated Index 1:\n{dual_asm}"
+    );
+
+    let make_rog_ll = |ret_color: bool, group: u32| {
+        if ret_color {
+            format!(
+                r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x float> @f(ptr addrspace(1) %buf) {{
+entry:
+  %v = load i32, ptr addrspace(1) %buf, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr addrspace(1) %buf, align 4
+  ret <4 x float> <float 0.0, float 1.0, float 0.0, float 1.0>
+}}
+
+!air.fragment = !{{!0}}
+!0 = !{{ptr @f, !1, !2}}
+!1 = !{{!3}}
+!2 = !{{!4}}
+!3 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}}
+!4 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.raster_order_group", i32 {group}, !"air.address_space", i32 1, !"air.arg_type_name", !"uint"}}
+"#
+            )
+        } else {
+            format!(
+                r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @f(ptr addrspace(1) %buf) {{
+entry:
+  %v = load i32, ptr addrspace(1) %buf, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr addrspace(1) %buf, align 4
+  ret void
+}}
+
+!air.fragment = !{{!0}}
+!0 = !{{ptr @f, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.raster_order_group", i32 {group}, !"air.address_space", i32 1, !"air.arg_type_name", !"uint"}}
+"#
+            )
+        }
+    };
+
+    for (label, ret_color) in [("color", true), ("void", false)] {
+        let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+            &make_rog_ll(ret_color, 0),
+            Stage::Fragment,
+            &tmp,
+            crate::passes::TransformOptions::default(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("rog {label} failed: {e}"));
+        let asm = disassemble(&spv).expect("disassemble rog");
+        assert!(asm.contains("FragmentShaderPixelInterlockEXT"), "{label}:\n{asm}");
+        assert!(asm.contains("SPV_EXT_fragment_shader_interlock"), "{label}:\n{asm}");
+        assert!(asm.contains("PixelInterlockOrderedEXT"), "{label}:\n{asm}");
+        assert!(asm.contains("OpBeginInvocationInterlockEXT"), "{label}:\n{asm}");
+        assert!(asm.contains("OpEndInvocationInterlockEXT"), "{label}:\n{asm}");
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        }
+    }
+
+    let err = crate::translate_sanitized_native_reflected_unvalidated(
+        &make_rog_ll(true, 8),
+        Stage::Fragment,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect_err("raster_order_group(8) exceeds Mac2 limit");
+    assert!(err.to_string().contains("raster_order_group(8)"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_fragment_barycentric_and_pull_model_interpolation_lower_cleanly() {
+    let bary_ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x float> @f(<3 x float> %bc_persp, <3 x float> %bc_nopersp) {
+entry:
+  %sum = fadd <3 x float> %bc_persp, %bc_nopersp
+  %x = extractelement <3 x float> %sum, i32 0
+  %y = extractelement <3 x float> %sum, i32 1
+  %z = extractelement <3 x float> %sum, i32 2
+  %v0 = insertelement <4 x float> undef, float %x, i32 0
+  %v1 = insertelement <4 x float> %v0, float %y, i32 1
+  %v2 = insertelement <4 x float> %v1, float %z, i32 2
+  %v3 = insertelement <4 x float> %v2, float 1.0, i32 3
+  ret <4 x float> %v3
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @f, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.barycentric_coord", !"air.center", !"air.perspective", !"air.arg_type_name", !"float3"}
+!5 = !{i32 1, !"air.barycentric_coord", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float3"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_bary_pull_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (bary_spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        bary_ll,
+        Stage::Fragment,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("barycentric");
+    let bary_asm = disassemble(&bary_spv).expect("disassemble bary");
+    assert!(bary_asm.contains("OpCapability FragmentBarycentricKHR"), "{bary_asm}");
+    assert!(
+        bary_asm.contains("OpExtension \"SPV_KHR_fragment_shader_barycentric\""),
+        "{bary_asm}"
+    );
+    assert!(bary_asm.contains("BuiltIn BaryCoordKHR"), "{bary_asm}");
+    assert!(bary_asm.contains("BuiltIn BaryCoordNoPerspKHR"), "{bary_asm}");
+
+    let pull_ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x float> @f(ptr addrspace(1) %uv_p, ptr addrspace(1) %uv_np, i32 %sid) {
+entry:
+  %c = tail call <2 x float> @air.interpolate_at_center.v2f32(ptr addrspace(1) %uv_p)
+  %cen = tail call <2 x float> @air.interpolate_at_centroid.v2f32(ptr addrspace(1) %uv_p)
+  %smp = tail call <2 x float> @air.interpolate_at_sample.v2f32(ptr addrspace(1) %uv_p, i32 %sid)
+  %off = tail call <2 x half> @air.interpolate_at_offset.v2f16(ptr addrspace(1) %uv_np, <2 x float> <float 0.25, float 0.75>)
+  %off32 = fpext <2 x half> %off to <2 x float>
+  %a = fadd <2 x float> %c, %cen
+  %b = fadd <2 x float> %smp, %off32
+  %x = extractelement <2 x float> %a, i32 0
+  %y = extractelement <2 x float> %a, i32 1
+  %z = extractelement <2 x float> %b, i32 0
+  %w = extractelement <2 x float> %b, i32 1
+  %v0 = insertelement <4 x float> undef, float %x, i32 0
+  %v1 = insertelement <4 x float> %v0, float %y, i32 1
+  %v2 = insertelement <4 x float> %v1, float %z, i32 2
+  %v3 = insertelement <4 x float> %v2, float %w, i32 3
+  ret <4 x float> %v3
+}
+
+declare <2 x float> @air.interpolate_at_center.v2f32(ptr addrspace(1))
+declare <2 x float> @air.interpolate_at_centroid.v2f32(ptr addrspace(1))
+declare <2 x float> @air.interpolate_at_sample.v2f32(ptr addrspace(1), i32)
+declare <2 x half> @air.interpolate_at_offset.v2f16(ptr addrspace(1), <2 x float>)
+
+!air.fragment = !{!0}
+!0 = !{ptr @f, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5, !6}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.fragment_input", !"user(uv0)", !"air.pull_mode", !"air.perspective", !"air.arg_type_name", !"float2"}
+!5 = !{i32 1, !"air.interpolant", !"user(uv1)", !"air.no_perspective", !"air.arg_type_name", !"half2"}
+!6 = !{i32 2, !"air.sample_id", !"air.arg_type_name", !"uint"}
+"#;
+    let (pull_spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        pull_ll,
+        Stage::Fragment,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("pull-model");
+    let pull_asm = disassemble(&pull_spv).expect("disassemble pull");
+    assert!(pull_asm.contains("OpCapability InterpolationFunction"), "{pull_asm}");
+    assert!(pull_asm.contains("NoPerspective"), "{pull_asm}");
+    assert!(pull_asm.contains("InterpolateAtCentroid"), "{pull_asm}");
+    assert!(pull_asm.contains("InterpolateAtSample"), "{pull_asm}");
+    assert!(pull_asm.contains("InterpolateAtOffset"), "{pull_asm}");
+    assert!(pull_asm.contains("OpFSub"), "{pull_asm}");
+    assert!(!pull_asm.contains("OpFunctionCall"), "{pull_asm}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_fragment_apple_air_pull_model_perspective_and_no_perspective_variants() {
+    // Reproduces macOS 26.7.2 Apple AIR pull-model naming (`air.interpolate_{center,centroid,sample,offset}_{no_perspective,perspective}.*`)
+    // across scalar/v2/v3/v4 f32/f16 and verifies NoPerspective is applied ONLY to _no_perspective inputs
+    // even when AIR metadata omits `!"air.no_perspective"`.
+    let apple_pull_ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x float> @fs_apple_pull(<2 x float> %uv_np, <2 x half> %uv_h_np, float %s_p, <3 x float> %v3_p, <4 x float> %v4_p, half %h1_p, i32 %sid) {
+entry:
+  %c_np = tail call <2 x float> @air.interpolate_center_no_perspective.v2f32(<2 x float> %uv_np)
+  %cen_np = tail call <2 x float> @air.interpolate_centroid_no_perspective.v2f32(<2 x float> %uv_np)
+  %smp_np = tail call <2 x float> @air.interpolate_sample_no_perspective.v2f32(<2 x float> %uv_np, i32 %sid)
+  %off_np = tail call <2 x float> @air.interpolate_offset_no_perspective.v2f32(<2 x float> %uv_np, <2 x float> <float 0.25, float 0.75>)
+  %off_h = tail call <2 x half> @air.interpolate_offset_no_perspective.v2f16(<2 x half> %uv_h_np, <2 x float> <float 0.25, float 0.75>)
+  %off_h32 = fpext <2 x half> %off_h to <2 x float>
+  %s_c = tail call float @air.interpolate_center_perspective.f32(float %s_p)
+  %v3_cen = tail call <3 x float> @air.interpolate_centroid_perspective.v3f32(<3 x float> %v3_p)
+  %v4_smp = tail call <4 x float> @air.interpolate_sample_perspective.v4f32(<4 x float> %v4_p, i32 %sid)
+  %h1_off = tail call half @air.interpolate_offset_perspective.f16(half %h1_p, <2 x float> <float 0.75, float 0.25>)
+  %h1_32 = fpext half %h1_off to float
+  %sum_np0 = fadd <2 x float> %c_np, %cen_np
+  %sum_np1 = fadd <2 x float> %smp_np, %off_np
+  %sum_np = fadd <2 x float> %sum_np0, %sum_np1
+  %sum_np_h = fadd <2 x float> %sum_np, %off_h32
+  %nx = extractelement <2 x float> %sum_np_h, i32 0
+  %ny = extractelement <2 x float> %sum_np_h, i32 1
+  %v3x = extractelement <3 x float> %v3_cen, i32 0
+  %v4w = extractelement <4 x float> %v4_smp, i32 3
+  %r0 = fadd float %nx, %s_c
+  %r1 = fadd float %ny, %v3x
+  %r2 = fadd float %v4w, %h1_32
+  %o0 = insertelement <4 x float> undef, float %r0, i32 0
+  %o1 = insertelement <4 x float> %o0, float %r1, i32 1
+  %o2 = insertelement <4 x float> %o1, float %r2, i32 2
+  %o3 = insertelement <4 x float> %o2, float 1.0, i32 3
+  ret <4 x float> %o3
+}
+
+declare <2 x float> @air.interpolate_center_no_perspective.v2f32(<2 x float>)
+declare <2 x float> @air.interpolate_centroid_no_perspective.v2f32(<2 x float>)
+declare <2 x float> @air.interpolate_sample_no_perspective.v2f32(<2 x float>, i32)
+declare <2 x float> @air.interpolate_offset_no_perspective.v2f32(<2 x float>, <2 x float>)
+declare <2 x half> @air.interpolate_offset_no_perspective.v2f16(<2 x half>, <2 x float>)
+declare float @air.interpolate_center_perspective.f32(float)
+declare <3 x float> @air.interpolate_centroid_perspective.v3f32(<3 x float>)
+declare <4 x float> @air.interpolate_sample_perspective.v4f32(<4 x float>, i32)
+declare half @air.interpolate_offset_perspective.f16(half, <2 x float>)
+
+!air.fragment = !{!0}
+!0 = !{ptr @fs_apple_pull, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5, !6, !7, !8, !9, !10}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.fragment_input", !"user(uv_np)", !"air.pull_mode", !"air.arg_type_name", !"float2"}
+!5 = !{i32 1, !"air.fragment_input", !"user(uv_h_np)", !"air.pull_mode", !"air.arg_type_name", !"half2"}
+!6 = !{i32 2, !"air.fragment_input", !"user(s_p)", !"air.pull_mode", !"air.arg_type_name", !"float"}
+!7 = !{i32 3, !"air.fragment_input", !"user(v3_p)", !"air.pull_mode", !"air.arg_type_name", !"float3"}
+!8 = !{i32 4, !"air.fragment_input", !"user(v4_p)", !"air.pull_mode", !"air.arg_type_name", !"float4"}
+!9 = !{i32 5, !"air.fragment_input", !"user(h1_p)", !"air.pull_mode", !"air.arg_type_name", !"half"}
+!10 = !{i32 6, !"air.sample_id", !"air.arg_type_name", !"uint"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_apple_pull_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        apple_pull_ll,
+        Stage::Fragment,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("apple pull-model variants");
+    let asm = disassemble(&spv).expect("disassemble apple pull");
+    assert!(asm.contains("OpCapability InterpolationFunction"), "{asm}");
+    // Exactly locations 0 and 1 (uv_np and uv_h_np) carry NoPerspective; locations 2..5 stay perspective.
+    assert_eq!(asm.matches("NoPerspective").count(), 2, "{asm}");
+    assert_eq!(asm.matches("InterpolateAtCentroid").count(), 2, "{asm}");
+    assert_eq!(asm.matches("InterpolateAtSample").count(), 2, "{asm}");
+    assert_eq!(asm.matches("InterpolateAtOffset").count(), 3, "{asm}");
+    assert_eq!(asm.matches("OpFConvert").count(), 4, "{asm}");
+    assert!(!asm.contains("OpFunctionCall"), "{asm}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_half_varyings_match_f32_across_vs_fs_pull_and_non_pull() {
+    let vs_ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define { <4 x float>, <2 x float>, <2 x float>, <2 x half> } @vs_pull(i32 %vid) {
+entry:
+  %h = fptrunc <2 x float> <float 2.0, float 4.0> to <2 x half>
+  %s0 = insertvalue { <4 x float>, <2 x float>, <2 x float>, <2 x half> } undef, <4 x float> <float 0.0, float 0.0, float 0.5, float 1.0>, 0
+  %s1 = insertvalue { <4 x float>, <2 x float>, <2 x float>, <2 x half> } %s0, <2 x float> <float 0.0, float 0.0>, 1
+  %s2 = insertvalue { <4 x float>, <2 x float>, <2 x float>, <2 x half> } %s1, <2 x float> <float 2.0, float 4.0>, 2
+  %s3 = insertvalue { <4 x float>, <2 x float>, <2 x float>, <2 x half> } %s2, <2 x half> %h, 3
+  ret { <4 x float>, <2 x float>, <2 x float>, <2 x half> } %s3
+}
+!air.vertex = !{!0}
+!0 = !{ptr @vs_pull, !1, !2}
+!1 = !{!3, !4, !5, !6}
+!2 = !{!7}
+!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!4 = !{!"air.vertex_output", !"user(uv_p)", !"air.arg_type_name", !"float2"}
+!5 = !{!"air.vertex_output", !"user(uv_np)", !"air.arg_type_name", !"float2"}
+!6 = !{!"air.vertex_output", !"user(uv_h)", !"air.arg_type_name", !"half2"}
+!7 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint"}
+"#;
+    let fs_pull_ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x float> @fs_pull(<2 x half> %uv_h) {
+entry:
+  %h = tail call <2 x half> @air.interpolate_offset_no_perspective.v2f16(<2 x half> %uv_h, <2 x float> <float 0.25, float 0.75>)
+  %f = fpext <2 x half> %h to <2 x float>
+  %x = extractelement <2 x float> %f, i32 0
+  %y = extractelement <2 x float> %f, i32 1
+  %r0 = insertelement <4 x float> <float poison, float poison, float 0.0, float 1.0>, float %x, i32 0
+  %r1 = insertelement <4 x float> %r0, float %y, i32 1
+  ret <4 x float> %r1
+}
+declare <2 x half> @air.interpolate_offset_no_perspective.v2f16(<2 x half>, <2 x float>)
+!air.fragment = !{!0}
+!0 = !{ptr @fs_pull, !1, !2}
+!1 = !{!3}
+!2 = !{!4}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.fragment_input", !"user(uv_h)", !"air.interpolation_function", !"air.no_perspective", !"air.arg_type_name", !"half2"}
+"#;
+    let fs_regular_ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x float> @fs_reg(<2 x half> %uv_h) {
+entry:
+  %f = fpext <2 x half> %uv_h to <2 x float>
+  %x = extractelement <2 x float> %f, i32 0
+  %y = extractelement <2 x float> %f, i32 1
+  %r0 = insertelement <4 x float> <float poison, float poison, float 0.0, float 1.0>, float %x, i32 0
+  %r1 = insertelement <4 x float> %r0, float %y, i32 1
+  ret <4 x float> %r1
+}
+!air.fragment = !{!0}
+!0 = !{ptr @fs_reg, !1, !2}
+!1 = !{!3}
+!2 = !{!4}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.fragment_input", !"user(uv_h)", !"air.arg_type_name", !"half2"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_half_varying_match_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (vs_spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        vs_ll,
+        Stage::Vertex,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("vs_pull");
+    let vs_asm = disassemble(&vs_spv).expect("dis vs");
+    assert!(
+        !vs_asm.contains("OpTypePointer Output %v2half"),
+        "VS half2 output must widen to v2float: {vs_asm}"
+    );
+    assert!(vs_asm.contains("OpFConvert"), "{vs_asm}");
+
+    let (fs_pull_spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        fs_pull_ll,
+        Stage::Fragment,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("fs_pull");
+    let fs_pull_asm = disassemble(&fs_pull_spv).expect("dis fs_pull");
+    assert!(!fs_pull_asm.contains("OpTypePointer Input %v2half"), "{fs_pull_asm}");
+    assert!(fs_pull_asm.contains("InterpolateAtOffset"), "{fs_pull_asm}");
+
+    let (fs_reg_spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        fs_regular_ll,
+        Stage::Fragment,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("fs_reg");
+    let fs_reg_asm = disassemble(&fs_reg_spv).expect("dis fs_reg");
+    assert!(
+        !fs_reg_asm.contains("OpTypePointer Input %v2half"),
+        "non-pull FS half2 input must widen to v2float to match VS: {fs_reg_asm}"
+    );
+    assert!(fs_reg_asm.contains("OpFConvert"), "{fs_reg_asm}");
     let _ = std::fs::remove_dir_all(&tmp);
 }

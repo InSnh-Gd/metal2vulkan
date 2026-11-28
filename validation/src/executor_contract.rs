@@ -149,7 +149,14 @@ pub fn unsupported_reflection_requirements(
             // null texture, so that row is executable. A synthesized read sampler still has no
             // placeholder behind it.
             ResourceKind::SynthesizedNullTexture => {}
-            ResourceKind::SynthesizedReadSampler => {
+            ResourceKind::EmbeddedArgBufferSampler => {
+                // Descriptor translation does not yet provide authored Metal/Vulkan binding support.
+                requirements.insert(ToolingRequirement::EmbeddedArgumentSampler);
+            }
+            // The executor has no authored payload for the ABI 8 coordinate flag buffer either.
+            ResourceKind::SynthesizedReadSampler
+            | ResourceKind::SamplerCoordinateFlags
+            | ResourceKind::StageResourceMetadata => {
                 requirements.insert(ToolingRequirement::SynthesizedPlaceholderDescriptor);
             }
         }
@@ -1080,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn a_synthesized_null_texture_is_executable_and_a_read_sampler_is_not() {
+    fn stage_null_remaps_require_executor_support() {
         // `air.get_null_texture_2d()` whose handle is read: the translator binds a real image at a
         // binding no Metal argument produces. The Vulkan executor now writes an all-zero one-texel
         // placeholder there, so the row is executable; only a synthesized read sampler still has
@@ -1119,14 +1126,21 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
         let placeholder = reflection
             .bindings
             .iter()
-            .position(|binding| binding.kind == ResourceKind::SynthesizedNullTexture)
+            .position(|binding| binding.kind == ResourceKind::StageResourceMetadata)
             .expect("the placeholder the module reads through is reported");
-        assert!(unsupported_reflection_requirements(&reflection).is_empty());
-
-        let mut sampler = reflection.clone();
-        sampler.bindings[placeholder].kind = ResourceKind::SynthesizedReadSampler;
-        assert!(unsupported_reflection_requirements(&sampler)
+        assert!(unsupported_reflection_requirements(&reflection)
             .contains(&ToolingRequirement::SynthesizedPlaceholderDescriptor));
+
+        for kind in [
+            ResourceKind::SynthesizedReadSampler,
+            ResourceKind::SamplerCoordinateFlags,
+            ResourceKind::StageResourceMetadata,
+        ] {
+            let mut unsupported = reflection.clone();
+            unsupported.bindings[placeholder].kind = kind;
+            assert!(unsupported_reflection_requirements(&unsupported)
+                .contains(&ToolingRequirement::SynthesizedPlaceholderDescriptor));
+        }
     }
 
     #[test]

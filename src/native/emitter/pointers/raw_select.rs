@@ -741,6 +741,105 @@ impl Emitter {
         Ok(())
     }
 
+    fn emit_nullable_bda_pointer_select(
+        &mut self,
+        name: &str,
+        result_ty: &LlType,
+        true_value: &LlValue,
+        false_value: &LlValue,
+        cond_id: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let LlType::Ptr(addrspace) = result_ty else {
+            return Ok(false);
+        };
+        let (null_is_true, non_null) = match (true_value, false_value) {
+            (LlValue::Zero, LlValue::Local(name)) => (true, name),
+            (LlValue::Local(name), LlValue::Zero) => (false, name),
+            _ => return Ok(false),
+        };
+        let Some(raw) = self.raw_offsets.get(non_null).cloned() else {
+            return Ok(false);
+        };
+        if !self.large_buffer_addressing || raw.table_bounds.is_none() {
+            return Ok(false);
+        }
+        if raw.device_addr_base.is_none() {
+            return Err(format!(
+                "native emitter: large-buffer nullable pointer select {name} has a checked row \
+                 without an address base"
+            ));
+        }
+        if raw.unmodelable {
+            return Err(format!(
+                "native emitter: large-buffer nullable pointer select {name} has an unmodelable arm"
+            ));
+        }
+
+        let address = self.materialize_device_address(&raw, instructions)?;
+        let zero = self.const_int(64, 0)?;
+        let address_ty = self.type_id(&LlType::Int(64))?;
+        let selected_address = self.fresh();
+        let (true_address, false_address) = if null_is_true {
+            (zero, address)
+        } else {
+            (address, zero)
+        };
+        instructions.push(Self::inst(
+            Op::Select,
+            Some(address_ty),
+            Some(selected_address),
+            vec![
+                Operand::IdRef(cond_id),
+                Operand::IdRef(true_address),
+                Operand::IdRef(false_address),
+            ],
+        ));
+        self.bda_address_values.insert(selected_address);
+
+        let (true_bounds, false_bounds) = if null_is_true {
+            (None, raw.table_bounds.as_ref())
+        } else {
+            (raw.table_bounds.as_ref(), None)
+        };
+        let table_bounds =
+            self.emit_selected_raw_table_bounds(true_bounds, false_bounds, cond_id, instructions)?;
+        self.raw_offsets.insert(
+            name.to_string(),
+            RawBufferOffset {
+                const_off: 0,
+                dyn_terms: Vec::new(),
+                root: raw.root,
+                addrspace: *addrspace,
+                unmodelable: false,
+                device_addr_base: Some(selected_address),
+                table_bounds,
+                trusted_ro_bda: raw.trusted_ro_bda,
+            },
+        );
+        self.pointer_storage
+            .insert(name.to_string(), StorageClass::PhysicalStorageBuffer);
+        self.pointer_pointees
+            .insert(name.to_string(), LlType::Int(8));
+        self.used_device_address = true;
+
+        let is_null = if null_is_true {
+            cond_id
+        } else {
+            let bool_ty = self.type_id(&LlType::Bool)?;
+            let is_null = self.fresh();
+            instructions.push(Self::inst(
+                Op::LogicalNot,
+                Some(bool_ty),
+                Some(is_null),
+                vec![Operand::IdRef(cond_id)],
+            ));
+            is_null
+        };
+        self.record_pointer_nullness(name.to_string(), is_null);
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_raw_pointer_select_index(
         &mut self,
         name: &str,
@@ -750,6 +849,16 @@ impl Emitter {
         cond_id: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        if self.emit_nullable_bda_pointer_select(
+            name,
+            result_ty,
+            true_value,
+            false_value,
+            cond_id,
+            instructions,
+        )? {
+            return Ok(true);
+        }
         let LlType::Ptr(addrspace) = result_ty else {
             return Ok(false);
         };
@@ -763,7 +872,30 @@ impl Emitter {
         ) else {
             return Ok(false);
         };
+        if let Some(raw) =
+            self.emit_raw_device_address_merge(name, &true_raw, &false_raw, cond_id, instructions)?
+        {
+            self.pointer_storage
+                .insert(name.to_string(), StorageClass::PhysicalStorageBuffer);
+            self.pointer_pointees
+                .insert(name.to_string(), raw_buffer_block_type());
+            self.raw_offsets.insert(name.to_string(), raw);
+            return Ok(true);
+        }
+        let table_bounds = self.emit_selected_raw_table_bounds(
+            true_raw.table_bounds.as_ref(),
+            false_raw.table_bounds.as_ref(),
+            cond_id,
+            instructions,
+        )?;
         if true_raw.root != false_raw.root || true_raw.addrspace != false_raw.addrspace {
+            if table_bounds.is_some() {
+                return Err(
+                    "native emitter: large-buffer pointer merge requires a common root when the \
+                     rows have no device addresses"
+                        .into(),
+                );
+            }
             return Ok(false);
         }
         if !self.raw_pointer_word_aligned(&true_raw) || !self.raw_pointer_word_aligned(&false_raw) {
@@ -816,6 +948,8 @@ impl Emitter {
                 addrspace: true_raw.addrspace,
                 unmodelable: false,
                 device_addr_base: true_raw.device_addr_base,
+                table_bounds,
+                trusted_ro_bda: true_raw.trusted_ro_bda && false_raw.trusted_ro_bda,
             },
         );
         Ok(true)
@@ -833,6 +967,22 @@ impl Emitter {
         cond_id: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        if let Some(raw) =
+            self.emit_raw_device_address_merge(name, true_raw, false_raw, cond_id, instructions)?
+        {
+            self.pointer_storage
+                .insert(name.to_string(), StorageClass::PhysicalStorageBuffer);
+            self.pointer_pointees
+                .insert(name.to_string(), raw_buffer_block_type());
+            self.raw_offsets.insert(name.to_string(), raw);
+            return Ok(true);
+        }
+        let table_bounds = self.emit_selected_raw_table_bounds(
+            true_raw.table_bounds.as_ref(),
+            false_raw.table_bounds.as_ref(),
+            cond_id,
+            instructions,
+        )?;
         let uint_ty = self.type_id(&LlType::Int(32))?;
         let true_byte = self.emit_raw_byte_index(true_raw, 0, instructions)?;
         let false_byte = self.emit_raw_byte_index(false_raw, 0, instructions)?;
@@ -867,6 +1017,8 @@ impl Emitter {
                 addrspace: true_raw.addrspace,
                 unmodelable: false,
                 device_addr_base: true_raw.device_addr_base,
+                table_bounds,
+                trusted_ro_bda: true_raw.trusted_ro_bda && false_raw.trusted_ro_bda,
             },
         );
         Ok(true)

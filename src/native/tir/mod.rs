@@ -55,7 +55,7 @@ mod substitute;
 /// names that predecessor with the same value, the phi is the value itself. Substitute every such
 /// result in the typed carrier before SPIR-V values or pointer-representation sidecars are built.
 ///
-/// This runs on the finalized structurized carriers, where the predecessor relation is authoritative.
+/// This runs on source or finalized structurized carriers, using their actual predecessor relation.
 /// It deliberately leaves partial, conflicting, and multi-predecessor phis intact and fail-visible.
 pub(in crate::native) fn canonicalize_single_predecessor_phis(
     blocks: &mut [crate::native::cfg::BodyBlock],
@@ -810,6 +810,7 @@ enum TirInstData {
         rest: Option<String>,
     },
     Memory {
+        ordered: bool,
         align: Option<u64>,
         load: Option<Box<LlLoad>>,
         store: Option<Box<(TypedValue, TypedValue)>>,
@@ -1025,6 +1026,13 @@ impl TirInst {
             TirInstData::Memory { align, .. } => *align,
             _ => None,
         }
+    }
+
+    pub(super) fn ordered_memory(&self) -> bool {
+        matches!(
+            &self.data.payload,
+            TirInstData::Memory { ordered: true, .. }
+        )
     }
 
     pub(super) fn gep_source_ty(&self) -> Option<&LlType> {

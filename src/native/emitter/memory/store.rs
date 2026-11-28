@@ -16,7 +16,7 @@ impl Emitter {
         }
         if raw.device_addr_base.is_some() {
             let ty = self.resolve_type(ty)?;
-            return self.emit_device_addr_store(&ty, value, raw, instructions);
+            return self.emit_device_addr_store(&ty, value, raw, access_align, instructions);
         }
         let resolved_ty = self.resolve_type(ty)?;
         let (store_size, _) = self.raw_type_size_align(&resolved_ty)?;
@@ -249,6 +249,16 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if raw.device_addr_base.is_some() {
+            let ty = self.resolve_type(ty)?;
+            return self.emit_device_addr_store(
+                &ty,
+                value,
+                &raw.offset_by_bytes(extra_byte),
+                access_align.or(Some(1)),
+                instructions,
+            );
+        }
         if self.emit_raw_byte_array_integer_store(ty, value, raw, extra_byte, instructions)? {
             return Ok(());
         }
@@ -436,6 +446,23 @@ impl Emitter {
         extra_byte: u64,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if raw.device_addr_base.is_some() {
+            let byte_ty = self.type_id(&LlType::Int(8))?;
+            let byte = self.fresh();
+            instructions.push(Self::inst(
+                Op::UConvert,
+                Some(byte_ty),
+                Some(byte),
+                vec![Operand::IdRef(value)],
+            ));
+            return self.emit_device_addr_store(
+                &LlType::Int(8),
+                byte,
+                &raw.offset_by_bytes(extra_byte),
+                Some(1),
+                instructions,
+            );
+        }
         let uint_ty = self.type_id(&LlType::Int(32))?;
         let byte_index = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
         let word_index = self.fresh();
@@ -446,8 +473,11 @@ impl Emitter {
             Some(word_index),
             vec![Operand::IdRef(byte_index), Operand::IdRef(word_divisor)],
         ));
-        let (ptr, storage) =
-            self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
+        let RawWordPointer {
+            ptr,
+            storage,
+            device_address,
+        } = self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
 
         let byte_lane = self.fresh();
         let lane_mask = self.const_uint(3)?;
@@ -500,6 +530,43 @@ impl Emitter {
             vec![Operand::IdRef(shifted_mask), Operand::IdRef(all_ones)],
         ));
 
+        let write_guard = if storage == StorageClass::PhysicalStorageBuffer {
+            if let Some(address) = device_address {
+                self.bda_access_guard(raw, address, 4, 2, instructions)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let guard_merge = if let Some(guard) = write_guard {
+            let write_label = self.fresh();
+            let merge_label = self.fresh();
+            instructions.push(Self::inst(
+                Op::SelectionMerge,
+                None,
+                None,
+                vec![
+                    Operand::IdRef(merge_label),
+                    Operand::SelectionControl(SelectionControl::NONE),
+                ],
+            ));
+            instructions.push(Self::inst(
+                Op::BranchConditional,
+                None,
+                None,
+                vec![
+                    Operand::IdRef(guard),
+                    Operand::IdRef(write_label),
+                    Operand::IdRef(merge_label),
+                ],
+            ));
+            instructions.push(Self::inst(Op::Label, None, Some(write_label), vec![]));
+            Some(merge_label)
+        } else {
+            None
+        };
+
         if storage == StorageClass::Private {
             let old_word = self.fresh();
             instructions.push(Self::inst(
@@ -528,39 +595,48 @@ impl Emitter {
                 None,
                 vec![Operand::IdRef(ptr), Operand::IdRef(new_word)],
             ));
-            return Ok(());
-        }
-        let scope_kind = if storage == StorageClass::Workgroup {
-            Scope::Workgroup
         } else {
-            Scope::Device
-        };
-        let scope = self.const_uint(scope_kind as u32)?;
-        let semantics = self.const_uint(MemorySemantics::RELAXED.bits())?;
-        let old = self.fresh();
-        instructions.push(Self::inst(
-            Op::AtomicAnd,
-            Some(uint_ty),
-            Some(old),
-            vec![
-                Operand::IdRef(ptr),
-                Operand::IdScope(scope),
-                Operand::IdMemorySemantics(semantics),
-                Operand::IdRef(inverted_mask),
-            ],
-        ));
-        let old = self.fresh();
-        instructions.push(Self::inst(
-            Op::AtomicOr,
-            Some(uint_ty),
-            Some(old),
-            vec![
-                Operand::IdRef(ptr),
-                Operand::IdScope(scope),
-                Operand::IdMemorySemantics(semantics),
-                Operand::IdRef(shifted_byte),
-            ],
-        ));
+            let scope_kind = if storage == StorageClass::Workgroup {
+                Scope::Workgroup
+            } else {
+                Scope::Device
+            };
+            let scope = self.const_uint(scope_kind as u32)?;
+            let semantics = self.const_uint(MemorySemantics::RELAXED.bits())?;
+            let old = self.fresh();
+            instructions.push(Self::inst(
+                Op::AtomicAnd,
+                Some(uint_ty),
+                Some(old),
+                vec![
+                    Operand::IdRef(ptr),
+                    Operand::IdScope(scope),
+                    Operand::IdMemorySemantics(semantics),
+                    Operand::IdRef(inverted_mask),
+                ],
+            ));
+            let old = self.fresh();
+            instructions.push(Self::inst(
+                Op::AtomicOr,
+                Some(uint_ty),
+                Some(old),
+                vec![
+                    Operand::IdRef(ptr),
+                    Operand::IdScope(scope),
+                    Operand::IdMemorySemantics(semantics),
+                    Operand::IdRef(shifted_byte),
+                ],
+            ));
+        }
+        if let Some(merge_label) = guard_merge {
+            instructions.push(Self::inst(
+                Op::Branch,
+                None,
+                None,
+                vec![Operand::IdRef(merge_label)],
+            ));
+            instructions.push(Self::inst(Op::Label, None, Some(merge_label), vec![]));
+        }
         Ok(())
     }
 }

@@ -11,13 +11,20 @@ pub(in crate::passes) fn coerce_image_coord32(
     coerce_image_coord32_typed(ctx, coord, out, what).map(|(id, _)| id)
 }
 
+fn pending_or_module_value_type(ctx: &Ctx, out: &[Instruction], value: Word) -> Option<Word> {
+    out.iter()
+        .rev()
+        .find_map(|inst| (inst.result_id == Some(value)).then_some(inst.result_type).flatten())
+        .or_else(|| value_result_type(ctx, value))
+}
+
 pub(in crate::passes) fn coerce_image_coord32_typed(
     ctx: &mut Ctx,
     coord: Word,
     out: &mut Vec<Instruction>,
     what: &str,
 ) -> Result<(Word, Word), String> {
-    let Some(ty) = value_result_type(ctx, coord) else {
+    let Some(ty) = pending_or_module_value_type(ctx, out, coord) else {
         return Err(format!("{what}: coord has no type"));
     };
     let Some(def) = type_def_of(ctx, ty) else {
@@ -59,6 +66,36 @@ pub(in crate::passes) fn coerce_image_coord32_typed(
         vec![Operand::IdRef(coord)],
     ));
     Ok((c, dst))
+}
+
+/// Pack separate Metal cube-array `(face, slice)` indices into SPIR-V's linear layer index
+/// `slice * 6 + face` for `DimCube` arrayed storage image reads and writes.
+pub(in crate::passes) fn combine_cube_array_layer(
+    ctx: &mut Ctx,
+    face: Word,
+    slice: Word,
+    out: &mut Vec<Instruction>,
+    what: &str,
+) -> Result<Word, String> {
+    let face_u32 = coerce_image_coord32(ctx, face, out, what)?;
+    let slice_u32 = coerce_image_coord32(ctx, slice, out, what)?;
+    let u32_ty = ctx.ty_uint();
+    let faces_per_cube = ctx.const_uint(6);
+    let cube_base = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::IMul,
+        Some(u32_ty),
+        Some(cube_base),
+        vec![Operand::IdRef(slice_u32), Operand::IdRef(faces_per_cube)],
+    ));
+    let layer_id = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::IAdd,
+        Some(u32_ty),
+        Some(layer_id),
+        vec![Operand::IdRef(cube_base), Operand::IdRef(face_u32)],
+    ));
+    Ok(layer_id)
 }
 
 pub(in crate::passes) fn build_fetch_coord(
@@ -115,7 +152,7 @@ pub(in crate::passes) fn build_fetch_coord(
     let coord_def = type_def_of(ctx, coord_ty).ok_or("air.read_texture coord type is undefined")?;
     let out_ty = match dim {
         Dim::Dim1D => ctx.ty_vec_uint(2),
-        Dim::Dim2D => ctx.ty_vec_uint(3),
+        Dim::Dim2D | Dim::DimCube => ctx.ty_vec_uint(3),
         _ => return Err("air.read_texture unsupported arrayed dimension".into()),
     };
     let mut comps = Vec::new();
@@ -688,218 +725,4 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
         coord: combined,
         in_bounds,
     })
-}
-
-/// Emit a cube texel read as a direction sample: build the normalized cube direction that passes
-/// through the exact center of texel `(coord, face)` and sample with a NEAREST sampler at explicit
-/// LOD 0. Face orientation follows the shared Metal/Vulkan/GL cube convention (+X,-X,+Y,-Y,+Z,-Z
-/// with s growing right and t growing down on each face): for in-face offsets s,t in (-1,1),
-///   +X:( 1,-t,-s)  -X:(-1,-t, s)  +Y:( s, 1, t)  -Y:( s,-1,-t)  +Z:( s,-t, 1)  -Z:(-s,-t,-1).
-/// Byte-exact by construction: a texel-center direction is strictly interior to its texel's solid
-/// angle, so nearest sampling returns that texel's stored bytes unchanged.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::passes) fn cube_fetch_as_center_sample(
-    ctx: &mut Ctx,
-    out: &mut Vec<Instruction>,
-    img: Word,
-    coord: Word,
-    face: Word,
-    fetch_v4: Word,
-    color: Word,
-    sampler_arg: Option<Word>,
-) -> Result<(), String> {
-    if sampler_arg.is_some_and(|sampler| {
-        ctx.sampler_states
-            .get(&sampler)
-            .is_some_and(|state| state.uses_pixel_coordinates())
-    }) {
-        return Err(
-            "air.read_texture cube reads do not support pixel-coordinate runtime samplers".into(),
-        );
-    }
-    let img = load_image_if_pointer(ctx, img, out);
-    let float = ctx.ty_float();
-    let v3f = ctx.ty_vecf(3);
-    // Integer texel coord -> uint32 x,y.
-    let (coord32, _) = coerce_image_coord32_typed(ctx, coord, out, "air.read_texture cube coord")?;
-    let face32 = coerce_image_coord32(ctx, face, out, "air.read_texture cube face")?;
-    let uint = ctx.ty_uint();
-    let extract = |vec: Word, idx: u32, ctx: &mut Ctx, out: &mut Vec<Instruction>| {
-        let id = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::CompositeExtract,
-            Some(uint),
-            Some(id),
-            vec![Operand::IdRef(vec), Operand::LiteralBit32(idx)],
-        ));
-        id
-    };
-    let x = extract(coord32, 0, ctx, out);
-    let y = extract(coord32, 1, ctx, out);
-    // Face edge length from the image itself (mip 0).
-    let lod_zero = ctx.const_uint(0);
-    let size = query_image_size(ctx, img, 2, false, lod_zero, out);
-    let w = extract(size, 0, ctx, out);
-    let h = extract(size, 1, ctx, out);
-    let to_float = |v: Word, ctx: &mut Ctx, out: &mut Vec<Instruction>| {
-        let id = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::ConvertUToF,
-            Some(float),
-            Some(id),
-            vec![Operand::IdRef(v)],
-        ));
-        id
-    };
-    let xf = to_float(x, ctx, out);
-    let yf = to_float(y, ctx, out);
-    let wf = to_float(w, ctx, out);
-    let hf = to_float(h, ctx, out);
-    let one = ctx.const_float(1.0);
-    let two = ctx.const_float(2.0);
-    // s = (2x + 1)/w - 1 ; t = (2y + 1)/h - 1  (texel-center offsets in (-1, 1)).
-    let center_offset =
-        |p: Word, extent: Word, ctx: &mut Ctx, out: &mut Vec<Instruction>| -> Word {
-            let doubled = ctx.module.fresh_id();
-            out.push(Instruction::new(
-                Op::FMul,
-                Some(float),
-                Some(doubled),
-                vec![Operand::IdRef(p), Operand::IdRef(two)],
-            ));
-            let biased = ctx.module.fresh_id();
-            out.push(Instruction::new(
-                Op::FAdd,
-                Some(float),
-                Some(biased),
-                vec![Operand::IdRef(doubled), Operand::IdRef(one)],
-            ));
-            let scaled = ctx.module.fresh_id();
-            out.push(Instruction::new(
-                Op::FDiv,
-                Some(float),
-                Some(scaled),
-                vec![Operand::IdRef(biased), Operand::IdRef(extent)],
-            ));
-            let centered = ctx.module.fresh_id();
-            out.push(Instruction::new(
-                Op::FSub,
-                Some(float),
-                Some(centered),
-                vec![Operand::IdRef(scaled), Operand::IdRef(one)],
-            ));
-            centered
-        };
-    let s = center_offset(xf, wf, ctx, out);
-    let t = center_offset(yf, hf, ctx, out);
-    let negate = |v: Word, ctx: &mut Ctx, out: &mut Vec<Instruction>| -> Word {
-        let id = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::FNegate,
-            Some(float),
-            Some(id),
-            vec![Operand::IdRef(v)],
-        ));
-        id
-    };
-    let neg_one = negate(one, ctx, out);
-    let neg_s = negate(s, ctx, out);
-    let neg_t = negate(t, ctx, out);
-    let vec3 = |c: [Word; 3], ctx: &mut Ctx, out: &mut Vec<Instruction>| -> Word {
-        let id = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::CompositeConstruct,
-            Some(v3f),
-            Some(id),
-            c.iter().map(|w| Operand::IdRef(*w)).collect(),
-        ));
-        id
-    };
-    let dirs = [
-        vec3([one, neg_t, neg_s], ctx, out),     // +X
-        vec3([neg_one, neg_t, s], ctx, out),     // -X
-        vec3([s, one, t], ctx, out),             // +Y
-        vec3([s, neg_one, neg_t], ctx, out),     // -Y
-        vec3([s, neg_t, one], ctx, out),         // +Z
-        vec3([neg_s, neg_t, neg_one], ctx, out), // -Z
-    ];
-    // dir = face == 0 ? dirs[0] : face == 1 ? dirs[1] : ... : dirs[5]. The bool condition is
-    // splatted to bvec3 so the vector OpSelect stays valid pre-SPIR-V-1.4.
-    let bool_ty = ctx.ty_bool();
-    let bvec3 = ctx.ty_vec_bool(3);
-    let mut dir = dirs[5];
-    for face_idx in (0..5).rev() {
-        let face_const = ctx.const_uint(face_idx as u32);
-        let is_face = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::IEqual,
-            Some(bool_ty),
-            Some(is_face),
-            vec![Operand::IdRef(face32), Operand::IdRef(face_const)],
-        ));
-        let is_face_v3 = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::CompositeConstruct,
-            Some(bvec3),
-            Some(is_face_v3),
-            vec![
-                Operand::IdRef(is_face),
-                Operand::IdRef(is_face),
-                Operand::IdRef(is_face),
-            ],
-        ));
-        let selected = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::Select,
-            Some(v3f),
-            Some(selected),
-            vec![
-                Operand::IdRef(is_face_v3),
-                Operand::IdRef(dirs[face_idx]),
-                Operand::IdRef(dir),
-            ],
-        ));
-        dir = selected;
-    }
-    // Nearest sampler: the shader's own read sampler when AIR threads one, else the default read
-    // sampler resource (the harness binds nearest/clamp for both).
-    let sampler = match sampler_arg {
-        Some(samp) => valid_sampler_value(ctx, samp, out)?,
-        None => {
-            let sty = ctx.ty_sampler();
-            let var = ctx.default_read_sampler()?;
-            let loaded = ctx.module.fresh_id();
-            out.push(Instruction::new(
-                Op::Load,
-                Some(sty),
-                Some(loaded),
-                vec![Operand::IdRef(var)],
-            ));
-            loaded
-        }
-    };
-    let (fallback_dim, fallback_arrayed, fallback_comp) = image_shape_or_recorded(ctx, img);
-    let (img_ty, _, _, _) =
-        sampled_operand_image_info(ctx, img, fallback_dim, fallback_arrayed, fallback_comp);
-    let si_ty = ctx.ty_sampled_image(img_ty);
-    let si = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::SampledImage,
-        Some(si_ty),
-        Some(si),
-        vec![Operand::IdRef(img), Operand::IdRef(sampler)],
-    ));
-    let lod0 = ctx.const_float(0.0);
-    out.push(Instruction::new(
-        Op::ImageSampleExplicitLod,
-        Some(fetch_v4),
-        Some(color),
-        vec![
-            Operand::IdRef(si),
-            Operand::IdRef(dir),
-            Operand::ImageOperands(spirv::ImageOperands::LOD),
-            Operand::IdRef(lod0),
-        ],
-    ));
-    Ok(())
 }

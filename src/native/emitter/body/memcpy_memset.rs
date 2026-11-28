@@ -61,7 +61,8 @@ impl Emitter {
             // decomposition leave the source layout's inter-member padding alone rather than
             // decline, since `llvm.memcpy` of an aggregate leaves those bytes undefined anyway --
             // the surrounding shader writes the same struct member by member and never writes them.
-            let leave_source_padding = self.unmodeled_pointers.contains(dst_name);
+            let leave_source_padding =
+                self.unmodeled_pointers.contains(dst_name) || dst.device_addr_base.is_some();
             if self.emit_typed_to_raw_memcpy(
                 &dst,
                 dst_align,
@@ -83,7 +84,7 @@ impl Emitter {
         }
 
         if let Some(src) = src_raw {
-            if !self.raw_pointer_word_aligned(&src) {
+            if src.device_addr_base.is_none() && !self.raw_pointer_word_aligned(&src) {
                 return Ok(false);
             }
             if let Some((dst_root, dst_addrspace, dst_base)) =
@@ -116,10 +117,10 @@ impl Emitter {
             if self.emit_raw_to_typed_struct_memcpy(&call.args[0], &src, len, instructions)? {
                 return Ok(true);
             }
-            let dst_align = call.arg_aligns.first().copied().flatten();
+            let src_align = call.arg_aligns.get(1).copied().flatten();
             return self.emit_raw_byte_run_memcpy(
                 &src,
-                dst_align,
+                src_align,
                 &call.args[0],
                 len,
                 false,
@@ -148,6 +149,59 @@ impl Emitter {
         raw_is_destination: bool,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        if raw.device_addr_base.is_some()
+            && (!len.is_multiple_of(4) || !self.raw_pointer_word_aligned(raw))
+        {
+            return staged_emit(instructions, |instructions| {
+                let Some((element, count)) = self.gep_element_run(typed, len)? else {
+                    return Ok(false);
+                };
+                if self.resolve_type(&element)? != LlType::Int(8) || u64::from(count) != len {
+                    return Ok(false);
+                }
+                let byte_ty = self.type_id(&LlType::Int(8))?;
+                for byte in 0..count {
+                    let Some(pointer) =
+                        self.emit_gep_provenance_lane_ptr(typed, &element, byte, instructions)?
+                    else {
+                        return Ok(false);
+                    };
+                    let value = self.fresh();
+                    if raw_is_destination {
+                        instructions.push(Self::inst(
+                            Op::Load,
+                            Some(byte_ty),
+                            Some(value),
+                            vec![Operand::IdRef(pointer)],
+                        ));
+                        self.emit_raw_scalar_store(
+                            &element,
+                            value,
+                            raw,
+                            u64::from(byte),
+                            Some(1),
+                            instructions,
+                        )?;
+                    } else {
+                        self.emit_raw_scalar_load(
+                            value,
+                            &element,
+                            raw,
+                            u64::from(byte),
+                            Some(1),
+                            instructions,
+                        )?;
+                        instructions.push(Self::inst(
+                            Op::Store,
+                            None,
+                            None,
+                            vec![Operand::IdRef(pointer), Operand::IdRef(value)],
+                        ));
+                    }
+                }
+                Ok(true)
+            });
+        }
         if !len.is_multiple_of(4) || !self.raw_pointer_word_aligned(raw) {
             return Ok(false);
         }
@@ -306,6 +360,16 @@ impl Emitter {
                 &mut words,
                 instructions,
             )? {
+                if dst.device_addr_base.is_some() {
+                    return self.emit_typed_value_to_physical_memcpy(
+                        src_value,
+                        &src_pointee,
+                        dst,
+                        0,
+                        len,
+                        instructions,
+                    );
+                }
                 return Ok(false);
             }
             words.sort_by_key(|(offset, _)| *offset);
@@ -327,6 +391,58 @@ impl Emitter {
                 previous = Some(offset);
                 self.emit_raw_word_store_for_access(dst, offset, word, dst_align, instructions)?;
             }
+            Ok(true)
+        })
+    }
+
+    fn emit_typed_value_to_physical_memcpy(
+        &mut self,
+        value: Word,
+        ty: &LlType,
+        dst: &RawBufferOffset,
+        offset: u64,
+        len: u64,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        staged_emit(instructions, |instructions| {
+            if offset >= len {
+                return Ok(true);
+            }
+            let ty = self.resolve_type(ty)?;
+            if let Some(elements) = self.bda_aggregate_elements(&ty)? {
+                for (index, (byte, element)) in elements.into_iter().enumerate() {
+                    let element_ty = self.type_id(&element)?;
+                    let element_value = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::CompositeExtract,
+                        Some(element_ty),
+                        Some(element_value),
+                        vec![Operand::IdRef(value), Operand::LiteralBit32(index as u32)],
+                    ));
+                    if !self.emit_typed_value_to_physical_memcpy(
+                        element_value,
+                        &element,
+                        dst,
+                        offset + byte,
+                        len,
+                        instructions,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            let bytes = self.raw_memory_store_size(&ty)?;
+            if offset + bytes > len {
+                return Ok(false);
+            }
+            self.emit_device_addr_store(
+                &ty,
+                value,
+                &dst.offset_by_bytes(offset),
+                Some(1),
+                instructions,
+            )?;
             Ok(true)
         })
     }
@@ -584,7 +700,9 @@ impl Emitter {
         // an unsupported leaf (e.g. a sub-word field) bails to `Ok(false)` and the caller falls back to
         // the typed memcpy path, so nothing partial may be committed to the real stream.
         let mut scratch = Vec::new();
-        let word_shadow = if len.is_multiple_of(4) {
+        let byte_array =
+            matches!(&dst_pointee, LlType::Array(element, _) if **element == LlType::Int(8));
+        let word_shadow = if len.is_multiple_of(4) && !byte_array {
             let mut words = Vec::new();
             for byte in (0..len).step_by(4) {
                 words.push((byte, self.emit_raw_word_load(src, byte, &mut scratch)?));
@@ -932,6 +1050,9 @@ impl Emitter {
                 return Ok(true);
             }
         }
+        if self.emit_struct_field_gep_zero_memset(&call.args[0], len, instructions)? {
+            return Ok(true);
+        }
         if self.emit_byte_pointer_zero_memset(&call.args[0], len, instructions)? {
             return Ok(true);
         }
@@ -1020,6 +1141,101 @@ impl Emitter {
         Ok(true)
     }
 
+    /// Lower a zero-memset that enters a local struct through a GEP to one of its fields (e.g.
+    /// `%p = getelementptr inbounds %S, ptr %s, i64 0, i32 0` where field 0 happens to be `i8`,
+    /// followed by `llvm.memset(%p, 0, sizeof(%S))`) by clearing the covered byte range `[start, end)`
+    /// directly on the owning struct root via typed access chains and `OpStore null`.
+    ///
+    /// Without this, a leading `i8` field routes into `emit_byte_pointer_zero_memset`, which emits
+    /// illegal scalar-striding `OpInBoundsAccessChain` on `Function`/`Private` storage or shifts the
+    /// struct member index onto a non-`i8` sibling field.
+    fn emit_struct_field_gep_zero_memset(
+        &mut self,
+        dst: &TypedValue,
+        len: u64,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let LlValue::Local(name) = &dst.value else {
+            return Ok(false);
+        };
+        if self.workgroup_padding_byte_pointers.contains_key(name) {
+            return Ok(false);
+        }
+        let Some(pointee) = self.pointer_pointee_for_value(&dst.value)? else {
+            return Ok(false);
+        };
+        let pointee_local = function_storage_local_type(&self.resolve_type(&pointee)?);
+        let (pointee_size, _) = self.raw_type_size_align(&pointee_local)?;
+        if len <= pointee_size {
+            return Ok(false);
+        }
+        let Some(provenance) = self.gep_provenance.get(name).cloned() else {
+            return Ok(false);
+        };
+        if provenance.root_indices.is_some()
+            || provenance.indices.len() < 2
+            || const_index(provenance.indices.first()) != Some(0)
+        {
+            return Ok(false);
+        }
+        let root_is_param = self.param_values.iter().any(|param| {
+            self.values
+                .get(param)
+                .is_some_and(|(id, _)| *id == provenance.root)
+        });
+        if root_is_param {
+            return Ok(false);
+        }
+        let source_ty = self.resolve_type(&provenance.source_ty)?;
+        if !matches!(source_ty, LlType::Struct(_)) {
+            return Ok(false);
+        }
+        let storage_root_ty = function_storage_local_type(&source_ty);
+        let root_matches = self.values.iter().any(|(root_name, (id, _))| {
+            *id == provenance.root
+                && self
+                    .pointer_pointees
+                    .get(root_name)
+                    .and_then(|rp| self.resolve_type(rp).ok())
+                    .is_some_and(|rp| {
+                        types_compatible(&function_storage_local_type(&rp), &storage_root_ty)
+                    })
+        });
+        if !root_matches {
+            return Ok(false);
+        }
+        let raw = self.apply_raw_gep(
+            RawBufferOffset::root(String::new(), provenance.addrspace),
+            &storage_root_ty,
+            &provenance.indices,
+        )?;
+        if raw.unmodelable || !raw.dyn_terms.is_empty() || raw.const_off < 0 {
+            return Ok(false);
+        }
+        let start = raw.const_off as u64;
+        let Some(end) = start.checked_add(len) else {
+            return Ok(false);
+        };
+        let (root_size, _) = self.raw_type_size_align(&storage_root_ty)?;
+        if end > root_size {
+            return Ok(false);
+        }
+        let LlType::Ptr(addrspace) = self.resolve_type(&dst.ty)? else {
+            return Ok(false);
+        };
+        let storage = self.pointer_storage_for(&dst.value, addrspace)?;
+        self.emit_typed_zero_range(
+            provenance.root,
+            storage,
+            &storage_root_ty,
+            0,
+            start,
+            end,
+            &mut Vec::new(),
+            instructions,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_typed_zero_prefix(
         &mut self,
@@ -1031,16 +1247,31 @@ impl Emitter {
         indices: &mut Vec<Word>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        self.emit_typed_zero_range(base, storage, ty, offset, 0, end, indices, instructions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_typed_zero_range(
+        &mut self,
+        base: Word,
+        storage: StorageClass,
+        ty: &LlType,
+        offset: u64,
+        start: u64,
+        end: u64,
+        indices: &mut Vec<Word>,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
         staged_emit(instructions, |instructions| {
             let ty = function_storage_local_type(&self.resolve_type(ty)?);
             let (size, _) = self.raw_type_size_align(&ty)?;
-            if size == 0 || offset >= end {
+            let Some(object_end) = offset.checked_add(size) else {
+                return Ok(false);
+            };
+            if size == 0 || object_end <= start || offset >= end {
                 return Ok(true);
             }
-            if offset
-                .checked_add(size)
-                .is_some_and(|object_end| object_end <= end)
-            {
+            if offset >= start && object_end <= end {
                 let pointer = if indices.is_empty() {
                     base
                 } else {
@@ -1073,7 +1304,7 @@ impl Emitter {
                             self.raw_struct_member(&fields, index as u64)?;
                         let index = self.const_uint(index as u32)?;
                         indices.push(index);
-                        let supported = self.emit_typed_zero_prefix(
+                        let supported = self.emit_typed_zero_range(
                             base,
                             storage,
                             &field,
@@ -1081,6 +1312,7 @@ impl Emitter {
                                 "native emitter: partial memset struct offset overflows u64"
                                     .to_string()
                             })?,
+                            start,
                             end,
                             indices,
                             instructions,
@@ -1106,11 +1338,12 @@ impl Emitter {
                                 "native emitter: partial memset aggregate offset overflows u64"
                                     .to_string()
                             })?;
-                        let supported = self.emit_typed_zero_prefix(
+                        let supported = self.emit_typed_zero_range(
                             base,
                             storage,
                             &elem,
                             element_offset,
+                            start,
                             end,
                             indices,
                             instructions,

@@ -46,6 +46,9 @@ const AIR_OBSERVABLE_WRITE_MARKERS: &[&str] = &[
     "@air.write_texture",
     "@air.write_imageblock_slice_to_texture",
     "@air.atomic_fetch_",
+    "@air.atomic_exchange_explicit_texture_",
+    "@air.atomic_store_explicit_texture_",
+    "@air.atomic_compare_exchange_weak_explicit_texture_",
     "@air.store.device_coherent",
     "@air.store.system_coherent",
     // The `llvm.*` half of the same contract. `llvm.agx3.*.with.emask.global.*` is the AGX masked
@@ -159,7 +162,10 @@ pub(crate) fn module_has_an_observable_effect(module: &Module) -> bool {
     }
     module.all_inst_iter().any(|instruction| {
         let opcode = instruction.class.opcode;
-        if opcode == Op::ImageWrite {
+        if matches!(
+            opcode,
+            Op::ImageWrite | Op::EmitMeshTasksEXT | Op::SetMeshOutputsEXT
+        ) {
             return true;
         }
         if !matches!(opcode, Op::Store | Op::CopyMemory | Op::AtomicStore)

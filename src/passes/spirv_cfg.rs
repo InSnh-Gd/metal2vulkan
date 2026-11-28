@@ -25,6 +25,7 @@ pub(in crate::passes) use crate::spirv_module::block_successors_by_label;
 pub(in crate::passes) struct BlockDominance {
     reachable: Vec<bool>,
     intervals: Vec<Option<(usize, usize)>>,
+    parents: Vec<Option<usize>>,
 }
 
 impl BlockDominance {
@@ -44,10 +45,12 @@ impl BlockDominance {
             })
             .collect::<Vec<_>>();
         let predecessors = crate::dominators::build_predecessors(&successors);
-        let (reachable, intervals, _) = crate::dominators::dominance(&successors, &predecessors);
+        let (reachable, intervals, parents) =
+            crate::dominators::dominance(&successors, &predecessors);
         Self {
             reachable,
             intervals,
+            parents,
         }
     }
 
@@ -58,5 +61,13 @@ impl BlockDominance {
             return false;
         }
         crate::dominators::dominates_interval(&self.intervals, dominator, block)
+    }
+
+    pub(in crate::passes) fn immediate_dominator(&self, block: usize) -> Option<usize> {
+        self.parents
+            .get(block)
+            .copied()
+            .flatten()
+            .filter(|parent| *parent != block)
     }
 }

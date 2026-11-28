@@ -6,7 +6,13 @@ impl LlModule {
     pub(in crate::native) fn parse(ll: &str) -> Result<Self, String> {
         let kern = meta::parse_air_kernel_meta(ll);
         let entry_name = meta::entry_name(ll, "kernel");
-        Self::parse_inner(ll, false, kern.as_ref(), entry_name.as_deref())
+        Self::parse_inner(
+            ll,
+            false,
+            kern.as_ref(),
+            entry_name.as_deref(),
+            &HashSet::new(),
+        )
     }
 
     /// Parse using stage metadata already owned by the translate path. Retry tiers re-emit the same
@@ -17,7 +23,20 @@ impl LlModule {
         kern: Option<&meta::KernMeta>,
         entry_name: Option<&str>,
     ) -> Result<Self, String> {
-        Self::parse_inner(ll, false, kern, entry_name)
+        Self::parse_with_stage_meta_and_direct_buffers(ll, kern, entry_name, &HashSet::new())
+    }
+
+    /// Stage metadata is not a [`meta::KernMeta`]: fragment and vertex entries carry their buffer
+    /// parameters in the stage-specific AIR node instead. `direct_buffers` names those entry
+    /// parameter indices after excluding `air.indirect_buffer` aggregates, whose device handles are
+    /// descriptor tokens rather than byte-addressable roots.
+    pub(in crate::native) fn parse_with_stage_meta_and_direct_buffers(
+        ll: &str,
+        kern: Option<&meta::KernMeta>,
+        entry_name: Option<&str>,
+        direct_buffers: &HashSet<u32>,
+    ) -> Result<Self, String> {
+        Self::parse_inner(ll, false, kern, entry_name, direct_buffers)
     }
 
     /// Parse with the exact primitive-metadata fallback enabled for a validation-gated re-emission.
@@ -27,15 +46,22 @@ impl LlModule {
     pub(in crate::native) fn parse_with_primitive_phi_metadata(ll: &str) -> Result<Self, String> {
         let kern = meta::parse_air_kernel_meta(ll);
         let entry_name = meta::entry_name(ll, "kernel");
-        Self::parse_inner(ll, true, kern.as_ref(), entry_name.as_deref())
+        Self::parse_inner(
+            ll,
+            true,
+            kern.as_ref(),
+            entry_name.as_deref(),
+            &HashSet::new(),
+        )
     }
 
     pub(in crate::native) fn parse_with_primitive_phi_metadata_and_stage_meta(
         ll: &str,
         kern: Option<&meta::KernMeta>,
         entry_name: Option<&str>,
+        direct_buffers: &HashSet<u32>,
     ) -> Result<Self, String> {
-        Self::parse_inner(ll, true, kern, entry_name)
+        Self::parse_inner(ll, true, kern, entry_name, direct_buffers)
     }
 
     pub(in crate::native) fn parse_inner(
@@ -43,6 +69,7 @@ impl LlModule {
         primitive_phi_metadata: bool,
         kern: Option<&meta::KernMeta>,
         entry_name: Option<&str>,
+        direct_buffers: &HashSet<u32>,
     ) -> Result<Self, String> {
         let ray_lowered = crate::native::ray_intersection::lower_callback_free_triangle_queries(ll);
         let ll = ray_lowered.as_deref().unwrap_or(ll);
@@ -125,7 +152,9 @@ impl LlModule {
         let metadata_byte_buffer_params =
             infer_metadata_byte_buffer_params(kern, entry_name, &functions);
         let metadata_data_buffer_params =
-            infer_metadata_data_buffer_params(kern, entry_name, &functions);
+            infer_metadata_data_buffer_params(kern, entry_name, &functions, direct_buffers);
+        let metadata_argument_buffer_params =
+            infer_metadata_argument_buffer_params(kern, entry_name, &functions);
         let metadata_primitive_buffer_pointees =
             infer_metadata_primitive_buffer_pointees(kern, entry_name, &functions);
         let metadata_fc_buffer_locations =
@@ -228,12 +257,17 @@ impl LlModule {
             metadata_pointee_sizes: HashMap::new(),
             metadata_byte_buffer_params,
             metadata_data_buffer_params,
+            metadata_argument_buffer_params,
             metadata_primitive_buffer_pointees,
             metadata_fc_buffer_locations,
             raw_buffer_params: HashSet::new(),
             call_connected_raw_params: HashSet::new(),
             param_connected_raw_params: HashSet::new(),
+            metadata_trusted_ro_bda_params: HashSet::new(),
+            trusted_ro_bda_params: HashSet::new(),
+            trusted_ro_bda_values: HashSet::new(),
         };
+        module.validate_sampler_stores(ll, kern)?;
         module.infer_metadata_buffer_pointees(kern, entry_name);
         module.infer_pointer_pointees();
         if primitive_phi_metadata {
@@ -244,6 +278,7 @@ impl LlModule {
         module.infer_call_connected_raw_buffer_params();
         module.propagate_raw_buffer_params();
         module.propagate_data_buffer_params();
+        module.infer_trusted_ro_bda_params(ll);
         Ok(module)
     }
 }
@@ -289,6 +324,10 @@ entry:
         assert_eq!(
             threaded.metadata_data_buffer_params,
             reparsed.metadata_data_buffer_params
+        );
+        assert_eq!(
+            threaded.metadata_argument_buffer_params,
+            reparsed.metadata_argument_buffer_params
         );
         assert_eq!(
             threaded.metadata_primitive_buffer_pointees,

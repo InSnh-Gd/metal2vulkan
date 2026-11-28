@@ -8,6 +8,10 @@
 
 use std::collections::BTreeMap;
 
+pub(crate) fn is_null_texture_intrinsic(name: &str) -> bool {
+    name.starts_with("air.is_null_texture") || name.starts_with("air.is_null_depth")
+}
+
 /// How the product treats an AIR intrinsic family it recognises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AirIntrinsicDisposition {
@@ -352,26 +356,29 @@ pub(crate) fn air_image_intrinsic(name: &str) -> bool {
             "air.sample_depth",
             "air.sample_compare_depth",
             "air.gather_texture",
+            "air.gather_compare_depth",
             "air.gather_depth",
             "air.read_texture",
             "air.read_depth",
             "air.write_texture",
-            "air.atomic_fetch_max_explicit_texture_",
             "air.write_imageblock_slice_to_texture",
             "air.get_width_texture",
             "air.get_height_texture",
             "air.get_depth_texture",
             "air.get_array_size_texture",
+            "air.get_array_size_depth",
             "air.get_width_depth",
             "air.get_height_depth",
             "air.get_depth_depth",
             "air.get_num_mip_levels_texture",
             "air.get_num_mip_levels_depth",
             "air.get_num_samples_texture",
+            "air.get_num_samples_depth",
             "air.is_null_texture",
+            "air.is_null_depth",
             "air.get_null_texture",
         ],
-    )
+    ) || is_texture_atomic_intrinsic(name)
 }
 
 /// The AIR families that encode into a Metal indirect command buffer.
@@ -381,24 +388,263 @@ pub(crate) fn air_image_intrinsic(name: &str) -> bool {
 /// sequence of SPIR-V instructions can produce from these operands. This is the single definition
 /// of that boundary -- translation refuses on it, and validation reports the tooling requirement
 /// from it.
-pub fn is_command_encoder_helper(name: &str) -> bool {
+pub fn is_texture_atomic_intrinsic(name: &str) -> bool {
+    any_prefix(
+        name,
+        &[
+            "air.atomic_fetch_add_explicit_texture_",
+            "air.atomic_fetch_sub_explicit_texture_",
+            "air.atomic_fetch_min_explicit_texture_",
+            "air.atomic_fetch_max_explicit_texture_",
+            "air.atomic_fetch_and_explicit_texture_",
+            "air.atomic_fetch_or_explicit_texture_",
+            "air.atomic_fetch_xor_explicit_texture_",
+            "air.atomic_exchange_explicit_texture_",
+            "air.atomic_load_explicit_texture_",
+            "air.atomic_store_explicit_texture_",
+            "air.atomic_compare_exchange_weak_explicit_texture_",
+        ],
+    )
+}
+
+pub fn is_float_cas_atomic_intrinsic(name: &str) -> bool {
     matches!(
         name,
-        "air.concurrent_dispatch_threadgroups_compute_command"
-            | "air.concurrent_dispatch_threads_compute_command"
+        "air.atomic.global.min.f32"
+            | "air.atomic.global.min.f.f32"
+            | "air.atomic.global.max.f32"
+            | "air.atomic.global.max.f.f32"
+            | "air.atomic.global.cmpxchg.weak.f32"
+            | "air.atomic.global.cmpxchg.weak.f.f32"
+            | "air.atomic.local.min.f32"
+            | "air.atomic.local.min.f.f32"
+            | "air.atomic.local.max.f32"
+            | "air.atomic.local.max.f.f32"
+            | "air.atomic.local.cmpxchg.weak.f32"
+            | "air.atomic.local.cmpxchg.weak.f.f32"
+    )
+}
+
+pub fn is_buffer_atomic_intrinsic(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("air.atomic.global.")
+        .or_else(|| name.strip_prefix("air.atomic.local."))
+    else {
+        return false;
+    };
+    matches!(
+        rest,
+        "load.i32"
+            | "store.i32"
+            | "xchg.i32"
+            | "cmpxchg.weak.i32"
+            | "add.s.i32"
+            | "add.u.i32"
+            | "sub.s.i32"
+            | "sub.u.i32"
+            | "min.s.i32"
+            | "min.u.i32"
+            | "max.s.i32"
+            | "max.u.i32"
+            | "and.u.i32"
+            | "and.s.i32"
+            | "or.u.i32"
+            | "or.s.i32"
+            | "xor.u.i32"
+            | "xor.s.i32"
+            | "load.i64"
+            | "store.i64"
+            | "xchg.i64"
+            | "cmpxchg.weak.i64"
+            | "add.s.i64"
+            | "add.u.i64"
+            | "sub.s.i64"
+            | "sub.u.i64"
+            | "min.s.i64"
+            | "min.u.i64"
+            | "max.s.i64"
+            | "max.u.i64"
+            | "and.u.i64"
+            | "and.s.i64"
+            | "or.u.i64"
+            | "or.s.i64"
+            | "xor.u.i64"
+            | "xor.s.i64"
+            | "load.f32"
+            | "load.f.f32"
+            | "store.f32"
+            | "store.f.f32"
+            | "xchg.f32"
+            | "xchg.f.f32"
+            | "cmpxchg.weak.f32"
+            | "cmpxchg.weak.f.f32"
+            | "add.f32"
+            | "add.f.f32"
+            | "sub.f32"
+            | "sub.f.f32"
+            | "min.f32"
+            | "min.f.f32"
+            | "max.f32"
+            | "max.f.f32"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterpolateAtMode {
+    Center,
+    Centroid,
+    Sample,
+    Offset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterpolateAtIntrinsic {
+    pub mode: InterpolateAtMode,
+    pub no_perspective: bool,
+}
+
+/// Parse all Apple AIR pull-model interpolation intrinsic naming variants:
+/// - `air.interpolate_{center,centroid,sample,offset}_{no_perspective,perspective}.*`
+/// - `air.interpolate_{center,centroid,sample,offset}.*`
+/// - `air.interpolate_at_{center,centroid,sample,offset}[_{no_perspective,perspective}|.{no_perspective,perspective}].*`
+pub fn parse_interpolate_at_intrinsic(name: &str) -> Option<InterpolateAtIntrinsic> {
+    let rest = name
+        .strip_prefix("air.interpolate_at_")
+        .or_else(|| name.strip_prefix("air.interpolate_"))?;
+    let (mode, tail) = if let Some(t) = rest.strip_prefix("center") {
+        (InterpolateAtMode::Center, t)
+    } else if let Some(t) = rest.strip_prefix("centroid") {
+        (InterpolateAtMode::Centroid, t)
+    } else if let Some(t) = rest.strip_prefix("sample") {
+        (InterpolateAtMode::Sample, t)
+    } else if let Some(t) = rest.strip_prefix("offset") {
+        (InterpolateAtMode::Offset, t)
+    } else {
+        return None;
+    };
+    let (no_perspective, after_persp) = if let Some(t) = tail.strip_prefix("_no_perspective") {
+        (true, t)
+    } else if let Some(t) = tail.strip_prefix("_perspective") {
+        (false, t)
+    } else if let Some(t) = tail.strip_prefix(".no_perspective") {
+        (true, t)
+    } else if let Some(t) = tail.strip_prefix(".perspective") {
+        (false, t)
+    } else {
+        (
+            tail.contains(".no_perspective") || tail.contains("_no_perspective"),
+            tail,
+        )
+    };
+    if after_persp.is_empty() || after_persp.starts_with('.') {
+        Some(InterpolateAtIntrinsic {
+            mode,
+            no_perspective,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn is_interpolate_at_intrinsic(name: &str) -> bool {
+    parse_interpolate_at_intrinsic(name).is_some()
+}
+
+/// The AIR families that encode into a Metal render indirect command buffer.
+pub fn is_render_icb_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "air.reset_render_command"
+            | "air.set_pipeline_state_render_command"
             | "air.draw_primitives_render_command"
-            | "air.set_barrier_compute_command"
-            | "air.set_pipeline_state_compute_command"
-            | "air.set_threadgroup_memory_length_compute_command"
+            | "air.copy_render_command"
     ) || any_typed(
         name,
         &[
-            "air.set_fragment_buffer_render_command",
-            "air.set_kernel_buffer_compute_command",
-            "air.set_object_buffer_render_command",
             "air.set_vertex_buffer_render_command",
+            "air.set_fragment_buffer_render_command",
+            "air.draw_indexed_primitives_render_command",
+            "air.draw_patches_render_command",
+            "air.draw_indexed_patches_render_command",
         ],
     )
+}
+
+/// The AIR families that encode into a Metal compute indirect command buffer.
+pub fn is_compute_icb_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "air.reset_compute_command"
+            | "air.copy_compute_command"
+            | "air.set_pipeline_state_compute_command"
+            | "air.set_barrier_compute_command"
+            | "air.clear_barrier_compute_command"
+            | "air.set_threadgroup_memory_length_compute_command"
+            | "air.set_stage_in_region_compute_command"
+            | "air.concurrent_dispatch_threadgroups_compute_command"
+            | "air.concurrent_dispatch_threads_compute_command"
+    ) || any_typed(
+        name,
+        &[
+            "air.set_kernel_buffer_compute_command",
+            "air.concurrent_dispatch_threadgroups_compute_command",
+            "air.concurrent_dispatch_threads_compute_command",
+            "air.set_stage_in_region_compute_command",
+        ],
+    )
+}
+
+pub fn is_icb_intrinsic(name: &str) -> bool {
+    is_render_icb_intrinsic(name) || is_compute_icb_intrinsic(name)
+}
+
+/// The AIR families emitted by Metal 3 Object (`[[object]]`) and Mesh (`[[mesh]]`) shaders.
+pub fn is_object_mesh_intrinsic(name: &str) -> bool {
+    any_typed(
+        name,
+        &[
+            "air.set_mesh_properties",
+            "air.set_threadgroups_per_grid",
+            "air.set_threadgroups_per_grid_mesh_properties",
+            "air.mesh_grid_properties.set_threadgroups_per_grid",
+            "air.set_mesh_primitive_count",
+            "air.set_primitive_count_mesh",
+            "air.mesh.set_primitive_count",
+            "air.set_mesh_outputs",
+            "air.set_mesh_index",
+            "air.set_index_mesh",
+            "air.set_mesh_primitive_indices",
+            "air.set_mesh_vertex",
+            "air.set_mesh_vertex_position",
+            "air.set_mesh_position",
+            "air.set_position_mesh",
+            "air.set_mesh_vertex_point_size",
+            "air.set_mesh_point_size",
+            "air.set_point_size_mesh",
+            "air.set_mesh_vertex_attribute",
+            "air.set_mesh_vertex_output",
+            "air.set_vertex_data_mesh",
+            "air.set_mesh_primitive",
+            "air.set_mesh_primitive_attribute",
+            "air.set_mesh_primitive_output",
+            "air.set_primitive_data_mesh",
+            "air.set_mesh_primitive_culled",
+            "air.set_mesh_cull_primitive",
+            "air.set_primitive_culled_mesh",
+            "air.set_mesh_render_target_array_index",
+            "air.set_mesh_layer",
+            "air.set_render_target_array_index_mesh",
+            "air.set_mesh_viewport_array_index",
+            "air.set_mesh_viewport_index",
+            "air.set_viewport_array_index_mesh",
+            "air.set_mesh_primitive_id",
+            "air.set_primitive_id_mesh",
+        ],
+    )
+}
+
+pub fn is_command_encoder_helper(name: &str) -> bool {
+    any_typed(name, &["air.set_object_buffer_render_command"])
 }
 
 /// Return the product contract for one complete `air.*` ABI symbol.
@@ -415,11 +661,17 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
         return None;
     }
 
-    if name.starts_with("air.intersect.") {
+    if name == "air.intersect" || name.starts_with("air.intersect.") {
         return Some(LoweredOrStaticLinkage);
     }
 
-    if name == "air.get_descriptor_size_tensor" {
+    if matches!(
+        name,
+        "air.get_descriptor_size_tensor"
+            | "air.is_null_instance_acceleration_structure"
+            | "air.is_null_primitive_acceleration_structure"
+            | "air.is_null_intersection_function_table"
+    ) {
         return Some(Lowered);
     }
 
@@ -443,6 +695,10 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
             | "air.slice_private_tensor_private_tensor.s.i32"
     ) {
         return Some(StaticLinkage);
+    }
+
+    if is_buffer_atomic_intrinsic(name) || is_object_mesh_intrinsic(name) {
+        return Some(Lowered);
     }
 
     if matches!(
@@ -485,6 +741,7 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
             | "air.simd_any"
             | "air.simd_all"
             | "air.simd_ballot.i64"
+            | "air.simd_active_threads_mask.i64"
             | "air.quad_all"
             | "air.quad_any"
             | "air.quad_active_threads_mask"
@@ -504,6 +761,7 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
     }
 
     if air_image_intrinsic(name)
+        || is_interpolate_at_intrinsic(name)
         || any_prefix(
             name,
             &[
@@ -542,6 +800,9 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
     // Indirect-command-buffer encoding. Recognised, and refused: see
     // [`is_command_encoder_helper`]. Do not admit the broad `_command` suffix -- a new sibling must
     // remain visible until this contract and its handling are decided together.
+    if is_icb_intrinsic(name) {
+        return Some(Lowered);
+    }
     if is_command_encoder_helper(name) {
         return Some(NoVulkanEquivalent);
     }
@@ -588,6 +849,7 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
             "air.simd_shuffle",
             "air.simd_shuffle_down",
             "air.simd_shuffle_rotate_down",
+            "air.simd_shuffle_rotate_up",
             "air.simd_shuffle_and_fill_down",
             "air.simd_shuffle_and_fill_up",
             "air.simd_shuffle_up",
@@ -599,6 +861,7 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
             "air.quad_max",
             "air.quad_shuffle_xor",
             "air.quad_shuffle_rotate_down",
+            "air.quad_shuffle_rotate_up",
             "air.quad_shuffle_up",
             "air.quad_shuffle_down",
             "air.simd_prefix_exclusive_sum",
@@ -715,6 +978,10 @@ mod tests {
         assert_eq!(air_intrinsic_disposition("air.future_command"), None);
         assert_eq!(
             air_intrinsic_disposition("air.set_kernel_buffer_compute_command.p1i8"),
+            Some(AirIntrinsicDisposition::Lowered)
+        );
+        assert_eq!(
+            air_intrinsic_disposition("air.set_object_buffer_render_command.p1i8"),
             Some(AirIntrinsicDisposition::NoVulkanEquivalent)
         );
     }
@@ -723,6 +990,8 @@ mod tests {
     fn image_handle_families_are_classified_by_the_shared_abi_predicate() {
         assert!(air_image_intrinsic("air.write_texture_2d.i16.v4f32"));
         assert!(air_image_intrinsic("air.sample_compare_depth_2d.f32"));
+        assert!(air_image_intrinsic("air.gather_compare_depth_2d.f32"));
+        assert!(air_image_intrinsic("air.is_null_depth_2d_ms"));
         assert!(air_image_intrinsic(
             "air.calculate_unclamped_lod_texture_2d"
         ));

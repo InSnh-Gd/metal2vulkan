@@ -58,7 +58,7 @@ impl Emitter {
             ));
         }
         let result = self.result_id(name, &result_ty)?;
-        self.emit_device_addr_load(result, &result_ty, &raw, instructions)?;
+        self.emit_device_addr_load(result, &result_ty, &raw, None, instructions)?;
         Ok(true)
     }
 
@@ -610,12 +610,51 @@ impl Emitter {
                     ));
                 }
             }
+            self.refuse_undelivered_raw_cursor(&call.callee, &param_name, &param_ty, &arg)?;
             ids.push(self.value_id_in(&arg.value, &arg.ty, instructions)?);
         }
         for value in &nullness_args {
             ids.push(self.pointer_call_arg_nullness_id(value)?);
         }
         Ok(ids)
+    }
+
+    /// The last gate before a pointer argument is passed as its ordinary SSA value. A
+    /// descriptor-backed (`device`/`constant`) pointer that carries a non-zero constant or a dynamic
+    /// byte cursor has, as its ordinary value, only the bare buffer root or a placeholder: the cursor
+    /// lives in `raw_offsets`, which is emitter state. If the callee reads or writes through the
+    /// parameter, handing that value over addresses the wrong bytes without any diagnostic, so
+    /// refuse. The AIR-text retry inlines the recorded call site, which removes the boundary.
+    fn refuse_undelivered_raw_cursor(
+        &mut self,
+        callee: &str,
+        param_name: &str,
+        param_ty: &LlType,
+        arg: &TypedValue,
+    ) -> Result<(), String> {
+        let (LlValue::Local(arg_name), LlType::Ptr(param_addrspace @ (1 | 2))) =
+            (&arg.value, self.resolve_type(param_ty)?)
+        else {
+            return Ok(());
+        };
+        let Some(raw) = self.raw_offsets.get(arg_name) else {
+            return Ok(());
+        };
+        let carries_cursor = raw.const_off != 0 || !raw.dyn_terms.is_empty();
+        let undelivered_bda = raw.device_addr_base.is_some();
+        if (!carries_cursor && !undelivered_bda)
+            || raw.unmodelable
+            || raw.addrspace != param_addrspace
+            || !self.ir.param_is_dereferenced(callee, param_name)
+        {
+            return Ok(());
+        }
+        self.cursor_call_sites
+            .insert((callee.to_string(), arg_name.clone()));
+        Err(format!(
+            "native emitter: helper @{callee} parameter {param_name} is passed a descriptor-backed \
+             or BDA pointer that cannot cross the call; the callee would address the wrong memory"
+        ))
     }
 
     fn data_buffer_array_call_arg_id(
@@ -634,6 +673,11 @@ impl Emitter {
                 .contains(&(callee.to_string(), param_name.to_string()))
         {
             return Ok(None);
+        }
+        if matches!(&arg.value, LlValue::Zero | LlValue::Undef)
+            && !self.ir.entry_functions.contains(callee)
+        {
+            return self.const_int(64, 0).map(Some);
         }
         let LlValue::Local(arg_name) = &arg.value else {
             return Ok(None);
@@ -835,8 +879,16 @@ impl Emitter {
         // matters here: the SAME helper is routinely called with several members of one struct,
         // and only one cursor per parameter can be recorded. Admit only the shape where a second,
         // conflicting cursor cannot exist.
-        if param_addrspace == 2 && !self.constant_call_cursor_cannot_conflict(callee, param_index) {
-            return Ok(None);
+        if matches!(&arg.value, LlValue::Zero | LlValue::Undef)
+            && self.bda_device_pointers
+            && (param_addrspace == 1
+                || (param_addrspace == 2
+                    && self
+                        .large_buffer_roots
+                        .contains(&(callee.to_string(), param_name.to_string()))))
+            && !self.ir.entry_functions.contains(callee)
+        {
+            return self.const_int(64, 0).map(Some);
         }
         let LlValue::Local(arg_name) = &arg.value else {
             return Ok(None);
@@ -844,7 +896,26 @@ impl Emitter {
         let Some(raw) = self.raw_offsets.get(arg_name).cloned() else {
             return Ok(None);
         };
-        if self.bda_device_pointers && raw.addrspace == 1 && !raw.unmodelable {
+        if self.bda_device_pointers
+            && (raw.addrspace == 1
+                || (raw.addrspace == 2
+                    && self
+                        .large_buffer_roots
+                        .contains(&(callee.to_string(), param_name.to_string()))))
+            && !raw.unmodelable
+        {
+            if raw.table_bounds.is_some() {
+                // A physical address is not a table row: crossing the function boundary would
+                // preserve the pointer value while dropping the row's length and access checks.
+                // Inline this call site so the checked root and all GEPs derived from it stay in
+                // the caller, where the emitter can still attach the v2 bounds to each access.
+                self.cursor_call_sites
+                    .insert((callee.to_string(), arg_name.clone()));
+                return Err(format!(
+                    "native emitter: helper @{callee} parameter {param_name} is passed a checked \
+                     large-buffer pointer whose table bounds cannot cross the call"
+                ));
+            }
             let mut address_raw = raw.clone();
             if address_raw.device_addr_base.is_none() {
                 let Some(base) = self.bda_direct_addresses.get(&raw.root).copied() else {
@@ -855,6 +926,9 @@ impl Emitter {
             return self
                 .materialize_device_address(&address_raw, instructions)
                 .map(Some);
+        }
+        if param_addrspace == 2 && !self.constant_call_cursor_cannot_conflict(callee, param_index) {
+            return Ok(None);
         }
         if !matches!(raw.addrspace, 1 | 2)
             || !raw.dyn_terms.is_empty()
@@ -877,6 +951,20 @@ impl Emitter {
                 ));
             }
         } else {
+            if raw.const_off != 0 && self.started_functions.contains(callee) {
+                // The callee body was already lowered with a zero cursor (it precedes this caller
+                // in emission order). Passing the bare root would silently drop the offset, so
+                // refuse; the AIR-text retry inlines exactly this call.
+                if let LlValue::Local(arg_name) = &arg.value {
+                    self.cursor_call_sites
+                        .insert((callee.to_string(), arg_name.clone()));
+                }
+                return Err(format!(
+                    "native emitter: helper @{callee} parameter {param_name} is passed a byte \
+                     cursor of {} but the helper was already emitted without it",
+                    raw.const_off
+                ));
+            }
             let mut parameter_raw = raw;
             parameter_raw.root = param_name.to_string();
             self.raw_call_param_offsets.insert(key, parameter_raw);

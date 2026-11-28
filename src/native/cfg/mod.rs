@@ -34,11 +34,11 @@ pub(super) use structured_emit::{
 };
 
 pub(super) use blocks::{
-    funnel_shared_branch_dispatches, implicit_entry_block_name, index_branch_merges_by_header,
-    infer_bounded_branch_merges_by_header, infer_branch_merges, infer_direct_branch_merges,
-    infer_loop_merges, infer_switch_merges, infer_switch_merges_bounded,
-    lower_unstructured_switches, refunnel_one_deep_shared_arm, split_source_body_blocks,
-    switch_default_is_inferred_merge,
+    funnel_shared_branch_dispatches, has_unmerged_switch, implicit_entry_block_name,
+    index_branch_merges_by_header, infer_bounded_branch_merges_by_header, infer_branch_merges,
+    infer_direct_branch_merges, infer_loop_merges, infer_switch_merges,
+    infer_switch_merges_bounded, lower_unmerged_switches, lower_unstructured_switches,
+    refunnel_one_deep_shared_arm, split_source_body_blocks, switch_default_is_inferred_merge,
 };
 #[cfg(test)]
 pub(super) use blocks::{infer_direct_switch_merges, split_body_blocks};

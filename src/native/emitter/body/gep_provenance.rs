@@ -132,7 +132,13 @@ impl Emitter {
                 let pointee = gep_pointee(&parsed_source_ty, &gep.indices)?;
                 self.pointer_pointees
                     .insert(name.to_string(), pointee.clone());
-                if !self.pointer_phi_values.is_empty() {
+                if raw.device_addr_base.is_some() {
+                    if !self.pointer_phi_values.is_empty() {
+                        let is_null = self.const_bool(false)?;
+                        self.record_pointer_nullness(name.to_string(), is_null);
+                    }
+                    self.materialize_reserved_bda_address(name, &raw, instructions)?;
+                } else if !self.pointer_phi_values.is_empty() {
                     let is_null = self.const_bool(false)?;
                     self.record_pointer_nullness(name.to_string(), is_null);
                     self.materialize_raw_byte_index(name, &raw, true, instructions)?;
@@ -144,9 +150,6 @@ impl Emitter {
                     if self.raw_pointer_word_aligned(&raw) {
                         self.materialize_reserved_raw_word_index(name, &raw, instructions)?;
                     }
-                }
-                if raw.device_addr_base.is_some() {
-                    self.materialize_reserved_bda_address(name, &raw, instructions)?;
                 }
                 self.raw_offsets.insert(name.to_string(), raw);
                 if !matches!(pointee, LlType::Ptr(_)) {

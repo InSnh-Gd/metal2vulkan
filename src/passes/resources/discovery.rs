@@ -518,26 +518,35 @@ pub(in crate::passes) fn texture_dims(
             let Some(name) = names.get(callee) else {
                 continue;
             };
-            if name.starts_with("air.sample_") || name.starts_with("air.gather_") {
+            if name.starts_with("air.sample_")
+                || name.starts_with("air.gather_")
+                || name.starts_with("air.calculate_clamped_lod_texture")
+                || name.starts_with("air.calculate_unclamped_lod_texture")
+            {
                 if let Some(Operand::IdRef(tex)) = inst.operands.get(1) {
                     direction_sampled.insert(*tex);
                 }
             }
             if !(name.starts_with("air.sample_texture")
                 || name.starts_with("air.sample_depth")
+                || name.starts_with("air.sample_compare_depth")
+                || name.starts_with("air.calculate_clamped_lod_texture")
+                || name.starts_with("air.calculate_unclamped_lod_texture")
                 || name.starts_with("air.read_texture")
                 || name.starts_with("air.read_depth")
-                || name.starts_with("air.is_null_texture")
+                || crate::air_intrinsics::is_null_texture_intrinsic(name)
                 || name.starts_with("air.get_width_texture")
                 || name.starts_with("air.get_height_texture")
                 || name.starts_with("air.get_depth_texture")
                 || name.starts_with("air.get_array_size_texture")
+                || name.starts_with("air.get_array_size_depth")
                 || name.starts_with("air.get_width_depth")
                 || name.starts_with("air.get_height_depth")
                 || name.starts_with("air.get_depth_depth")
                 || name.starts_with("air.get_num_mip_levels_texture")
                 || name.starts_with("air.get_num_mip_levels_depth")
-                || name.starts_with("air.get_num_samples_texture"))
+                || name.starts_with("air.get_num_samples_texture")
+                || name.starts_with("air.get_num_samples_depth"))
             {
                 continue;
             }
@@ -547,7 +556,7 @@ pub(in crate::passes) fn texture_dims(
             };
             if ((name.starts_with("air.read_texture") || name.starts_with("air.read_depth"))
                 || is_size_query(name)
-                || name.starts_with("air.is_null_texture"))
+                || crate::air_intrinsics::is_null_texture_intrinsic(name))
                 && write_textures.contains(tex)
             {
                 continue;
@@ -561,11 +570,15 @@ pub(in crate::passes) fn texture_dims(
                     .get(tex)
                     .map(|shape| shape.multisampled)
                     .unwrap_or(false);
+            let depth = type_hints.get(tex).is_some_and(|shape| shape.depth)
+                || texture_intrinsic_uses_depth_image(name);
             let shape = ImageShape {
                 dim,
                 arrayed,
+                depth,
                 comp,
                 multisampled,
+                access: ImageAccess::Sampled,
             };
             // Let a suffix-derived integer use refine a provisional Float classification from an
             // earlier ambiguous query. Valid Metal does not mix float and integer texel views for the
@@ -576,6 +589,7 @@ pub(in crate::passes) fn texture_dims(
                         e.comp = comp;
                     }
                     e.multisampled |= multisampled;
+                    e.depth |= depth;
                 })
                 .or_insert(shape);
         }
@@ -585,9 +599,9 @@ pub(in crate::passes) fn texture_dims(
     // image instead: a cube IS a 6-layer 2D array, and the AIR read/write arg shape already passes
     // the face index in the array-layer slot, so the ordinary arrayed fetch path applies verbatim.
     // A cube that is ever direction-sampled keeps `Dim Cube` (sampling needs the cube view; if such
-    // a texture is ALSO texel-read the fetch still fails validation — a real remaining gap rather
-    // than a silently wrong emit). Cube ARRAYS are left untouched: their reads carry both face and
-    // element and need a fused layer computation this re-type alone would silently drop.
+    // a texture is ALSO texel-read, read lowering reconstructs a texel-center direction at the named
+    // mip). Cube ARRAYS keep their shape: read lowering preserves both face and slice when building
+    // the direction/layer coordinate; retyping here alone would silently drop one of them.
     for (tex, entry) in out.iter_mut() {
         if entry.dim == Dim::DimCube && !entry.arrayed && !direction_sampled.contains(tex) {
             entry.dim = Dim::Dim2D;
@@ -670,7 +684,10 @@ pub(in crate::passes) fn sampled_binding_required_operands(
         let Some(Operand::IdRef(texture)) = instruction.operands.get(1) else {
             continue;
         };
-        if name.starts_with("air.sample_texture") || name.starts_with("air.sample_depth") {
+        if name.starts_with("air.sample_texture")
+            || name.starts_with("air.sample_depth")
+            || name.starts_with("air.sample_compare_depth")
+        {
             required.insert(*texture);
         }
     }
@@ -682,12 +699,14 @@ fn is_size_query(name: &str) -> bool {
         || name.starts_with("air.get_height_texture")
         || name.starts_with("air.get_depth_texture")
         || name.starts_with("air.get_array_size_texture")
+        || name.starts_with("air.get_array_size_depth")
         || name.starts_with("air.get_width_depth")
         || name.starts_with("air.get_height_depth")
         || name.starts_with("air.get_depth_depth")
         || name.starts_with("air.get_num_mip_levels_texture")
         || name.starts_with("air.get_num_mip_levels_depth")
         || name.starts_with("air.get_num_samples_texture")
+        || name.starts_with("air.get_num_samples_depth")
 }
 
 /// Map each WRITE-texture PARAMETER id -> (Dim, arrayed, ImageFormat, ImageComp) by scanning the
@@ -713,18 +732,26 @@ pub(in crate::passes) fn write_texture_dims(
             let Some(name) = names.get(callee) else {
                 continue;
             };
-            if !is_write_texture_name(name)
-                && !name.starts_with("air.atomic_fetch_max_explicit_texture_")
-            {
+            let is_tex_atomic = crate::air_intrinsics::is_texture_atomic_intrinsic(name);
+            if !is_write_texture_name(name) && !is_tex_atomic {
                 continue;
             }
             let Some(Operand::IdRef(tex)) = inst.operands.get(1) else {
                 continue;
             };
             let (dim, arrayed) = sample_dim(name);
-            let (fmt, comp) = if name.starts_with("air.atomic_fetch_max_explicit_texture_")
-                && name.contains(".u.")
+            let (fmt, comp) = if is_tex_atomic && (name.contains(".v4i64") || name.ends_with(".i64"))
             {
+                if name.contains(".s.") {
+                    (ImageFormat::R64i, ImageComp::Sint)
+                } else {
+                    (ImageFormat::R64ui, ImageComp::Uint)
+                }
+            } else if is_tex_atomic && name.contains(".s.") {
+                (ImageFormat::R32i, ImageComp::Sint)
+            } else if is_tex_atomic && name.contains(".u.") {
+                (ImageFormat::R32ui, ImageComp::Uint)
+            } else if is_tex_atomic {
                 (ImageFormat::R32ui, ImageComp::Uint)
             } else if name.contains(".u.") && name.contains(".v4i16") {
                 (ImageFormat::Rgba16ui, ImageComp::Uint)
@@ -739,7 +766,7 @@ pub(in crate::passes) fn write_texture_dims(
             } else {
                 (ImageFormat::Rgba32f, ImageComp::Float)
             };
-            if name.starts_with("air.atomic_fetch_max_explicit_texture_") {
+            if is_tex_atomic {
                 out.insert(*tex, (dim, arrayed, fmt, comp));
             } else {
                 out.entry(*tex).or_insert((dim, arrayed, fmt, comp));
@@ -773,7 +800,9 @@ pub(in crate::passes) fn texture_storage_hints(
             let name = match stage {
                 Stage::Fragment => frag.and_then(|m| m.texture_type_name(idx)),
                 Stage::Vertex => vert.and_then(|m| m.texture_type_name(idx)),
-                Stage::Kernel => kern.and_then(|m| m.texture_type_name(idx)),
+                Stage::Kernel | Stage::Object | Stage::Mesh => {
+                    kern.and_then(|m| m.texture_type_name(idx))
+                }
             }?;
             texture_arg_storage(name).map(|shape| (*pid, shape))
         })
@@ -788,11 +817,38 @@ fn texture_comp(name: &str) -> Option<ImageComp> {
         Some(ImageComp::Uint)
     } else if name.contains(".s.") {
         Some(ImageComp::Sint)
-    } else if is_size_query(name) || name.starts_with("air.is_null_texture") {
+    } else if is_size_query(name)
+        || crate::air_intrinsics::is_null_texture_intrinsic(name)
+        || name.starts_with("air.calculate_clamped_lod_texture")
+        || name.starts_with("air.calculate_unclamped_lod_texture")
+    {
         None
     } else {
         Some(ImageComp::Float)
     }
+}
+
+/// Whether an AIR texture intrinsic operates on a Metal depth texture rather than a color texture.
+/// `air.get_depth_texture_*` is deliberately absent: that query returns the Z size of a color 3D
+/// texture, not a texel from a depth image.
+pub(super) fn texture_intrinsic_uses_depth_image(name: &str) -> bool {
+    [
+        "air.sample_depth",
+        "air.sample_compare_depth",
+        "air.gather_depth",
+        "air.gather_compare_depth",
+        "air.read_depth",
+        "air.write_depth",
+        "air.get_width_depth",
+        "air.get_height_depth",
+        "air.get_depth_depth",
+        "air.get_num_mip_levels_depth",
+        "air.get_num_samples_depth",
+        "air.get_array_size_depth",
+        "air.is_null_depth",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 pub(in crate::passes) fn texture_arg_shape(name: &str) -> ImageShape {
@@ -800,8 +856,10 @@ pub(in crate::passes) fn texture_arg_shape(name: &str) -> ImageShape {
     ImageShape {
         dim: shape.dimension.to_spirv_dim(),
         arrayed: shape.arrayed,
+        depth: shape.depth,
         comp: shape.component.to_image_comp(),
         multisampled: shape.multisampled,
+        access: ImageAccess::Sampled,
     }
 }
 

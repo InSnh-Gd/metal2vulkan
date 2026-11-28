@@ -101,6 +101,16 @@ fn decorate_unwritten_storage_buffers(module: &mut Module) {
         if !unwritten.contains(&key) {
             continue;
         }
+        if module.annotations.iter().any(|inst| {
+            inst.class.opcode == Op::Decorate
+                && inst.operands
+                    == [
+                        Operand::IdRef(id),
+                        Operand::Decoration(Decoration::NonWritable),
+                    ]
+        }) {
+            continue;
+        }
         module.annotations.push(Instruction::new(
             Op::Decorate,
             None,

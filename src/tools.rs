@@ -3,7 +3,7 @@
 //! translator.
 
 use crate::native;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -259,8 +259,9 @@ pub(crate) fn emit_vulkan_spirv_with_sidecar(
     kern: Option<&crate::meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
-    native::emit_vulkan_spirv_with_sidecar(san_ll, kern, entry_name, buffer_layouts)
+    native::emit_vulkan_spirv_with_sidecar(san_ll, kern, entry_name, buffer_layouts, direct_buffers)
 }
 
 pub(crate) fn emit_vulkan_spirv_with_outcome(
@@ -269,8 +270,9 @@ pub(crate) fn emit_vulkan_spirv_with_outcome(
     kern: Option<&crate::meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, crate::emit_sidecar::EmissionFailure> {
-    native::emit_vulkan_spirv_with_outcome(san_ll, kern, entry_name, buffer_layouts)
+    native::emit_vulkan_spirv_with_outcome(san_ll, kern, entry_name, buffer_layouts, direct_buffers)
 }
 
 /// Like [`emit_vulkan_spirv`], but models every device/constant buffer param raw. Used by the R4
@@ -285,6 +287,7 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
     kern: Option<&crate::meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
     known_ordinary_plan_rejections: &std::collections::HashSet<String>,
     known_ownership_plan_rejections: &std::collections::HashSet<String>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
@@ -293,6 +296,7 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
         kern,
         entry_name,
         buffer_layouts,
+        direct_buffers,
         known_ordinary_plan_rejections,
         known_ownership_plan_rejections,
     )
@@ -314,6 +318,7 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_workgroup_sidecar(
     kern: Option<&crate::meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
     known_ordinary_plan_rejections: &std::collections::HashSet<String>,
     known_ownership_plan_rejections: &std::collections::HashSet<String>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
@@ -322,6 +327,7 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_workgroup_sidecar(
         kern,
         entry_name,
         buffer_layouts,
+        direct_buffers,
         known_ordinary_plan_rejections,
         known_ownership_plan_rejections,
     )
@@ -342,12 +348,14 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_relooper_feed_with_sidecar(
     kern: Option<&crate::meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     native::emit_vulkan_spirv_all_buffers_raw_relooper_feed_with_sidecar(
         san_ll,
         kern,
         entry_name,
         buffer_layouts,
+        direct_buffers,
     )
 }
 
@@ -365,6 +373,7 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_bda_with_sidecar(
     kern: Option<&crate::meta::KernMeta>,
     entry_name: Option<&str>,
     buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
+    direct_buffers: &HashSet<u32>,
     known_ordinary_plan_rejections: &std::collections::HashSet<String>,
     known_ownership_plan_rejections: &std::collections::HashSet<String>,
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
@@ -373,6 +382,7 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_bda_with_sidecar(
         kern,
         entry_name,
         buffer_layouts,
+        direct_buffers,
         known_ordinary_plan_rejections,
         known_ownership_plan_rejections,
     )
