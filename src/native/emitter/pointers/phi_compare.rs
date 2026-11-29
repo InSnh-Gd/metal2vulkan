@@ -650,7 +650,12 @@ impl Emitter {
                 ))
             }
         };
-        if matches!((&lhs.value, &rhs.value), (LlValue::Zero, LlValue::Zero)) {
+        let identical = match (&lhs.value, &rhs.value) {
+            (LlValue::Zero, LlValue::Zero) => true,
+            (LlValue::Local(left), LlValue::Local(right)) => left == right,
+            _ => false,
+        };
+        if identical {
             let value = self.const_bool(is_equal)?;
             let result_ty = LlType::Bool;
             let result_type = self.type_id(&result_ty)?;

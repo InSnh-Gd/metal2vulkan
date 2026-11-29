@@ -5568,7 +5568,7 @@ entry:
         1,
         "the helper body is typed-inlined before emission"
     );
-    assert!(asm.contains("OpConstantFalse"), "{asm}");
+    assert!(asm.contains("OpConstantTrue"), "{asm}");
     let definitions = module
         .all_inst_iter()
         .filter_map(|instruction| instruction.result_id)
@@ -6302,7 +6302,10 @@ declare void @air.wg.barrier(i32, i32)
     assert!(asm.contains("OpAtomicStore"), "{asm}");
     assert!(asm.contains("OpAtomicLoad"), "{asm}");
     assert!(asm.contains("OpAtomicIAdd"), "{asm}");
-    assert!(asm.contains("OpAtomicFAddEXT") || asm.contains("OpAtomicCompareExchange"), "{asm}");
+    assert!(
+        asm.contains("OpAtomicFAddEXT") || asm.contains("OpAtomicCompareExchange"),
+        "{asm}"
+    );
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -6622,7 +6625,7 @@ declare i32 @air.atomic.global.cmpxchg.weak.i32(ptr addrspace(1), ptr, i32, i32,
 }
 
 #[test]
-fn native_device_atomic_f32_add_lowers_to_ext_atomic_float() {
+fn native_device_atomic_f32_add_to_raw_aggregate_uses_cas() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 
@@ -6652,12 +6655,9 @@ declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(
-        asm.contains("OpExtension \"SPV_EXT_shader_atomic_float_add\""),
-        "{asm}"
-    );
-    assert!(asm.contains("OpCapability AtomicFloat32AddEXT"), "{asm}");
-    assert!(asm.contains("OpAtomicFAddEXT"), "{asm}");
+    assert!(asm.contains("OpAtomicCompareExchange"), "{asm}");
+    assert!(asm.contains("OpFAdd"), "{asm}");
+    assert!(!asm.contains("OpCapability AtomicFloat32AddEXT"), "{asm}");
     assert_no_pointer_bitcasts(&spv);
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -6669,7 +6669,7 @@ declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
 }
 
 #[test]
-fn native_device_atomic_f32_sub_lowers_to_negated_ext_atomic_float_add() {
+fn native_device_atomic_f32_sub_from_raw_aggregate_uses_cas() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 
@@ -6699,14 +6699,9 @@ declare float @air.atomic.global.sub.f32(ptr addrspace(1), float, i32, i32, i1)
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    // Atomic float subtract lowers to an atomic float add of the negated operand.
-    assert!(
-        asm.contains("OpExtension \"SPV_EXT_shader_atomic_float_add\""),
-        "{asm}"
-    );
-    assert!(asm.contains("OpCapability AtomicFloat32AddEXT"), "{asm}");
-    assert!(asm.contains("OpFNegate"), "{asm}");
-    assert!(asm.contains("OpAtomicFAddEXT"), "{asm}");
+    assert!(asm.contains("OpAtomicCompareExchange"), "{asm}");
+    assert!(asm.contains("OpFSub"), "{asm}");
+    assert!(!asm.contains("OpCapability AtomicFloat32AddEXT"), "{asm}");
     assert_no_pointer_bitcasts(&spv);
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -14481,9 +14476,10 @@ declare { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1), ptr ad
         .unwrap_or_else(|e| panic!("{label} sample path should translate cleanly: {e}"));
         let module = load_bytes(&spv).expect("valid SPIR-V bytes");
         assert!(!module.functions.is_empty(), "{label}: missing function");
-        let has_texture_binding = reflection.bindings.iter().any(|b| {
-            b.kind == crate::reflect::ResourceKind::Texture && b.metal_index == 0
-        });
+        let has_texture_binding = reflection
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::reflect::ResourceKind::Texture && b.metal_index == 0);
         assert!(
             has_texture_binding,
             "{label}: expected texture(0) in reflection bindings: {:?}",
@@ -14531,7 +14527,10 @@ declare void @air.atomic.global.store.f32(ptr addrspace(1), float, i32, i32, i1)
     )
     .expect("native atomic<float> should translate");
     let asm_native = disassemble(&spv_native).expect("disassemble native f32");
-    assert!(asm_native.contains("OpCapability AtomicFloat32AddEXT"), "{asm_native}");
+    assert!(
+        asm_native.contains("OpCapability AtomicFloat32AddEXT"),
+        "{asm_native}"
+    );
     assert!(
         asm_native.contains("OpExtension \"SPV_EXT_shader_atomic_float_add\""),
         "{asm_native}"
