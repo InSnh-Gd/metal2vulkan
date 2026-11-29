@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-const SOURCE: &[u8] = include_bytes!("../../tests/fixtures/fragment_sampler_helper.ll");
+const SOURCE: &[u8] = include_bytes!("../../tests/support/fragment_sampler_helper.ll");
 
 #[test]
 fn token_only_sampling_helpers_do_not_require_a_buffer_address_table() {

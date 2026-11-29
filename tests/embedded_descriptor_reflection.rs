@@ -102,7 +102,7 @@ fn embedded_descriptor_reflection_tracks_the_finished_module_and_keeps_layout() 
 
 #[test]
 fn scalar_descriptor_loads_that_survive_keep_their_binding() {
-    let (spv, reflection) = translate(include_str!("fixtures/argument_buffer_sampler.ll"));
+    let (spv, reflection) = translate(include_str!("support/argument_buffer_sampler.ll"));
     let assembly = metal2vulkan::disassemble(&spv).unwrap();
     for kind in [
         ResourceKind::EmbeddedArgBufferTexture,

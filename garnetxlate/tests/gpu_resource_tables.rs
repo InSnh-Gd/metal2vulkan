@@ -473,7 +473,8 @@ fn gpu_sampler_usage_keeps_normal_and_comparison_only_tables_truthful() {
         ("comparison-only", COMPARISON_SAMPLE, true),
     ] {
         let source = sampler_usage_source(operations);
-        let (spv, metadata) = garnetxlate::translate_text_gpu_arguments(&source, [8, 1, 1]).unwrap();
+        let (spv, metadata) =
+            garnetxlate::translate_text_gpu_arguments(&source, [8, 1, 1]).unwrap();
         let metadata: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
         assert_eq!(
             metadata["argument_resource_tables"]["comparison_sampler"], comparison,
@@ -604,9 +605,11 @@ fn sampler_coordinate_contract_rejects_malformed_metadata() {
     let mut wrong_version = current_table;
     wrong_version["argument_resource_tables"]["version"] = serde_json::json!(9);
     wrong_version["argument_resource_tables"]["null_shapes"] = serde_json::json!([]);
-    let error =
-        garnetxlate::lower_gpu_arguments(&current_spv, &serde_json::to_vec(&wrong_version).unwrap())
-            .unwrap_err();
+    let error = garnetxlate::lower_gpu_arguments(
+        &current_spv,
+        &serde_json::to_vec(&wrong_version).unwrap(),
+    )
+    .unwrap_err();
     assert!(error.contains("table metadata disagrees"), "{error}");
 }
 
@@ -1070,7 +1073,8 @@ fn integer_air_gathers_preserve_component_types_through_dynamic_argument_arrays(
             .join("\n")
             .replace("texture2d<float, sample>", &format!("texture2d<{component}, sample>"));
         let source = format!("{source}\ndeclare {{ <4 x i32>, i8 }} @air.gather_texture_2d.{suffix}.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i32, i32)\n");
-        let (spv, metadata) = garnetxlate::translate_text_gpu_arguments(&source, [8, 1, 1]).unwrap();
+        let (spv, metadata) =
+            garnetxlate::translate_text_gpu_arguments(&source, [8, 1, 1]).unwrap();
         let metadata: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
         assert_eq!(
             metadata["argument_resource_tables"]["null_shapes"],
@@ -1142,7 +1146,11 @@ fn null_fetch_guards_preserve_constant_image_operands() {
     std::fs::create_dir_all(&directory).unwrap();
     let source = directory.join("fetch.spvasm");
     let path = directory.join("fetch.spv");
-    std::fs::write(&source, include_str!("fixtures/argument_null_fetch.spvasm")).unwrap();
+    std::fs::write(
+        &source,
+        include_str!("../../tests/support/argument_null_fetch.spvasm"),
+    )
+    .unwrap();
     let status = std::process::Command::new("spirv-as")
         .args(["--target-env", "vulkan1.2"])
         .arg(source)

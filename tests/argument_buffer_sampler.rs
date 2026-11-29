@@ -3,7 +3,7 @@ use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{ResourceKind, ShaderReflection, SAMPLER_BINDING_BASE};
 use std::path::Path;
 
-const SOURCE: &str = include_str!("fixtures/argument_buffer_sampler.ll");
+const SOURCE: &str = include_str!("support/argument_buffer_sampler.ll");
 
 fn translate(source: &str) -> Result<(Vec<u8>, ShaderReflection), String> {
     let (sanitized, layout) = metal2vulkan::tools::sanitize_ll_text_with_datalayout(source);

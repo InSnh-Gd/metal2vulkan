@@ -174,7 +174,8 @@ fn linear_coordinate_regions_survive_direct_linked_and_cached_paths() {
     for (spv, metadata) in [
         garnetxlate::translate_text(&direct, [1, 1, 1]).unwrap(),
         garnetxlate::translate_text(&looped, [1, 1, 1]).unwrap(),
-        garnetxlate::translate_text_linked(&entry, [1, 1, 1], &[("scale_helper", &helper)]).unwrap(),
+        garnetxlate::translate_text_linked(&entry, [1, 1, 1], &[("scale_helper", &helper)])
+            .unwrap(),
     ] {
         let (spv, metadata) = garnetxlate::lower_gpu_arguments(&spv, &metadata).unwrap();
         metal2vulkan::tools::spirv_val_bytes(&spv, &std::env::temp_dir()).unwrap();
@@ -208,7 +209,8 @@ fn single_predecessor_coordinate_identities_survive_linked_and_cached_paths() {
         )
         .replace("i64 8", "i64 %offset");
     let (spv, metadata) =
-        garnetxlate::translate_text_linked(&entry, [1, 1, 1], &[("scale_helper", &helper)]).unwrap();
+        garnetxlate::translate_text_linked(&entry, [1, 1, 1], &[("scale_helper", &helper)])
+            .unwrap();
     let (spv, metadata) = garnetxlate::lower_gpu_arguments(&spv, &metadata).unwrap();
     metal2vulkan::tools::spirv_val_bytes(&spv, &std::env::temp_dir()).unwrap();
     assert_eq!(
@@ -261,7 +263,8 @@ fn dynamic_guarded_coordinate_reads_survive_direct_linked_and_cached_paths() {
     for (spv, meta) in [
         garnetxlate::translate_text(direct, [1, 1, 1]).unwrap(),
         garnetxlate::translate_text(&early, [1, 1, 1]).unwrap(),
-        garnetxlate::translate_text_linked(&entry, [1, 1, 1], &[("scale_helper", &helper)]).unwrap(),
+        garnetxlate::translate_text_linked(&entry, [1, 1, 1], &[("scale_helper", &helper)])
+            .unwrap(),
     ] {
         let (spv, meta) = garnetxlate::lower_gpu_arguments(&spv, &meta).unwrap();
         metal2vulkan::tools::spirv_val_bytes(&spv, &std::env::temp_dir()).unwrap();
@@ -309,7 +312,8 @@ fn bounded_constant_coordinate_reads_survive_direct_linked_and_cached_paths() {
     assert!(linked.contains("%scale = call float @scale_helper"));
     for (spv, metadata) in [
         garnetxlate::translate_text(&text, [1, 1, 1]).unwrap(),
-        garnetxlate::translate_text_linked(&linked, [1, 1, 1], &[("scale_helper", helper)]).unwrap(),
+        garnetxlate::translate_text_linked(&linked, [1, 1, 1], &[("scale_helper", helper)])
+            .unwrap(),
         garnetxlate::translate_text_linked(&linked, [1, 1, 1], &[("scale_helper", reinterpreted)])
             .unwrap(),
     ] {
@@ -404,7 +408,7 @@ fn affine_coordinate_math_survives_direct_linked_and_cached_paths() {
 
 #[test]
 fn flat_cached_coordinate_facts_survive_serialization_and_reject_corruption() {
-    let source = include_bytes!("../../tests/fixtures/fragment_sampler_helper.ll");
+    let source = include_bytes!("../../tests/support/fragment_sampler_helper.ll");
     let (spv, meta) = garnetxlate::translate_bytes(source, [1, 1, 1]).unwrap();
     let metadata: Value = serde_json::from_slice(&meta).unwrap();
     let proof = &metadata["uniform_control_proof"];

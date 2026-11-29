@@ -15,6 +15,7 @@ validation/tests/fixtures/
 *.mtlb
 *.spv
 *.spvasm
+!/tests/support/argument_null_fetch.spvasm
 
 # Optional private metallib corpus (mined data). Everything under local/ is user-supplied and must
 # never be committed. Authored cases and hash-identified observations outside local/ are canonical.
