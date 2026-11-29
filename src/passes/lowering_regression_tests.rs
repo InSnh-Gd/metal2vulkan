@@ -6404,6 +6404,218 @@ fn recover_inlined_local_pointer_fields_forwards_stored_source_to_matching_load(
     );
 }
 
+// A helper that receives a pointer to an inlined local table can advance it by one element before
+// recovery knows the pointer is the table's own address. Once forwarding rebases the chain on the
+// array, the single stride must become an element index: the base points at the array, so "one
+// element further" is an in-bounds access, not a stride across a whole array.
+#[test]
+fn recovered_array_root_turns_single_stride_chain_into_element_access() {
+    let ulong = 1;
+    let uint = 2;
+    let four = 3;
+    let array = 4;
+    let ptr_function_array = 5;
+    let ptr_function_ulong = 6;
+    let ptr_private_uint = 7;
+    let ptr_private_ptr_uint = 8;
+    let c_uint_one = 9;
+    let c_ulong_one = 10;
+    let root = 20;
+    let marker_source = 21;
+    let field_chain = 30;
+    let placeholder = 31;
+    let loaded = 32;
+    let nested = 33;
+    let value = 34;
+    let consumer = 35;
+    let function_type = 40;
+    let function = 41;
+    let mut module = Module::new();
+    module.header = Some(ModuleHeader::new(100));
+    module.types_global_values = vec![
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(ulong),
+            vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(uint),
+            vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(
+            Op::Constant,
+            Some(uint),
+            Some(four),
+            vec![Operand::LiteralBit32(4)],
+        ),
+        Instruction::new(
+            Op::TypeArray,
+            None,
+            Some(array),
+            vec![Operand::IdRef(ulong), Operand::IdRef(four)],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_function_array),
+            vec![
+                Operand::StorageClass(StorageClass::Function),
+                Operand::IdRef(array),
+            ],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_function_ulong),
+            vec![
+                Operand::StorageClass(StorageClass::Function),
+                Operand::IdRef(ulong),
+            ],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_private_uint),
+            vec![
+                Operand::StorageClass(StorageClass::Private),
+                Operand::IdRef(uint),
+            ],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_private_ptr_uint),
+            vec![
+                Operand::StorageClass(StorageClass::Private),
+                Operand::IdRef(ptr_private_uint),
+            ],
+        ),
+        Instruction::new(
+            Op::Constant,
+            Some(uint),
+            Some(c_uint_one),
+            vec![Operand::LiteralBit32(1)],
+        ),
+        Instruction::new(
+            Op::Constant,
+            Some(ulong),
+            Some(c_ulong_one),
+            vec![Operand::LiteralBit32(1)],
+        ),
+    ];
+    module.functions.push(Function {
+        def: Some(Instruction::new(
+            Op::Function,
+            Some(function_type),
+            Some(function),
+            vec![
+                Operand::FunctionControl(FunctionControl::NONE),
+                Operand::IdRef(42),
+            ],
+        )),
+        parameters: vec![
+            Instruction::new(
+                Op::FunctionParameter,
+                Some(ptr_function_array),
+                Some(root),
+                vec![],
+            ),
+            Instruction::new(
+                Op::FunctionParameter,
+                Some(ptr_function_ulong),
+                Some(marker_source),
+                vec![],
+            ),
+            Instruction::new(
+                Op::FunctionParameter,
+                Some(ptr_private_uint),
+                Some(placeholder),
+                vec![],
+            ),
+        ],
+        blocks: vec![Block {
+            label: Some(Instruction::new(Op::Label, None, Some(43), vec![])),
+            instructions: vec![
+                Instruction::new(
+                    Op::InBoundsAccessChain,
+                    Some(ptr_function_ulong),
+                    Some(field_chain),
+                    vec![Operand::IdRef(root), Operand::IdRef(c_uint_one)],
+                ),
+                Instruction::new(
+                    Op::Store,
+                    None,
+                    None,
+                    vec![Operand::IdRef(field_chain), Operand::IdRef(marker_source)],
+                ),
+                Instruction::new(
+                    Op::CopyObject,
+                    Some(ptr_private_uint),
+                    Some(loaded),
+                    vec![Operand::IdRef(placeholder)],
+                ),
+                Instruction::new(
+                    Op::PtrAccessChain,
+                    Some(ptr_private_ptr_uint),
+                    Some(nested),
+                    vec![Operand::IdRef(loaded), Operand::IdRef(c_ulong_one)],
+                ),
+                Instruction::new(
+                    Op::Load,
+                    Some(ulong),
+                    Some(value),
+                    vec![Operand::IdRef(nested)],
+                ),
+                Instruction::new(
+                    Op::CopyObject,
+                    Some(ulong),
+                    Some(consumer),
+                    vec![Operand::IdRef(value)],
+                ),
+            ],
+        }],
+        end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
+    });
+    let mut ctx = crate::passes::Ctx::new(module);
+    ctx.emit_sidecar
+        .local_pointer_field_stores
+        .push(crate::emit_sidecar::LocalPointerFieldStore {
+            id: marker_source,
+            source: root,
+            root,
+            indices: vec![1],
+        });
+    ctx.emit_sidecar
+        .local_pointer_field_loads
+        .push(crate::emit_sidecar::LocalPointerFieldLoad {
+            id: loaded,
+            root,
+            indices: vec![1],
+        });
+    run_idempotent(&mut ctx, |c| recover_inlined_local_pointer_fields(c, 0));
+
+    let body = &ctx.module.functions[0].blocks[0].instructions;
+    let nested_inst = body.iter().find(|i| i.result_id == Some(nested)).unwrap();
+    assert_eq!(
+        nested_inst.class.opcode,
+        Op::InBoundsAccessChain,
+        "the single stride over the recovered array is an element index"
+    );
+    assert_eq!(
+        nested_inst.result_type,
+        Some(ptr_function_ulong),
+        "the rebuilt chain points at the array element the load reads"
+    );
+    assert_eq!(
+        nested_inst.operands,
+        vec![Operand::IdRef(root), Operand::IdRef(c_ulong_one)],
+        "the recovered root replaces the placeholder and keeps the index"
+    );
+}
+
 // Forwarding only fires when the typed load fact's key matches a stored field. A load carrying a
 // DIFFERENT key ({root, [2]} vs the stored {root, [1]}) is not forwarded, so its use is left intact.
 #[test]

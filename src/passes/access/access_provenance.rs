@@ -138,10 +138,120 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
         // texture-array materializer on a dead placeholder instead of the stored array source.
         let replacement_map = replacements.iter().copied().collect();
         ctx.emit_sidecar.remap_ids(&replacement_map);
+        let forwarded = replacement_map.keys().copied().collect::<HashSet<_>>();
+        let affected = pointer_arithmetic_chains_on(&ctx, entry_idx, &forwarded);
         let func = &mut ctx.module.functions[entry_idx];
         for (from, to) in replacements {
             replace_id_in_function(func, from, to);
         }
+        retarget_recovered_pointer_arithmetic_chains(ctx, entry_idx, &affected);
+    }
+}
+
+/// Positions of the single-stride `OpPtrAccessChain` instructions whose base is one of the
+/// forwarded pointer values. Recorded before substitution because forwarding rewrites the base in
+/// place and leaves no trace of which chains depended on the placeholder.
+fn pointer_arithmetic_chains_on(
+    ctx: &Ctx,
+    entry_idx: usize,
+    forwarded: &HashSet<Word>,
+) -> Vec<(usize, usize)> {
+    ctx.module.functions[entry_idx]
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(block_index, block)| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(|(_, instruction)| {
+                    instruction.class.opcode == Op::PtrAccessChain
+                        && matches!(
+                            instruction.operands.as_slice(),
+                            [Operand::IdRef(base), _] if forwarded.contains(base)
+                        )
+                })
+                .map(move |(instruction_index, _)| (block_index, instruction_index))
+        })
+        .collect()
+}
+
+/// A forwarded load can stand for the address of the local aggregate its value pointed into — a
+/// helper that receives `ptr` to an inlined `[N x ptr]` table is the measured case. Chains emitted
+/// before the substitution describe pointer arithmetic over the placeholder pointee, so the
+/// recovered base and the chain no longer agree: the base now points at the array, but the single
+/// stride index still means "skip one whole array". Rebuild that chain as an in-bounds element
+/// access, which is what the source GEP means once its base is known to be the array's own address.
+///
+/// Only a chain whose every consumer reads the recovered element is rebuilt; any other consumer
+/// keeps the old shape rather than silently changing which value it dereferences.
+fn retarget_recovered_pointer_arithmetic_chains(
+    ctx: &mut Ctx,
+    entry_idx: usize,
+    affected: &[(usize, usize)],
+) {
+    if affected.is_empty() {
+        return;
+    }
+    let value_types = function_value_types(ctx, entry_idx);
+    let mut repaired = Vec::new();
+    for (block_index, instruction_index) in affected {
+        let instruction = &ctx.module.functions[entry_idx].blocks[*block_index].instructions
+            [*instruction_index];
+        let Some(result) = instruction.result_id else {
+            continue;
+        };
+        let [Operand::IdRef(base), _index] = instruction.operands.as_slice() else {
+            continue;
+        };
+        let Some(base_type) = value_types.get(base) else {
+            continue;
+        };
+        let Some(pointer) = type_def_of(ctx, *base_type) else {
+            continue;
+        };
+        let (Some(Operand::StorageClass(storage)), Some(Operand::IdRef(pointee))) =
+            (pointer.operands.first(), pointer.operands.get(1))
+        else {
+            continue;
+        };
+        if pointer.class.opcode != Op::TypePointer {
+            continue;
+        }
+        let Some(aggregate) = type_def_of(ctx, *pointee) else {
+            continue;
+        };
+        if !matches!(aggregate.class.opcode, Op::TypeArray | Op::TypeVector) {
+            continue;
+        }
+        let Some(Operand::IdRef(element)) = aggregate.operands.first() else {
+            continue;
+        };
+        let consumers_read_element = ctx.module.functions[entry_idx]
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| {
+                instruction
+                    .operands
+                    .iter()
+                    .any(|operand| operand == &Operand::IdRef(result))
+            })
+            .all(|instruction| {
+                instruction.class.opcode == Op::Load && instruction.result_type == Some(*element)
+            });
+        if !consumers_read_element {
+            continue;
+        }
+        repaired.push((*block_index, *instruction_index, *storage, *element));
+    }
+    for (block_index, instruction_index, storage, element) in repaired {
+        let pointer_type = ctx.ty_ptr(storage, element);
+        let instruction = &mut ctx.module.functions[entry_idx].blocks[block_index].instructions
+            [instruction_index];
+        instruction.class.opcode = Op::InBoundsAccessChain;
+        instruction.result_type = Some(pointer_type);
     }
 }
 
