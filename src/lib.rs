@@ -34,12 +34,15 @@ pub mod meta;
 pub mod native;
 pub mod passes;
 mod passthrough;
+mod raygen;
 pub mod reflect;
 mod spirv_binary;
 mod spirv_module;
 mod spirv_operand;
 mod spirv_variable_ptr;
+pub mod tensor_access;
 pub mod tools;
+mod triangle_trace;
 pub(crate) mod types;
 
 pub use fc_specialize::{
@@ -49,6 +52,11 @@ pub use fc_specialize::{
 pub use passthrough::{
     translate_passthrough, translate_passthrough_specialized, translate_vertex_observer,
 };
+pub use raygen::retarget_raygen_prototype;
+
+pub fn lower_triangle_trace(raygen: &[u8]) -> Result<Vec<u8>, String> {
+    triangle_trace::lower_triangle_trace(raygen)
+}
 
 use crate::spirv_module::{load_bytes as load_owned_module, Module};
 use std::borrow::Cow;
@@ -781,7 +789,13 @@ pub fn specialize_linked_module_with_vft(
     san_ll: &str,
     stage: passes::Stage,
     linkage: &linked_functions::LinkedFunctionLinkage,
-) -> Result<(String, Option<linked_functions::RuntimeVisibleFunctionTableInfo>), String> {
+) -> Result<
+    (
+        String,
+        Option<linked_functions::RuntimeVisibleFunctionTableInfo>,
+    ),
+    String,
+> {
     specialize_linked_module_with_tables(san_ll, stage, linkage).map(|(ll, vft, _)| (ll, vft))
 }
 
@@ -1059,11 +1073,10 @@ pub fn reflect_sanitized(
         stage,
         passes::Stage::Kernel | passes::Stage::Object | passes::Stage::Mesh
     ) && native::requires_device_address_model_for_source(
-            san_ll,
-            stage_meta.kern.as_ref(),
-            stage_meta.entry_name.as_deref(),
-        )
-    {
+        san_ll,
+        stage_meta.kern.as_ref(),
+        stage_meta.entry_name.as_deref(),
+    ) {
         reflection.add_buffer_address_table()?;
     }
     reflection.validate_descriptor_abi()?;
