@@ -120,6 +120,21 @@ cargo run --features serde --example translate_reflected -- \
   input.air output.spv reflection.json
 ```
 
+### Garnet translator
+
+Build the Garnet C ABI with `cargo build --release -p garnetxlate`. The C header
+is `garnetxlate/garnetxlate.h`. Triangle tracing requires an eligible AIR kernel
+and a single triangle hit record. Strided tensor reads use the Garnet buffer
+address registry. Cooperative matrix kernels use a 32-lane workgroup and the
+input and output types reported by the translator.
+
+To produce SPIR-V for Garnet's Vulkan replay tests, set
+`GARNET_RT_RAYGEN_FIXTURE` and `GARNET_RT_TRACE_FIXTURE` to output paths and run
+`cargo test -p garnetxlate --test rt_raygen`. Pass the corresponding path as
+`AIR_RAYGEN` to Garnet's `rt-air-raygen` or `rt-air-triangle` target. The
+ray-generation prototype still traverses with ray queries and is used only for
+testing.
+
 ## Documentation
 
 | Document | Start here when… |

@@ -31,34 +31,112 @@ mod source_proof;
 
 mod query_lod;
 pub use query_lod::{
-    garnetx_lower_argument_resources_with_capabilities,
-    garnetx_translate_linked_with_capabilities,
-    garnetx_translate_with_capabilities,
-    lower_gpu_arguments_with_capabilities,
-    RDNA4xBackendCapabilities,
-    GARNETX_CAP_MESH_EMULATED_PAYLOAD,
-    GARNETX_CAP_NATIVE_INT64,
-    GARNETX_CAP_RASTER_SAMPLES_MASK,
-    GARNETX_CAP_RASTER_SAMPLES_SHIFT,
-    GARNETX_CAP_RT_CURVES,
-    GARNETX_CAP_RT_IFT_ABI_V2,
-    GARNETX_CAP_RT_MOTION_BLUR,
-    GARNETX_CAP_RT_POSITION_FETCH,
-    GARNETX_CAP_RT_PRIMITIVE_DATA,
-    GARNETX_MESH_GRID_PARAMS_BINDING,
-    GARNETX_MESH_INDIRECT_BINDING,
-    GARNETX_MESH_PAYLOAD_BINDING,
-    GARNETX_RT_PRIM_DATA_BINDING,
+    garnetx_lower_argument_resources_with_capabilities, garnetx_translate_linked_with_capabilities,
+    garnetx_translate_with_capabilities, lower_gpu_arguments_with_capabilities,
+    RDNA4xBackendCapabilities, GARNETX_CAP_MESH_EMULATED_PAYLOAD, GARNETX_CAP_NATIVE_INT64,
+    GARNETX_CAP_RASTER_SAMPLES_MASK, GARNETX_CAP_RASTER_SAMPLES_SHIFT, GARNETX_CAP_RT_CURVES,
+    GARNETX_CAP_RT_IFT_ABI_V2, GARNETX_CAP_RT_MOTION_BLUR, GARNETX_CAP_RT_POSITION_FETCH,
+    GARNETX_CAP_RT_PRIMITIVE_DATA, GARNETX_MESH_GRID_PARAMS_BINDING, GARNETX_MESH_INDIRECT_BINDING,
+    GARNETX_MESH_PAYLOAD_BINDING, GARNETX_RT_PRIM_DATA_BINDING,
 };
 
 mod air_spirv;
+mod tensor_matrix;
+pub(crate) use air_spirv::translate_text_with_rt_options;
 pub use air_spirv::{
-    detect_stage_text, linkage_for, patch_storage_formats, translate_bytes,
-    translate_bytes_linked, translate_text, translate_text_gpu_arguments,
+    detect_stage_text, linkage_for, patch_storage_formats, translate_bytes, translate_bytes_linked,
+    translate_text, translate_text_gpu_arguments,
     translate_text_gpu_arguments_abi8_with_query_lod_replay, translate_text_linked, trim_meta,
     trim_meta_with_buffer_address_mode,
 };
-pub(crate) use air_spirv::translate_text_with_rt_options;
+
+pub fn translate_raygen_prototype(air: &str) -> Result<Vec<u8>, String> {
+    if detect_stage_text(air)? != metal2vulkan::passes::Stage::Kernel
+        || !air.contains("@air.intersect.")
+        || air.contains("_intersection_query.")
+    {
+        return Err(
+            "Ray generation requires an intersector kernel without explicit queries".into(),
+        );
+    }
+    let (spv, _) = translate_text(air, [1, 1, 1])?;
+    metal2vulkan::retarget_raygen_prototype(&spv)
+}
+
+pub fn translate_triangle_trace(air: &str) -> Result<Vec<u8>, String> {
+    if !triangle_trace_eligible(air) {
+        return Err("Triangle tracing requires an intersector without procedural or linked intersection functions".into());
+    }
+    let raygen = translate_raygen_prototype(air)?;
+    metal2vulkan::lower_triangle_trace(&raygen)
+}
+
+fn triangle_trace_eligible(air: &str) -> bool {
+    air.contains("@air.intersect.instancing.triangle_data(")
+        && ![
+            "_intersection_query.",
+            "air.intersection_function",
+            "primitive_data",
+            "curve_data",
+            "motion",
+            "addrspace(3)",
+            "air.simd",
+            "air.quad",
+            "air.barrier",
+        ]
+        .into_iter()
+        .any(|operation| air.contains(operation))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn garnetx_triangle_trace_eligible(air: *const u8, len: usize) -> c_int {
+    if air.is_null() || !(1..=MAX_LL_BYTES).contains(&len) {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(air, len)) else {
+            return 0;
+        };
+        let (sanitized, _) = metal2vulkan::tools::sanitize_ll_text_with_datalayout(text);
+        (matches!(
+            detect_stage_text(&sanitized),
+            Ok(metal2vulkan::passes::Stage::Kernel)
+        ) && triangle_trace_eligible(&sanitized)) as c_int
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn garnetx_lower_triangle_trace(
+    spv: *const u8,
+    spv_len: usize,
+    output: *mut *mut u8,
+    output_len: *mut usize,
+) -> c_int {
+    if output.is_null() || output_len.is_null() {
+        return RC_BAD_ARGS;
+    }
+    *output = std::ptr::null_mut();
+    *output_len = 0;
+    if spv.is_null() || !(20..=MAX_SPV_BYTES).contains(&spv_len) || spv_len % 4 != 0 {
+        return RC_BAD_ARGS;
+    }
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let input = std::slice::from_raw_parts(spv, spv_len);
+        metal2vulkan::retarget_raygen_prototype(input)
+            .and_then(|raygen| metal2vulkan::lower_triangle_trace(&raygen))
+    }));
+    match outcome {
+        Ok(Ok(bytes)) => {
+            let mut bytes = bytes.into_boxed_slice();
+            *output_len = bytes.len();
+            *output = bytes.as_mut_ptr();
+            std::mem::forget(bytes);
+            0
+        }
+        _ => 1,
+    }
+}
 
 mod device_caps;
 pub use device_caps::lower_gpu_arguments;
@@ -334,7 +412,6 @@ pub(crate) unsafe fn put_err(dst: *mut c_char, cap: usize, msg: &str) {
     *dst.add(n) = 0;
 }
 
-
 /// Optional ABI-2 extension: lower cached SPIR-V and its matching metadata for GPU resource tokens.
 /// Outputs and return codes follow [`garnetx_translate`]. Consumers opt in by resolving this symbol
 /// and implementing the returned versioned descriptor-table contract.
@@ -391,7 +468,6 @@ pub unsafe extern "C" fn garnetx_lower_argument_resources(
     }));
     finish(outcome, spv, spv_len, meta, meta_len, err, err_len)
 }
-
 
 /// Convenience for tests and tools: the reflection type is re-exported so a dependent can inspect it.
 pub type Reflection = ShaderReflection;

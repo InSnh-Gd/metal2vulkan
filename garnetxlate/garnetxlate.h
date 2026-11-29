@@ -168,6 +168,8 @@ int garnetx_lower_argument_resources_with_capabilities(
     size_t err_len,
     const RDNA4xBackendCapabilities *capabilities);
 
+int garnetx_triangle_trace_eligible(const uint8_t *air, size_t len);
+
 int garnetx_lower_icb_stage(
     const uint8_t *spv,
     size_t spv_len,

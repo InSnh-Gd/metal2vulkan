@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 metal2vulkan = { path = "..", features = ["serde"] }
 serde_json = "1"
 sha2 = "0.10"
+spirv = "0.4.0"
 
 [features]
 default = []

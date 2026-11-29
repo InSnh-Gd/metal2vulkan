@@ -76,7 +76,10 @@ pub fn translate_text(ll_text: &str, local: [u32; 3]) -> Result<(Vec<u8>, Vec<u8
 /// existing callers. Native code crosses the C boundary and therefore selects the new contract
 /// explicitly here, keeping old cached metadata and direct library consumers on their prior
 /// lowering.
-pub(crate) fn translate_text_abi8(ll_text: &str, local: [u32; 3]) -> Result<(Vec<u8>, Vec<u8>), String> {
+pub(crate) fn translate_text_abi8(
+    ll_text: &str,
+    local: [u32; 3],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     translate_text_with(ll_text, local, None, true)
 }
 
@@ -129,7 +132,9 @@ pub fn linkage_for(
     }
     let mut need: Vec<String> =
         metal2vulkan::linked_functions::visible_function_reference_symbols(san_entry)?;
-    need.extend(metal2vulkan::linked_functions::external_symbol_references(san_entry)?);
+    need.extend(metal2vulkan::linked_functions::external_symbol_references(
+        san_entry,
+    )?);
     let mut done: BTreeSet<String> = BTreeSet::new();
     let mut linkage = LinkedFunctionLinkage::default();
     while let Some(sym) = need.pop() {
@@ -140,7 +145,9 @@ pub fn linkage_for(
             continue; // specialize_linked_module names it
         };
         need.extend(metal2vulkan::linked_functions::visible_function_reference_symbols(module)?);
-        need.extend(metal2vulkan::linked_functions::external_symbol_references(module)?);
+        need.extend(metal2vulkan::linked_functions::external_symbol_references(
+            module,
+        )?);
         linkage.visible_references.push(LinkedFunctionReference {
             symbol: sym,
             module_ll: module.clone(),
@@ -236,7 +243,16 @@ pub(crate) fn translate_text_with_rt_options(
     native_int64: bool,
     raster_sample_count: Option<u32>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let (san_entry, datalayout) = sanitize_ll_text_with_datalayout(ll_text);
+    let (mut san_entry, datalayout) = sanitize_ll_text_with_datalayout(ll_text);
+    if san_entry.contains("!\"air.tensor\"") {
+        if san_entry.contains("@__tensorops_impl_matmul2d_") {
+            if deps.is_some_and(|dependencies| !dependencies.is_empty()) {
+                return Err("Metal tensor matmul2d does not support linked libraries".into());
+            }
+            return crate::tensor_matrix::translate(ll_text);
+        }
+        san_entry = metal2vulkan::tensor_access::lower_tensor_accesses(&san_entry)?;
+    }
     let stage = detect_stage_text(&san_entry)?;
     let san_ll = match deps {
         None => san_entry,
@@ -308,7 +324,14 @@ pub(crate) fn translate_text_with_rt_options(
         reflection_json["uniform_control_proof"] =
             uniform_control_proof_bytes(&uniform_control_proof, &spv);
     }
-    let meta = trim_meta_with_buffer_address_mode(&reflection_json, patched, buffer_address_mode);
+    let mut meta =
+        trim_meta_with_buffer_address_mode(&reflection_json, patched, buffer_address_mode);
+    if stage == Stage::Kernel && reflection_json.get("acceleration_structures").is_some() {
+        let mut value: Value = serde_json::from_slice(&meta).map_err(|error| error.to_string())?;
+        value["triangle_trace_eligible"] =
+            Value::Bool(deps.is_none() && crate::triangle_trace_eligible(&san_ll));
+        meta = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+    }
     Ok((spv, meta))
 }
 
@@ -597,9 +620,9 @@ pub fn trim_meta_with_buffer_address_mode(
         v.as_array().is_some_and(|arr| {
             !arr.is_empty()
                 && (has_mesh
-                    || arr
-                        .iter()
-                        .any(|item| item.get("per_primitive").and_then(Value::as_bool) == Some(true)))
+                    || arr.iter().any(|item| {
+                        item.get("per_primitive").and_then(Value::as_bool) == Some(true)
+                    }))
         })
     }) {
         put(&mut out, "varyings", varyings);
@@ -678,11 +701,8 @@ mod tests {
             "runtime_storage_image_specializations": [],
             "tessellation": null
         });
-        let trimmed_null = trim_meta_with_buffer_address_mode(
-            &base,
-            0,
-            BufferAddressTableMode::LegacyV1,
-        );
+        let trimmed_null =
+            trim_meta_with_buffer_address_mode(&base, 0, BufferAddressTableMode::LegacyV1);
         let parsed_null: Value = serde_json::from_slice(&trimmed_null).unwrap();
         assert!(parsed_null.get("tessellation").is_none());
 
@@ -699,15 +719,14 @@ mod tests {
             "amplification_id": null,
             "amplification_count": null
         });
-        let trimmed_tess = trim_meta_with_buffer_address_mode(
-            &with_tess,
-            0,
-            BufferAddressTableMode::LegacyV1,
-        );
+        let trimmed_tess =
+            trim_meta_with_buffer_address_mode(&with_tess, 0, BufferAddressTableMode::LegacyV1);
         let parsed_tess: Value = serde_json::from_slice(&trimmed_tess).unwrap();
         assert_eq!(parsed_tess["tessellation"]["domain"], json!("Quad"));
         assert_eq!(parsed_tess["tessellation"]["control_point_count"], json!(4));
-        assert_eq!(parsed_tess["tessellation"]["instance_id"]["location"], json!(3));
+        assert_eq!(
+            parsed_tess["tessellation"]["instance_id"]["location"],
+            json!(3)
+        );
     }
 }
-
