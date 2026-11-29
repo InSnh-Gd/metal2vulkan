@@ -104,6 +104,9 @@ pub(super) struct Emitter {
     local_pointer_fields: HashMap<LocalPointerField, TypedValue>,
     bda_local_field_bounds: HashMap<LocalPointerField, [Word; 4]>,
     bda_local_bounds_roots: HashMap<Word, Word>,
+    /// Shadow pointee type per bounds root; only device-pointer fields become the four-word slot
+    /// struct, so slot derivation walks this instead of assuming an address-shaped field has bounds.
+    bda_local_bounds_root_types: HashMap<Word, LlType>,
     bda_local_variables: Vec<Instruction>,
     /// Exact source replayed by each load from a statically identified local pointer field.
     /// Pointer merges use this to see through repeated field loads without relying on SSA names.
@@ -655,6 +658,7 @@ impl Emitter {
             local_pointer_fields: HashMap::new(),
             bda_local_field_bounds: HashMap::new(),
             bda_local_bounds_roots: HashMap::new(),
+            bda_local_bounds_root_types: HashMap::new(),
             bda_local_variables: Vec::new(),
             pointer_forward_values: HashMap::new(),
             raw_memcpy_shadows: HashMap::new(),

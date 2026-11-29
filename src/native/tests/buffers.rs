@@ -14934,3 +14934,109 @@ declare void @air.atomic.local.max.f.f32(ptr addrspace(3), float, i32, i32, i1)
     }
     assert!(!asm3.contains("air.atomic."), "{asm3}");
 }
+
+#[test]
+fn bda_shadow_skips_bounds_slots_at_a_generic_pointer_field() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64"
+
+%State = type { ptr, ptr addrspace(1) }
+
+define void @k(ptr addrspace(1) %data, ptr addrspace(1) %out, <3 x i32> %gid) {
+entry:
+  %lane = extractelement <3 x i32> %gid, i64 0
+  %wide = zext i32 %lane to i64
+  %offset = shl i64 %wide, 32
+  %data_byte = getelementptr inbounds i8, ptr addrspace(1) %data, i64 %offset
+  %value = load i32, ptr addrspace(1) %data_byte, align 4
+  %state = alloca %State, align 8
+  %generic = getelementptr inbounds %State, ptr %state, i64 0, i32 0
+  store ptr null, ptr %generic, align 8
+  store i32 %value, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"data"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3"}
+"#;
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("a generic pointer field must not receive BDA bounds slots");
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_bda_shadow_generic_field_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        crate::tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn aggregate_prefix_pointer_store_through_a_bitcast_stays_in_the_first_slot() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64"
+
+%Ref = type { ptr, i64 }
+%State = type { %Ref, i64 }
+
+define void @k(ptr addrspace(1) %data, ptr addrspace(1) %out, <3 x i32> %gid) {
+entry:
+  %lane = extractelement <3 x i32> %gid, i64 0
+  %wide = zext i32 %lane to i64
+  %offset = shl i64 %wide, 32
+  %data_byte = getelementptr inbounds i8, ptr addrspace(1) %data, i64 %offset
+  %value = load i32, ptr addrspace(1) %data_byte, align 4
+  %state = alloca %State, align 8
+  %ref = getelementptr inbounds %State, ptr %state, i64 0, i32 0
+  %ref8 = bitcast ptr %ref to ptr
+  store ptr null, ptr %ref8, align 8
+  store i32 %value, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"data"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3"}
+"#;
+    let (spv, _) = crate::translate_sanitized_native_reflected_unvalidated(
+        ll,
+        Stage::Kernel,
+        std::path::Path::new(""),
+        crate::passes::TransformOptions::default(),
+        None,
+    )
+    .expect("a pointer store through an aggregate bitcast must target the first 64-bit slot");
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_aggregate_prefix_pointer_store_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        crate::tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}

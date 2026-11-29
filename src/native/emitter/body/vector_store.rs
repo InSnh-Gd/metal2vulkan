@@ -1046,7 +1046,7 @@ impl Emitter {
 
     /// `OpInBoundsAccessChain` down a constant member path to one field of an aggregate the emitter
     /// holds a pointer to.
-    fn emit_aggregate_field_pointer(
+    pub(in crate::native::emitter) fn emit_aggregate_field_pointer(
         &mut self,
         storage: StorageClass,
         field_ty: &LlType,

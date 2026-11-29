@@ -473,6 +473,7 @@ impl Emitter {
         self.local_pointer_fields.clear();
         self.bda_local_field_bounds.clear();
         self.bda_local_bounds_roots.clear();
+        self.bda_local_bounds_root_types.clear();
         self.bda_local_variables.clear();
         self.pointer_forward_values.clear();
         self.raw_memcpy_shadows.clear();

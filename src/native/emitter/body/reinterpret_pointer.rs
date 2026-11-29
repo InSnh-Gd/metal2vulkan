@@ -228,7 +228,21 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
         let object_ty = self.resolve_type(&object.ty)?;
-        if !local_pointer_field_pointee(pointee) || !matches!(object_ty, LlType::Ptr(_)) {
+        if !matches!(object_ty, LlType::Ptr(_)) {
+            return Ok(false);
+        }
+        // LLVM writes a pointer into a local aggregate's first pointer member either through a GEP
+        // at the member or through `bitcast ptr %aggregate to ptr`. The bitcast spells a one-word
+        // store at the aggregate's address, which is the same member when that member is first.
+        let aggregate_prefix = if local_pointer_field_pointee(pointee) {
+            None
+        } else if matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
+            first_aggregate_leaf(pointee, &|leaf| bitcast_width(leaf) == Some(64), false)
+                .filter(|(_, path)| path.iter().all(|index| *index == 0))
+        } else {
+            None
+        };
+        if !local_pointer_field_pointee(pointee) && aggregate_prefix.is_none() {
             return Ok(false);
         }
         if self.large_buffer_addressing && self.bda_phi_value_is_addressable(&object.value) {
@@ -248,11 +262,31 @@ impl Emitter {
                 return Ok(true);
             }
         }
-        let Some(key) = self.local_pointer_field_key(ptr)? else {
+        let Some(mut key) = self.local_pointer_field_key(ptr)? else {
             return Ok(false);
         };
+        if let Some((_, path)) = &aggregate_prefix {
+            key.indices.extend(path.iter().copied());
+        }
 
-        let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
+        let mut ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
+        if let Some((_, path)) = &aggregate_prefix {
+            let storage = match self.resolve_type(&ptr.ty)? {
+                LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr.value, addrspace)?,
+                other => {
+                    return Err(format!(
+                        "native emitter: local pointer field store is not a pointer: {other:?}"
+                    ))
+                }
+            };
+            ptr_id = self.emit_aggregate_field_pointer(
+                storage,
+                &LlType::Int(64),
+                ptr_id,
+                path,
+                instructions,
+            )?;
+        }
         let object_has_concrete_bda = match &object.value {
             LlValue::Local(name) => {
                 self.bda_direct_addresses.contains_key(name)
@@ -520,6 +554,7 @@ impl Emitter {
                 ],
             ));
             self.bda_local_bounds_roots.insert(root, shadow);
+            self.bda_local_bounds_root_types.insert(root, ty);
         }
         Ok(())
     }
@@ -591,7 +626,18 @@ impl Emitter {
         key: &LocalPointerField,
         instructions: &mut Vec<Instruction>,
     ) -> Result<[Word; 4], String> {
-        if let Some(shadow) = self.bda_local_bounds_roots.get(&key.root).copied() {
+        // `local_bda_bounds_type` shadows `Ptr(1|2)` only; at any other path the shadow holds a
+        // scalar, and appending descriptor slots there would index into it.
+        let shadow_slots = self
+            .bda_local_bounds_roots
+            .get(&key.root)
+            .copied()
+            .filter(|_| {
+                self.bda_local_bounds_root_types
+                    .get(&key.root)
+                    .is_some_and(|ty| shadow_path_is_bounds_descriptor(ty, &key.indices))
+            });
+        if let Some(shadow) = shadow_slots {
             let indices = key
                 .indices
                 .iter()
@@ -2008,4 +2054,26 @@ impl Emitter {
 
 fn local_pointer_field_pointee(pointee: &LlType) -> bool {
     matches!(pointee, LlType::Ptr(_) | LlType::Int(64))
+}
+
+fn shadow_path_is_bounds_descriptor(ty: &LlType, indices: &[u32]) -> bool {
+    let mut ty = ty;
+    for index in indices {
+        ty = match ty {
+            LlType::Struct(fields) => match fields.get(*index as usize) {
+                Some(field) => field,
+                None => return false,
+            },
+            LlType::Array(element, _) | LlType::Vector(element, _) => element,
+            _ => return false,
+        };
+    }
+    matches!(
+        ty,
+        LlType::Struct(fields)
+            if matches!(
+                fields.as_slice(),
+                [LlType::Int(64), LlType::Int(64), LlType::Int(64), LlType::Bool]
+            )
+    )
 }
