@@ -187,3 +187,28 @@ fn vector_total_bits_is_vectors_only() {
     assert_eq!(e.vector_total_bits(&LlType::Float), None);
     assert_eq!(e.vector_total_bits(&vec(LlType::Float, 1)), None);
 }
+
+#[test]
+fn leading_byte_array_path_only_follows_leading_byte_runs() {
+    // `[4 x {[8 x i8]}]` — the simdgroup-matrix cell layout a bitcast `i64` load/store walks.
+    use super::helpers::leading_byte_array_path;
+    let cell = LlType::Struct(vec![LlType::Array(Box::new(LlType::Int(8)), 8)]);
+    let cells = LlType::Array(Box::new(cell), 4);
+    assert_eq!(leading_byte_array_path(&cells, 8), Some(vec![0, 0]));
+    assert_eq!(leading_byte_array_path(&cells, 4), Some(vec![0, 0]));
+    assert_eq!(
+        leading_byte_array_path(&cells, 9),
+        None,
+        "the span must fit inside one leading byte array"
+    );
+    // A byte array that starts after another member is not what a load from the base reads.
+    let scalar_front = LlType::Struct(vec![
+        LlType::Float,
+        LlType::Array(Box::new(LlType::Int(8)), 8),
+    ]);
+    assert_eq!(leading_byte_array_path(&scalar_front, 4), None);
+    assert_eq!(
+        leading_byte_array_path(&LlType::Array(Box::new(LlType::Int(8)), 4), 4),
+        Some(vec![])
+    );
+}

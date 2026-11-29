@@ -752,6 +752,13 @@ impl Emitter {
                     pointee,
                     instructions,
                 )?
+                || self.emit_leading_byte_array_store(
+                    object,
+                    ptr,
+                    object_ty,
+                    pointee,
+                    instructions,
+                )?
                 || self.emit_zero_scalar_to_aggregate_store(
                     object,
                     ptr,
@@ -792,6 +799,109 @@ impl Emitter {
                     instructions,
                 )?,
         )
+    }
+
+    /// Store a scalar into the leading bytes of an aggregate whose front is a `[N x i8]` run — the
+    /// store-side twin of [`Self::emit_leading_byte_array_load`]. The `{[8 x i8]}` simdgroup-matrix
+    /// cell is the measured case: LLVM writes a `float` through a bitcast of
+    /// `[4 x {[8 x i8]}]`, and SPIR-V cannot retype the aggregate pointer to `float*`.
+    fn emit_leading_byte_array_store(
+        &mut self,
+        object: &TypedValue,
+        ptr: &TypedValue,
+        object_ty: &LlType,
+        pointee: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        staged_emit(instructions, |instructions| {
+            if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
+                return Ok(false);
+            }
+            let Some(object_bits) = bitcast_width(object_ty) else {
+                return Ok(false);
+            };
+            if !matches!(object_bits, 32 | 64) {
+                return Ok(false);
+            }
+            let storage = match self.resolve_type(&ptr.ty)? {
+                LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr.value, addrspace)?,
+                other => {
+                    return Err(format!(
+                        "native emitter: store pointer is not a pointer: {other:?}"
+                    ))
+                }
+            };
+            if !matches!(
+                storage,
+                StorageClass::Function | StorageClass::Workgroup | StorageClass::Private
+            ) {
+                return Ok(false);
+            }
+            let pointee = self.resolve_type(pointee)?;
+            let Some(path) = leading_byte_array_path(&pointee, object_bits / 8) else {
+                return Ok(false);
+            };
+            let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
+            let packed_ty = LlType::Int(object_bits);
+            let packed_type = self.type_id(&packed_ty)?;
+            let packed = if types_compatible(object_ty, &packed_ty) {
+                object_id
+            } else {
+                let packed = self.fresh();
+                instructions.push(Self::inst(
+                    Op::Bitcast,
+                    Some(packed_type),
+                    Some(packed),
+                    vec![Operand::IdRef(object_id)],
+                ));
+                packed
+            };
+            let byte_ty = LlType::Int(8);
+            let byte_type = self.type_id(&byte_ty)?;
+            let byte_ptr_ty = self.ptr_type_id(storage, &byte_ty)?;
+            let ptr_id = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+            for byte in 0..object_bits / 8 {
+                let shifted = if byte == 0 {
+                    packed
+                } else {
+                    let amount = self.const_int(object_bits, u64::from(byte) * 8)?;
+                    let shifted = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ShiftRightLogical,
+                        Some(packed_type),
+                        Some(shifted),
+                        vec![Operand::IdRef(packed), Operand::IdRef(amount)],
+                    ));
+                    shifted
+                };
+                let value = self.fresh();
+                instructions.push(Self::inst(
+                    Op::UConvert,
+                    Some(byte_type),
+                    Some(value),
+                    vec![Operand::IdRef(shifted)],
+                ));
+                let mut ops = vec![Operand::IdRef(ptr_id)];
+                for index in &path {
+                    ops.push(Operand::IdRef(self.const_uint(*index)?));
+                }
+                ops.push(Operand::IdRef(self.const_uint(byte)?));
+                let byte_ptr = self.fresh();
+                instructions.push(Self::inst(
+                    Op::InBoundsAccessChain,
+                    Some(byte_ptr_ty),
+                    Some(byte_ptr),
+                    ops,
+                ));
+                instructions.push(Self::inst(
+                    Op::Store,
+                    None,
+                    None,
+                    vec![Operand::IdRef(byte_ptr), Operand::IdRef(value)],
+                ));
+            }
+            Ok(true)
+        })
     }
 
     pub(in crate::native::emitter) fn emit_single_member_struct_store(
@@ -1310,6 +1420,18 @@ impl Emitter {
         if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
             return Ok(false);
         }
+        let storage = match self.resolve_type(&ptr_value.ty)? {
+            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr_value.value, addrspace)?,
+            other => {
+                return Err(format!(
+                    "native emitter: load pointer is not a pointer: {other:?}"
+                ))
+            }
+        };
+        if self.emit_leading_byte_array_load(result, pointee, result_ty, storage, ptr, instructions)?
+        {
+            return Ok(true);
+        }
         let Some((scalar_ty, access_path)) = first_scalar_access_path(pointee) else {
             return Ok(false);
         };
@@ -1325,14 +1447,6 @@ impl Emitter {
             return Ok(false);
         }
 
-        let storage = match self.resolve_type(&ptr_value.ty)? {
-            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr_value.value, addrspace)?,
-            other => {
-                return Err(format!(
-                    "native emitter: load pointer is not a pointer: {other:?}"
-                ))
-            }
-        };
         let scalar_ptr_ty = self.ptr_type_id(storage, &scalar_ty)?;
         let scalar_ptr = self.fresh();
         let mut ops = vec![Operand::IdRef(ptr)];
@@ -1378,6 +1492,109 @@ impl Emitter {
                 Some(result_type),
                 Some(result),
                 vec![Operand::IdRef(loaded)],
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Read the leading bytes of an aggregate whose front is a `[N x i8]` run and assemble the
+    /// scalar the source load asked for. LLVM loads an `i64` from a bitcast of
+    /// `[4 x {[8 x i8]}]` for simdgroup-matrix cells; SPIR-V logical addressing cannot retype that
+    /// pointer, so the bytes are read individually and packed through an i8 vector bitcast.
+    fn emit_leading_byte_array_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        storage: StorageClass,
+        base: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let Some(result_bits) = bitcast_width(result_ty) else {
+            return Ok(false);
+        };
+        if !matches!(result_bits, 32 | 64) {
+            return Ok(false);
+        }
+        let bytes = result_bits / 8;
+        let pointee = self.resolve_type(pointee)?;
+        let Some(path) = leading_byte_array_path(&pointee, bytes) else {
+            return Ok(false);
+        };
+        let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
+        let byte_ty = self.type_id(&LlType::Int(8))?;
+        let mut lanes = Vec::with_capacity(bytes as usize);
+        for byte in 0..bytes {
+            let mut ops = vec![Operand::IdRef(base)];
+            for index in &path {
+                ops.push(Operand::IdRef(self.const_uint(*index)?));
+            }
+            ops.push(Operand::IdRef(self.const_uint(byte)?));
+            let byte_ptr = self.fresh();
+            instructions.push(Self::inst(
+                Op::InBoundsAccessChain,
+                Some(byte_ptr_ty),
+                Some(byte_ptr),
+                ops,
+            ));
+            let lane = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(byte_ty),
+                Some(lane),
+                vec![Operand::IdRef(byte_ptr)],
+            ));
+            lanes.push(Operand::IdRef(lane));
+        }
+        // SPIR-V only allows scalar<->vector bitcasts when both sides are vectors of the same
+        // component count, so pack the bytes into a scalar integer of the loaded width and bitcast
+        // that scalar (integer, float and half results are all the same width).
+        let packed_ty = LlType::Int(result_bits);
+        let packed_type = self.type_id(&packed_ty)?;
+        let mut packed = self.const_null(&packed_ty)?;
+        for (index, lane) in lanes.into_iter().enumerate() {
+            let wide = self.fresh();
+            instructions.push(Self::inst(
+                Op::UConvert,
+                Some(packed_type),
+                Some(wide),
+                vec![lane],
+            ));
+            if index > 0 {
+                let shift = self.fresh();
+                let amount = self.const_int(result_bits, (index as u64) * 8)?;
+                instructions.push(Self::inst(
+                    Op::ShiftLeftLogical,
+                    Some(packed_type),
+                    Some(shift),
+                    vec![Operand::IdRef(wide), Operand::IdRef(amount)],
+                ));
+                let merged = self.fresh();
+                instructions.push(Self::inst(
+                    Op::BitwiseOr,
+                    Some(packed_type),
+                    Some(merged),
+                    vec![Operand::IdRef(packed), Operand::IdRef(shift)],
+                ));
+                packed = merged;
+            } else {
+                packed = wide;
+            }
+        }
+        if self.resolve_type(result_ty)? == packed_ty {
+            instructions.push(Self::inst(
+                Op::CopyObject,
+                Some(packed_type),
+                Some(result),
+                vec![Operand::IdRef(packed)],
+            ));
+        } else {
+            let result_type = self.type_id(result_ty)?;
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(result_type),
+                Some(result),
+                vec![Operand::IdRef(packed)],
             ));
         }
         Ok(true)

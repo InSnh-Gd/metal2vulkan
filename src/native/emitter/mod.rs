@@ -1069,7 +1069,11 @@ impl Emitter {
         &self,
         function: &LlFunction,
     ) -> Result<HashMap<String, LlType>, String> {
-        let mut pointees = HashMap::new();
+        // A local alloca's pointee is its declared type, and a helper called with a GEP into that
+        // alloca has to see the same element type the emitter will give the inlined pointer. Without
+        // this seed, call-site inference only knows parameter-derived pointees and a helper that
+        // reads an `i64` out of a `[N x struct]` alloca is typed by its own load instead.
+        let mut pointees = self.ir.local_allocas(function);
         for (param, ty) in &function.params {
             if !matches!(ty, LlType::Ptr(_)) {
                 continue;
@@ -1147,7 +1151,19 @@ impl Emitter {
         self.ir
             .ptr_pointees
             .get(&(callee_name.to_string(), callee_param.to_string()))
-            .is_none_or(|local_pointee| types_compatible(local_pointee, call_pointee))
+            .is_none_or(|local_pointee| {
+                // The callee's own inference seeds a pointer parameter from the first load or store
+                // through it, so `load i64, ptr %arg` types `%arg` as `i64`. A caller that passes a
+                // GEP into a local aggregate knows the object the pointer really addresses; the
+                // callee's scalar is that object reinterpreted, which the emitter lowers at the
+                // dereference. Prefer the aggregate so the inlined pointer keeps its real layout.
+                let call_is_aggregate = matches!(
+                    call_pointee,
+                    LlType::Struct(_) | LlType::Array(_, _) | LlType::Vector(_, _)
+                );
+                types_compatible(local_pointee, call_pointee)
+                    || (call_is_aggregate && pointers::is_scalar_pointee(local_pointee))
+            })
     }
 
     /// Drop body-less `OpFunction`s (emitted from `declare`s) that no `OpFunctionCall` references.

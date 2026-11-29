@@ -274,6 +274,34 @@ pub(super) fn first_scalar_access_path(ty: &LlType) -> Option<(LlType, Vec<u32>)
     )
 }
 
+/// Path from an aggregate's first element to a leading `[N x i8]` span that can hold `bytes` bytes.
+///
+/// A `{[8 x i8]}` simdgroup-matrix cell (and any `[[N x i8]; M]`) stores its value as a flat
+/// little-endian byte run at the start of the aggregate. SPIR-V cannot retype a pointer to the
+/// aggregate, so a scalar load over that span has to walk to the byte array and assemble the value
+/// from individual bytes. Only the leading element/field of each level is considered: a byte run
+/// that starts after earlier members is not what a load from the aggregate's base reads.
+pub(super) fn leading_byte_array_path(ty: &LlType, bytes: u32) -> Option<Vec<u32>> {
+    let mut path = Vec::new();
+    let mut current = ty;
+    loop {
+        match current {
+            LlType::Array(elem, len) if **elem == LlType::Int(8) => {
+                return (u64::from(*len) >= u64::from(bytes)).then_some(path);
+            }
+            LlType::Array(elem, _) => {
+                path.push(0);
+                current = elem;
+            }
+            LlType::Struct(fields) => {
+                path.push(0);
+                current = fields.first()?;
+            }
+            _ => return None,
+        }
+    }
+}
+
 pub(super) fn llvm_pointer_storage(addrspace: u32) -> Result<StorageClass, String> {
     match addrspace {
         0 => Ok(StorageClass::Private),

@@ -1053,9 +1053,12 @@ fn visible_ref_params_compatible(
         }
         ei += off + 1;
     }
-    exp_params[ei..]
-        .iter()
-        .all(|skipped| matches!(skipped, crate::native::ir::LlType::Ptr(_)))
+    // The stub may also declare trailing arguments the definition does not take. A stitched
+    // reduction's `write_fn` stub carries the reduction-element count after the value, while the
+    // linked definition reads that count from its state argument. A parameter absent from the
+    // definition cannot be read by it, and call-site alignment already drops unmatched leading
+    // values, so the leftover tail is unused in the same way as the pointer slots above.
+    true
 }
 
 fn format_signature_mismatch(
@@ -4769,6 +4772,25 @@ fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stitched_write_stub_may_trail_an_unused_scalar_argument() {
+        use crate::native::ir::LlType::{Array, Float, Int};
+        let state = || Array(Box::new(Int(8)), 8);
+        // The kernel-side `write_fn` stub appends the reduction-element count after the value; the
+        // linked definition reads that count from its state argument and declares only the two
+        // parameters it takes.
+        let stub = vec![state(), Float, Float];
+        let defined = vec![state(), Float];
+        assert!(visible_ref_params_compatible(&stub, &defined));
+        // The relation is not symmetric: a definition that needs more arguments than the stub
+        // declares cannot be satisfied by dropping anything.
+        assert!(!visible_ref_params_compatible(&defined, &stub));
+        // A skipped scalar BETWEEN two matched parameters is still a mismatch; only the trailing
+        // tail of an otherwise aligned signature is unused.
+        let interleaved = vec![state(), Int(32), Float];
+        assert!(!visible_ref_params_compatible(&interleaved, &defined));
+    }
 
     #[test]
     fn direct_visible_references_close_the_authored_dependency_graph() {
