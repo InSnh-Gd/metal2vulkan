@@ -482,6 +482,13 @@ impl Emitter {
                         && !self.raw_offsets.contains_key(name)
                         && !self.unmodeled_pointers.contains(name)
                         && !self.byte_view_pointers.contains(name)
+                        // A pointer produced by a GEP that selected a byte LEAF of a local aggregate
+                        // is authoritatively a byte pointer: the emitted chain ends on a `uchar`, so
+                        // upgrading the model to the wider carrier would make every load/store through
+                        // it a mismatched plain `OpStore`/`OpLoad` against the chain's declared type.
+                        // Byte-image cells (`{[8 x i8]}`) reach this branch; keep them byte-typed and
+                        // let the byte-array replay rules assemble the wider value.
+                        && !self.gep_provenance.contains_key(name)
                     {
                         if let Some(carrier) = self.tir_use_pointees.get(name) {
                             let carrier = self.resolve_type(carrier)?;
@@ -1121,6 +1128,7 @@ impl Emitter {
             addrspace: template.addrspace,
             source_ty: template.source_ty,
             indices: merged_indices,
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: template.root_is_indexed_container,
         }))
@@ -1171,6 +1179,7 @@ mod tests {
                     ty: LlType::Int(64),
                     value: LlValue::Int(0),
                 }],
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: false,
             },

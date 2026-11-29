@@ -2094,7 +2094,8 @@ use access::{
     compose_derived_access_chains, decorate_ptr_access_chain_base_strides,
     drop_overindexed_zero_tail, drop_writeonly_dead_local_array_stores,
     expose_nullable_memory_bases, fold_block_view_element_offsets, guard_integer_division_by_zero,
-    hoist_function_variables, lower_cross_member_subword_load, lower_cross_member_subword_store,
+    hoist_function_variables, insert_single_member_wrapper_zero, lower_cross_member_subword_load,
+    lower_cross_member_subword_store,
     lower_private_byte_aggregate_reinterpret, lower_private_low_byte_word_load,
     lower_private_memory_atomics, lower_scalar_i64_arithmetic_to_u32_halves,
     lower_subword_scalar_store, materialize_inlined_local_pointer_field_stores,
@@ -3449,6 +3450,10 @@ pub(crate) fn transform_with_options_and_sidecar(
             phase_ordinal.set(phase_ordinal.get() + 1);
         };
     }
+    // The emitter can index a single-member byte-view wrapper as if its pointer already pointed at
+    // the inner aggregate. Repair that shape before any phase reads the chain; member 0 is at byte
+    // offset 0, so the repair is byte-identical.
+    insert_single_member_wrapper_zero(&mut ctx);
     let mut entry_idx = find_entry_index(&ctx.module, entry_name)
         .ok_or_else(|| "no entry function with a body found".to_string())?;
     debug_phase!("fragment control preparation");

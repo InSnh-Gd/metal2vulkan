@@ -654,7 +654,24 @@ impl Emitter {
         let bool_type = (!nullness_params.is_empty())
             .then(|| self.type_id(&LlType::Bool))
             .transpose()?;
+        // A parameter that binds a byte-image local also takes the caller's runtime byte cursor as
+        // one trailing `i64`; the caller appends it after every source argument, before nullness.
+        let cursor_params = f
+            .params
+            .iter()
+            .filter(|(name, _)| {
+                self.byte_image_param_pointees
+                    .contains_key(&(f.name.clone(), name.clone()))
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        let cursor_type = (!cursor_params.is_empty())
+            .then(|| self.type_id(&LlType::Int(64)))
+            .transpose()?;
         let mut function_param_types = param_types.clone();
+        if let Some(cursor_type) = cursor_type {
+            function_param_types.extend(std::iter::repeat_n(cursor_type, cursor_params.len()));
+        }
         if let Some(bool_type) = bool_type {
             function_param_types.extend(std::iter::repeat_n(bool_type, nullness_params.len()));
         }
@@ -674,6 +691,7 @@ impl Emitter {
             ],
         ));
         let mut params = Vec::with_capacity(function_param_types.len());
+        let mut cursor_parameters: Vec<(String, Word)> = Vec::with_capacity(cursor_params.len());
         for (param_index, ((name, ty), type_id)) in
             f.params.iter().zip(param_types.iter()).enumerate()
         {
@@ -717,7 +735,33 @@ impl Emitter {
                     && self
                         .concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)
                         .is_some();
-                if self.is_raw_buffer_param(name) {
+                if let Some(pointee) = self
+                    .byte_image_param_pointees
+                    .get(&(f.name.clone(), name.clone()))
+                    .cloned()
+                {
+                    // The caller hands over the allocation root; this parameter's byte cursor is the
+                    // trailing `i64` argument bound below, so this function never advances the
+                    // pointer itself.
+                    let offset_name =
+                        super::byte_image_calls::byte_cursor_param_name(&f.name, name);
+                    let offset_id = self.fresh();
+                    self.values
+                        .insert(offset_name.clone(), (offset_id, LlType::Int(64)));
+                    self.pointer_pointees.insert(name.clone(), pointee);
+                    self.pointer_storage
+                        .insert(name.clone(), StorageClass::Function);
+                    let mut raw = RawBufferOffset::root(name.clone(), 0);
+                    raw.dyn_terms.push((
+                        TypedValue {
+                            ty: LlType::Int(64),
+                            value: LlValue::Local(offset_name.clone()),
+                        },
+                        1,
+                    ));
+                    self.raw_offsets.insert(name.clone(), raw);
+                    cursor_parameters.push((offset_name, offset_id));
+                } else if self.is_raw_buffer_param(name) {
                     let pointee = if matches!(addrspace, 3 | 6 | 7) {
                         self.concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)
                             .unwrap_or_else(raw_workgroup_array_type)
@@ -739,7 +783,12 @@ impl Emitter {
                 {
                     self.pointer_pointees.insert(name.clone(), pointee);
                 }
-                if self.is_raw_buffer_param(name) && !concrete_workgroup_raw_param {
+                if self
+                    .byte_image_param_pointees
+                    .contains_key(&(f.name.clone(), name.clone()))
+                {
+                    // The cursor is bound above; there is no descriptor root to install here.
+                } else if self.is_raw_buffer_param(name) && !concrete_workgroup_raw_param {
                     let mut raw = self
                         .raw_call_param_offsets
                         .get(&(f.name.clone(), name.clone()))
@@ -775,6 +824,16 @@ impl Emitter {
                     .insert(name.clone(), param_index as u32);
             }
             self.param_values.insert(name.clone());
+        }
+        for (offset_name, offset_id) in cursor_parameters {
+            debug_assert!(self.values.contains_key(&offset_name));
+            let offset_type = self.type_id(&LlType::Int(64))?;
+            params.push(Self::inst(
+                Op::FunctionParameter,
+                Some(offset_type),
+                Some(offset_id),
+                vec![],
+            ));
         }
         for (_, name) in nullness_params {
             let id = self.fresh();
@@ -3376,6 +3435,15 @@ impl Emitter {
         ty: &LlType,
     ) -> Result<Word, String> {
         if let LlType::Ptr(addrspace) = ty {
+            if *addrspace == 0 {
+                if let Some(pointee) = self
+                    .byte_image_param_pointees
+                    .get(&(func.to_string(), name.to_string()))
+                    .cloned()
+                {
+                    return self.ptr_type_id(StorageClass::Function, &pointee);
+                }
+            }
             if self.bda_device_pointers
                 && *addrspace == 0
                 && !self.ir.entry_functions.contains(func)

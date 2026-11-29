@@ -715,6 +715,7 @@ impl Emitter {
                         addrspace,
                         source_ty,
                         indices: gep.indices.clone(),
+                        access_indices: None,
                         root_indices: None,
                         root_is_indexed_container: self
                             .is_indexed_container_root(base_id, Some(storage)),

@@ -759,6 +759,15 @@ impl Emitter {
                     pointee,
                     instructions,
                 )?
+                || staged_emit(instructions, |instructions| {
+                    self.emit_trailing_byte_array_integer_store(
+                        object,
+                        ptr,
+                        object_ty,
+                        pointee,
+                        instructions,
+                    )
+                })?
                 || self.emit_zero_scalar_to_aggregate_store(
                     object,
                     ptr,

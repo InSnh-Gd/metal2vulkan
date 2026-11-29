@@ -971,6 +971,7 @@ impl Emitter {
             addrspace: root_provenance.addrspace,
             source_ty: root_provenance.source_ty,
             indices,
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: root_provenance.root_is_indexed_container,
         })

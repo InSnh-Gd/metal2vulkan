@@ -34,6 +34,7 @@ impl Emitter {
                     ty: index_ty.clone(),
                     value: LlValue::Int(0),
                 }],
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: template.root_is_indexed_container,
             }
@@ -54,6 +55,7 @@ impl Emitter {
                     ty: index_ty.clone(),
                     value: LlValue::Int(0),
                 }],
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: template.root_is_indexed_container,
             }
@@ -98,6 +100,7 @@ impl Emitter {
                 ty: index_ty,
                 value: LlValue::Local(index_name),
             }],
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: template.root_is_indexed_container,
         }))
@@ -204,6 +207,7 @@ impl Emitter {
             addrspace,
             source_ty: self.resolve_type(&gep.source_ty)?,
             indices: gep.indices.clone(),
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: self.is_indexed_container_root(root, None),
         }))
@@ -270,6 +274,7 @@ impl Emitter {
                 ty: gep.indices[0].ty.clone(),
                 value: LlValue::Int(0),
             }],
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: self.is_indexed_container_root(root, None),
         }))
@@ -396,6 +401,7 @@ impl Emitter {
                             ty: index_ty.clone(),
                             value: LlValue::Int(0),
                         }],
+                        access_indices: None,
                         root_indices: None,
                         root_is_indexed_container: template.root_is_indexed_container,
                     };
@@ -432,6 +438,7 @@ impl Emitter {
                         ty: index_ty.clone(),
                         value: LlValue::Local(index_name),
                     }],
+                    access_indices: None,
                     root_indices: None,
                     root_is_indexed_container: template.root_is_indexed_container,
                 };
@@ -514,6 +521,7 @@ impl Emitter {
             addrspace: template.addrspace,
             source_ty: template.source_ty.clone(),
             indices,
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: template.root_is_indexed_container,
         };
@@ -555,6 +563,7 @@ impl Emitter {
                 ty: index_ty.clone(),
                 value: LlValue::Local(index_name),
             }],
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: template.root_is_indexed_container,
         };
@@ -607,6 +616,7 @@ impl Emitter {
                 ty: index_ty.clone(),
                 value: LlValue::Local(index_name),
             }],
+            access_indices: None,
             root_indices: None,
             root_is_indexed_container: template.root_is_indexed_container,
         };

@@ -4780,6 +4780,126 @@ fn drop_overindexed_zero_tail_truncates_trailing_zero_overindex() {
 }
 
 #[test]
+fn single_member_wrapper_gets_the_member_zero_step_before_the_leaf_index() {
+    // A byte-view cell `%cell = { [8 x i8] }` indexed as `AC %cell %uint_1`: the first index is a
+    // STRUCT member, so it selects member 1 of a one-member structure. Member 0 is the byte array
+    // and sits at offset 0, so prefixing a constant zero walks to the declared `uchar` pointee at
+    // the same address.
+    let uchar = 1;
+    let uint = 2;
+    let arr8 = 3;
+    let cell = 4;
+    let ptr_cell = 5;
+    let var = 6;
+    let ptr_uchar = 7;
+    let one = 8;
+    let chain = 9;
+    let mut module = Module::new();
+    module.header = Some(ModuleHeader::new(100));
+    module.types_global_values = vec![
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(uchar),
+            vec![Operand::LiteralBit32(8), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(uint),
+            vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(
+            Op::TypeArray,
+            None,
+            Some(arr8),
+            vec![Operand::IdRef(uchar), Operand::LiteralBit32(8)],
+        ),
+        Instruction::new(
+            Op::TypeStruct,
+            None,
+            Some(cell),
+            vec![Operand::IdRef(arr8)],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_cell),
+            vec![
+                Operand::StorageClass(StorageClass::Function),
+                Operand::IdRef(cell),
+            ],
+        ),
+        Instruction::new(
+            Op::Variable,
+            Some(ptr_cell),
+            Some(var),
+            vec![Operand::StorageClass(StorageClass::Function)],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_uchar),
+            vec![
+                Operand::StorageClass(StorageClass::Function),
+                Operand::IdRef(uchar),
+            ],
+        ),
+        Instruction::new(
+            Op::Constant,
+            Some(uint),
+            Some(one),
+            vec![Operand::LiteralBit32(1)],
+        ),
+    ];
+    module.functions.push(Function {
+        def: Some(Instruction::new(
+            Op::Function,
+            Some(uint),
+            Some(50),
+            vec![
+                Operand::FunctionControl(FunctionControl::NONE),
+                Operand::IdRef(51),
+            ],
+        )),
+        end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
+        parameters: vec![],
+        blocks: vec![Block {
+            label: Some(Instruction::new(Op::Label, None, Some(52), vec![])),
+            instructions: vec![Instruction::new(
+                Op::InBoundsAccessChain,
+                Some(ptr_uchar),
+                Some(chain),
+                vec![Operand::IdRef(var), Operand::IdRef(one)],
+            )],
+        }],
+    });
+
+    let mut ctx = crate::passes::Ctx::new(module);
+    run_idempotent(&mut ctx, |c| insert_single_member_wrapper_zero(c));
+
+    let chain_inst = &ctx.module.functions[0].blocks[0].instructions[0];
+    assert_eq!(chain_inst.operands.len(), 3, "a member index was inserted");
+    assert_eq!(chain_inst.operands[0], Operand::IdRef(var));
+    assert_eq!(chain_inst.operands[2], Operand::IdRef(one));
+    let Operand::IdRef(member) = chain_inst.operands[1] else {
+        panic!("inserted operand is not an id reference");
+    };
+    let definition = ctx
+        .new_globals
+        .iter()
+        .chain(ctx.module.types_global_values.iter())
+        .find(|instruction| instruction.result_id == Some(member))
+        .expect("inserted member index is a declared constant");
+    assert_eq!(definition.class.opcode, Op::Constant);
+    assert_eq!(
+        definition.operands,
+        vec![Operand::LiteralBit32(0)],
+        "the inserted index is the constant zero for member 0"
+    );
+}
+
+#[test]
 fn private_low_byte_word_load_reads_only_declared_byte() {
     let uchar = 1;
     let uint = 2;

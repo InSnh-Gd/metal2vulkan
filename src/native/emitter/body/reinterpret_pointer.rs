@@ -299,8 +299,7 @@ impl Emitter {
             _ => false,
         };
         if self.bda_device_pointers
-            && ((*pointee == LlType::Int(64)
-                && self.bda_phi_value_is_addressable(&object.value))
+            && ((*pointee == LlType::Int(64) && self.bda_phi_value_is_addressable(&object.value))
                 || (matches!(pointee, LlType::Ptr(1 | 2))
                     && matches!(object_ty, LlType::Ptr(1 | 2))
                     && object_has_concrete_bda))
@@ -1808,6 +1807,136 @@ impl Emitter {
         Ok(true)
     }
 
+    /// Store-side twin of [`Self::emit_trailing_byte_array_integer_load`]: a wider value written
+    /// through a byte-view pointer (`store float, ptr %byte_view`) is split into its little-endian
+    /// bytes and each byte is stored through the same replayed path. Byte-exact: the pointer's own
+    /// declared pointee is one byte, so the only faithful write of the object's bytes is the sequence
+    /// of the bytes it is made of.
+    pub(in crate::native::emitter) fn emit_trailing_byte_array_integer_store(
+        &mut self,
+        object: &TypedValue,
+        ptr: &TypedValue,
+        object_ty: &LlType,
+        pointee: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        if self.resolve_type(pointee)? != LlType::Int(8) {
+            return Ok(false);
+        }
+        let LlValue::Local(pointer_name) = &ptr.value else {
+            return Ok(false);
+        };
+        let Some(provenance) = self.gep_provenance.get(pointer_name).cloned() else {
+            return Ok(false);
+        };
+        let storage = self.pointer_storage_for(&ptr.value, provenance.addrspace)?;
+        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
+            return Ok(false);
+        }
+        let (bits, needs_bitcast) = match self.resolve_type(object_ty)? {
+            LlType::Int(bits) if bits != 0 && bits % 8 == 0 => (bits, false),
+            LlType::Float => (32, true),
+            LlType::Half => (16, true),
+            _ => return Ok(false),
+        };
+        let byte_count = bits / 8;
+        if provenance.indices.len() < 2 {
+            return Ok(false);
+        }
+        let Some(first_byte) = const_index(provenance.indices.last()) else {
+            return Ok(false);
+        };
+        let parent = self.resolve_type(&gep_pointee(
+            &provenance.source_ty,
+            &provenance.indices[..provenance.indices.len() - 1],
+        )?)?;
+        let LlType::Array(element, length) = parent else {
+            return Ok(false);
+        };
+        if self.resolve_type(&element)? != LlType::Int(8)
+            || first_byte
+                .checked_add(byte_count)
+                .is_none_or(|end| end > length)
+        {
+            return Ok(false);
+        }
+
+        let int_ty = self.type_id(&LlType::Int(bits))?;
+        let byte_ty = self.type_id(&LlType::Int(8))?;
+        let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
+        let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
+        let word = if needs_bitcast {
+            let word = self.fresh();
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(int_ty),
+                Some(word),
+                vec![Operand::IdRef(object_id)],
+            ));
+            word
+        } else {
+            object_id
+        };
+        let llvm_byte = provenance.indices.last().map(|index| index.value.clone());
+        let index_path = provenance
+            .access_indices
+            .clone()
+            .filter(|indices| {
+                indices
+                    .last()
+                    .is_some_and(|index| Some(&index.value) == llvm_byte.as_ref())
+            })
+            .unwrap_or(gep_spirv_indices(&provenance.indices)?);
+        for byte in 0..byte_count {
+            let shifted = if byte == 0 {
+                word
+            } else {
+                let amount = self.const_signed_int(bits, i64::from(byte * 8))?;
+                let shifted = self.fresh();
+                instructions.push(Self::inst(
+                    Op::ShiftRightLogical,
+                    Some(int_ty),
+                    Some(shifted),
+                    vec![Operand::IdRef(word), Operand::IdRef(amount)],
+                ));
+                shifted
+            };
+            let value = if bits == 8 {
+                shifted
+            } else {
+                let narrowed = self.fresh();
+                instructions.push(Self::inst(
+                    Op::UConvert,
+                    Some(byte_ty),
+                    Some(narrowed),
+                    vec![Operand::IdRef(shifted)],
+                ));
+                narrowed
+            };
+            let mut indices = index_path.clone();
+            let last = indices.last_mut().expect("checked non-empty index path");
+            last.value = LlValue::Int(u64::from(first_byte + byte));
+            let mut operands = vec![Operand::IdRef(provenance.root)];
+            for index in &indices {
+                operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
+            }
+            let byte_ptr = self.fresh();
+            instructions.push(Self::inst(
+                Op::InBoundsAccessChain,
+                Some(byte_ptr_ty),
+                Some(byte_ptr),
+                operands,
+            ));
+            instructions.push(Self::inst(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(byte_ptr), Operand::IdRef(value)],
+            ));
+        }
+        Ok(true)
+    }
+
     /// Reconstruct an integer load whose LLVM GEP selects one byte inside a fixed byte-array leaf
     /// of Function/Private aggregate storage. Logical SPIR-V cannot widen that leaf pointer or walk
     /// to its sibling bytes with `OpPtrAccessChain`; replay the aggregate path once per byte and
@@ -1858,12 +1987,28 @@ impl Emitter {
         let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
         let result_ty_id = self.type_id(result_ty)?;
         let mut acc = None;
+        // Replay the index list the GEP actually emitted, not a freshly re-derived one: the leading
+        // LLVM stride index is dropped from SPIR-V only when the base pointer really points straight
+        // at `source_ty`. A byte-view base that points at a single-member wrapper (`{[8 x i8]}`) keeps
+        // that member step, and replaying without it would select member `byte` of a one-member
+        // struct. The recorded list is only usable when its last index is the byte this load names;
+        // otherwise fall back to the old derivation.
+        let llvm_byte = provenance.indices.last().map(|index| index.value.clone());
+        let index_path = provenance
+            .access_indices
+            .clone()
+            .filter(|indices| {
+                indices
+                    .last()
+                    .is_some_and(|index| Some(&index.value) == llvm_byte.as_ref())
+            })
+            .unwrap_or(gep_spirv_indices(&provenance.indices)?);
         for byte in 0..byte_count {
-            let mut indices = provenance.indices.clone();
+            let mut indices = index_path.clone();
             let last = indices.last_mut().expect("checked non-empty index path");
             last.value = LlValue::Int(u64::from(first_byte + byte));
             let mut operands = vec![Operand::IdRef(provenance.root)];
-            for index in gep_spirv_indices(&indices)? {
+            for index in &indices {
                 operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
             }
             let byte_ptr = self.fresh();

@@ -1700,3 +1700,91 @@ pub(in crate::passes) fn reroot_demoted_array_element_overindex(ctx: &mut Ctx, e
             Operand::IdRef(array_id);
     }
 }
+
+/// Insert the member-0 descent a single-member wrapper needs before the GEP's own indices.
+///
+/// A byte-view local (`%cell = type { [8 x i8] }`) is sometimes indexed as if the pointer already
+/// pointed at the inner aggregate: `AC %cell %i` where `%i` is a byte or a stride. Logical SPIR-V
+/// reads that first index as a STRUCT MEMBER, so `%i == 1` selects member 1 of a one-member
+/// structure and a dynamic `%i` is not even a legal struct index. The inner aggregate is member 0,
+/// which sits at byte offset 0, so `AC %cell %uint_0 %i...` addresses exactly the same bytes and
+/// walks to exactly the declared result pointee.
+///
+/// Floor-safe by construction: only a chain whose CURRENT index list fails to walk to its declared
+/// result pointee is touched, and only when prefixing a constant 0 makes the same walk succeed. A
+/// valid module never matches, and the repair changes no address.
+pub(in crate::passes) fn insert_single_member_wrapper_zero(ctx: &mut Ctx) {
+    let mut ptr_info: HashMap<Word, (StorageClass, Word)> = HashMap::new();
+    for instruction in ctx
+        .new_globals
+        .iter()
+        .chain(ctx.module.types_global_values.iter())
+    {
+        if instruction.class.opcode == Op::TypePointer {
+            if let (Some(id), Some(Operand::StorageClass(storage)), Some(Operand::IdRef(pointee))) = (
+                instruction.result_id,
+                instruction.operands.first(),
+                instruction.operands.get(1),
+            ) {
+                ptr_info.insert(id, (*storage, *pointee));
+            }
+        }
+    }
+    if ptr_info.is_empty() {
+        return;
+    }
+    let mut edits: Vec<(usize, usize, usize)> = Vec::new();
+    for function_idx in 0..ctx.module.functions.len() {
+        let value_types = function_value_types(ctx, function_idx);
+        for (block_idx, block) in ctx.module.functions[function_idx].blocks.iter().enumerate() {
+            for (inst_idx, inst) in block.instructions.iter().enumerate() {
+                if !matches!(inst.class.opcode, Op::InBoundsAccessChain | Op::AccessChain) {
+                    continue;
+                }
+                let (Some(result_type), Some(Operand::IdRef(base))) =
+                    (inst.result_type, inst.operands.first())
+                else {
+                    continue;
+                };
+                let indices = &inst.operands[1..];
+                if indices.is_empty() {
+                    continue;
+                }
+                let Some(&(_, result_pointee)) = ptr_info.get(&result_type) else {
+                    continue;
+                };
+                let Some(base_ptr_type) = value_types.get(base).copied() else {
+                    continue;
+                };
+                let Some(&(_, base_pointee)) = ptr_info.get(&base_ptr_type) else {
+                    continue;
+                };
+                let Some(wrapper) = type_def_of(ctx, base_pointee) else {
+                    continue;
+                };
+                if wrapper.class.opcode != Op::TypeStruct || wrapper.operands.len() != 1 {
+                    continue;
+                }
+                let Some(Operand::IdRef(member)) = wrapper.operands.first() else {
+                    continue;
+                };
+                if walk_into_type(ctx, base_pointee, indices) == Some(result_pointee) {
+                    continue;
+                }
+                // Member 0 is where the GEP's own first index was meant to land.
+                if walk_into_type(ctx, *member, indices) == Some(result_pointee) {
+                    edits.push((function_idx, block_idx, inst_idx));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return;
+    }
+    let member0 = ctx.const_uint(0);
+    for (function_idx, block_idx, inst_idx) in edits {
+        ctx.module.functions[function_idx].blocks[block_idx].instructions[inst_idx]
+            .operands
+            .insert(1, Operand::IdRef(member0));
+    }
+}

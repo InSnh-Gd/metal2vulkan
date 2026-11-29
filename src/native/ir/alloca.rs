@@ -109,8 +109,18 @@ impl LlModule {
                     .filter(|ty| self.is_local_alloca_reinterpret_candidate(original, ty))
                     .collect::<Vec<_>>();
                 if let [candidate] = candidates.as_slice() {
+                    // A view whose every leaf is `i8` (a bare byte array or a struct wrapping one,
+                    // e.g. LLVM's `%0 = type { [8 x i8] }` bitcast view of a union) IS the
+                    // allocation's byte image. Model the storage as the flat byte array so the
+                    // byte-addressed load/store path keeps every other view at its exact byte
+                    // offset; a struct wrapper would route typed accesses through a chain whose
+                    // declared leaf is a byte but whose result pointer is the wider type.
+                    let chosen = match self.byte_view_wrapper_len(candidate) {
+                        Some(size) => LlType::Array(Box::new(LlType::Int(8)), size),
+                        None => candidate.clone(),
+                    };
                     self.local_alloca_pointees
-                        .insert((f.name.clone(), name), candidate.clone());
+                        .insert((f.name.clone(), name), chosen);
                 } else if candidates.len() > 1 {
                     // Conflicting same-size views of one alloca (e.g. a union staged through both an
                     // `{ i64 }` and a `{ {i32}, {i32} }` reinterpret). A single struct view can't
@@ -119,13 +129,14 @@ impl LlModule {
                     // assembled load/store path. Only force it when the views themselves include an
                     // i8-array (the byte-fill idiom), so exotic multi-struct sets that validate
                     // structurally today keep their current model.
-                    let byte_view = candidates.iter().find(|ty| {
-                        matches!(self.resolve_known_type(ty),
-                                 LlType::Array(elem, _) if *elem == LlType::Int(8))
-                    });
-                    if let Some(byte_view) = byte_view {
-                        self.local_alloca_pointees
-                            .insert((f.name.clone(), name), byte_view.clone());
+                    let byte_view = candidates
+                        .iter()
+                        .find_map(|ty| self.byte_view_wrapper_len(ty));
+                    if let Some(size) = byte_view {
+                        self.local_alloca_pointees.insert(
+                            (f.name.clone(), name),
+                            LlType::Array(Box::new(LlType::Int(8)), size),
+                        );
                     }
                 }
             }
@@ -163,6 +174,38 @@ impl LlModule {
             return false;
         };
         original_size == candidate_size
+    }
+
+    /// Byte count of a view that IS a byte image: a bare `[N x i8]` array, or a single-member
+    /// struct wrapping an all-`i8` aggregate (LLVM's `%0 = type { [8 x i8] }` bitcast view of a
+    /// byte-exact slot). All-i8 aggregates have alignment 1 at every level, so their size is exact
+    /// and a flat `[N x i8]` array is byte-identical to the declared layout.
+    fn byte_view_wrapper_len(&self, ty: &LlType) -> Option<u32> {
+        let ty = self.resolve_known_type(ty);
+        match &ty {
+            LlType::Array(elem, len) if elem.as_ref() == &LlType::Int(8) => Some(*len),
+            LlType::Struct(fields) => match fields.as_slice() {
+                [field] => self.byte_image_len(field),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Byte count of a resolved type whose every leaf is `i8`.
+    fn byte_image_len(&self, ty: &LlType) -> Option<u32> {
+        match self.resolve_known_type(ty) {
+            LlType::Int(8) => Some(1),
+            LlType::Array(elem, len) => self.byte_image_len(&elem)?.checked_mul(len),
+            LlType::Struct(fields) => {
+                let mut total: u32 = 0;
+                for field in &fields {
+                    total = total.checked_add(self.byte_image_len(field)?)?;
+                }
+                Some(total)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn resolve_known_type(&self, ty: &LlType) -> LlType {

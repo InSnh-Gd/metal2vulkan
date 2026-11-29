@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 mod air_struct_offsets;
 mod body;
+mod byte_image_calls;
 mod control;
 pub(super) mod functions;
 mod helpers;
@@ -126,6 +127,9 @@ pub(super) struct Emitter {
     pointer_storage: HashMap<String, StorageClass>,
     pointer_pointees: HashMap<String, LlType>,
     local_alloca_pointees: HashMap<String, LlType>,
+    /// `(callee, parameter)` pairs that receive a byte-image local pointer. Their ABI is the
+    /// allocation root pointer plus a trailing `i64` byte cursor (see `byte_image_calls`).
+    byte_image_param_pointees: HashMap<(String, String), LlType>,
     pointer_nullness: HashMap<String, Word>,
     /// BDA-mode integer sources for `inttoptr` results in the current function. Collected from the
     /// typed graph before block emission so a loop-header address phi can reserve a backedge value
@@ -399,6 +403,11 @@ struct GepProvenance {
     addrspace: u32,
     source_ty: LlType,
     indices: Vec<TypedValue>,
+    /// The index list this GEP actually emitted into SPIR-V, which drops, keeps or prefixes the
+    /// leading LLVM stride index depending on what the base pointer really points to. Byte-level
+    /// replay of one leaf ([`Emitter::emit_trailing_byte_array_integer_load`]) must walk the same
+    /// path, or it lands a member index on a wrapper struct that has only one member.
+    access_indices: Option<Vec<TypedValue>>,
     root_indices: Option<Vec<TypedValue>>,
     root_is_indexed_container: bool,
 }
@@ -605,6 +614,7 @@ impl Emitter {
         // would not be known to need the raw byte model and would be handed the bare buffer root.
         ir.propagate_raw_buffer_params();
         ir.propagate_trusted_ro_bda();
+        let byte_image_param_pointees = byte_image_calls::infer_byte_image_param_pointees(&ir);
         let opaque_resource_pointer_values =
             functions::opaque_resource_pointer_values_by_function(&ir);
         let air_data_layout = ir.air_data_layout.clone();
@@ -670,6 +680,7 @@ impl Emitter {
             pointer_storage: HashMap::new(),
             pointer_pointees: HashMap::new(),
             local_alloca_pointees: HashMap::new(),
+            byte_image_param_pointees,
             pointer_nullness: HashMap::new(),
             bda_inttoptr_sources: HashMap::new(),
             bda_integer_bounds: HashMap::new(),
@@ -3031,11 +3042,16 @@ impl Emitter {
                     continue;
                 }
                 let callee = &functions[callee_index];
-                let carries_cursor =
-                    call.args
-                        .iter()
-                        .zip(&callee.params)
-                        .any(|(argument, (parameter, _))| {
+                let byte_image_cursor =
+                    call.args.iter().zip(&callee.params).any(
+                        |(_, (parameter, _))| {
+                            self.byte_image_param_pointees
+                                .contains_key(&(callee.name.clone(), parameter.clone()))
+                        },
+                    );
+                let carries_cursor = byte_image_cursor
+                    || call.args.iter().zip(&callee.params).any(
+                        |(argument, (parameter, _))| {
                             let LlValue::Local(name) = &argument.value else {
                                 return false;
                             };
@@ -3046,7 +3062,8 @@ impl Emitter {
                                     .contains(&(callee.name.clone(), parameter.clone()))
                                 && !(caller_is_entry
                                     && caller.params.iter().any(|(param, _)| param == name))
-                        });
+                        },
+                    );
                 if carries_cursor {
                     successors[caller_index].insert(callee_index);
                 }

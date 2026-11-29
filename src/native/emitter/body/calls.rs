@@ -170,6 +170,7 @@ impl Emitter {
                         ty: LlType::Int(32),
                         value: LlValue::Int(0),
                     }],
+                    access_indices: None,
                     root_indices: None,
                     root_is_indexed_container: true,
                 },
@@ -325,6 +326,7 @@ impl Emitter {
                 addrspace,
                 source_ty: pointee,
                 indices: vec![],
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: false,
             },
@@ -537,7 +539,15 @@ impl Emitter {
             .map(|(_, argument, _)| argument.value.clone())
             .collect::<Vec<_>>();
         let mut ids = Vec::with_capacity(args.len() + nullness_args.len());
+        let mut cursor_args = Vec::new();
         for (index, arg, (param_name, param_ty)) in args {
+            if let Some((root, cursor)) =
+                self.byte_image_call_args(&call.callee, &param_name, &arg, instructions)?
+            {
+                ids.push(root);
+                cursor_args.push(cursor);
+                continue;
+            }
             if let Some(id) = self.data_buffer_array_call_arg_id(
                 &call.callee,
                 &param_name,
@@ -613,6 +623,7 @@ impl Emitter {
             self.refuse_undelivered_raw_cursor(&call.callee, &param_name, &param_ty, &arg)?;
             ids.push(self.value_id_in(&arg.value, &arg.ty, instructions)?);
         }
+        ids.extend(cursor_args);
         for value in &nullness_args {
             ids.push(self.pointer_call_arg_nullness_id(value)?);
         }

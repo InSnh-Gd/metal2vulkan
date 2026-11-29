@@ -492,6 +492,7 @@ impl Emitter {
                         source_ty
                     },
                     indices: logical_indices,
+                    access_indices: None,
                     root_indices: None,
                     root_is_indexed_container: previous_root_is_indexed_container
                         || self.is_indexed_container_root(root, None),
@@ -627,6 +628,7 @@ impl Emitter {
                         addrspace: provenance_addrspace,
                         source_ty: source_ty.clone(),
                         indices: indices.clone(),
+                        access_indices: None,
                         root_indices: None,
                         root_is_indexed_container: previous_root_is_indexed_container
                             || self.is_indexed_container_root(root, None),
@@ -833,6 +835,7 @@ impl Emitter {
                     source_ty
                 },
                 indices: entry_metadata_indices.unwrap_or(indices),
+                access_indices: Some(access_indices.clone()),
                 root_indices: (composed_root_indices.is_some()
                     || member0_array_element_root_indices.is_some())
                 .then(|| access_indices.clone()),
@@ -1124,6 +1127,7 @@ impl Emitter {
                     ty: LlType::Int(32),
                     value: LlValue::Int(target_index),
                 }],
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: provenance.root_is_indexed_container,
             },
@@ -1219,6 +1223,7 @@ impl Emitter {
                 addrspace: provenance.addrspace,
                 source_ty: provenance.source_ty.clone(),
                 indices: member_path,
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: provenance.root_is_indexed_container,
             },
@@ -1350,6 +1355,7 @@ impl Emitter {
                 addrspace,
                 source_ty: source_ty.clone(),
                 indices: indices.to_vec(),
+                access_indices: None,
                 root_indices: Some(access_indices),
                 root_is_indexed_container: true,
             },
@@ -1669,6 +1675,7 @@ impl Emitter {
                 addrspace,
                 source_ty,
                 indices: indices.to_vec(),
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: !base_is_vector_pointer,
             },
@@ -1847,6 +1854,7 @@ impl Emitter {
                 addrspace,
                 source_ty: access_pointee,
                 indices: access_indices,
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: self.is_workgroup_indexed_container_root(root),
             },
@@ -2028,6 +2036,7 @@ impl Emitter {
                 addrspace,
                 source_ty: elem.as_ref().clone(),
                 indices: access_indices,
+                access_indices: None,
                 root_indices: None,
                 root_is_indexed_container: self.is_workgroup_indexed_container_root(root),
             },
