@@ -17,3 +17,4 @@ metal2vulkan = { path = "../metal2vulkan", features = ["serde"] }
 metal2vulkan-air = { path = "../metal2vulkan-air", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true

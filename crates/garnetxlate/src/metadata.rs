@@ -12,7 +12,7 @@ use metal2vulkan::vk;
 use serde::Serialize;
 
 use crate::air_inspect::AirCapabilitySummary;
-use crate::device_profile::GARNETX_ABI_VERSION;
+use crate::device_profile::{profile_fingerprint_bytes, GARNETX_ABI_VERSION};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -133,7 +133,7 @@ pub fn serialize_compute_meta(
     let meta = PipelineMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "compute",
-        profile_fingerprint: hex(&profile.fingerprint()),
+        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_multi_level_rt)),
         push_window: profile.push_window(),
         binds_kernel_buffers: profile.binds_kernel_buffers(),
         private_arena_slot_bytes: extract_private_arena_slot_bytes(&pipeline.dependencies),
@@ -163,7 +163,7 @@ pub fn serialize_render_meta(
     let meta = PipelineMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "render",
-        profile_fingerprint: hex(&profile.fingerprint()),
+        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_multi_level_rt)),
         push_window: profile.push_window(),
         binds_kernel_buffers: profile.binds_kernel_buffers(),
         private_arena_slot_bytes: extract_private_arena_slot_bytes(&pipeline.dependencies),
@@ -209,7 +209,7 @@ pub fn serialize_standalone_meta(
     let meta = StandaloneMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "standalone",
-        profile_fingerprint: hex(&profile.fingerprint()),
+        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_multi_level_rt)),
         push_window: profile.push_window(),
         binds_kernel_buffers: profile.binds_kernel_buffers(),
         uses_multi_level_rt: caps.uses_multi_level_rt,

@@ -634,3 +634,16 @@ pub fn build_device(profile: &GarnetxV4DeviceProfile) -> Result<(Device, bool), 
     let device = Device::from_queries(desc, DevicePolicy::default()).map_err(|e| e.to_string())?;
     Ok((device, multi_level_rt))
 }
+
+/// Computes the 32-byte ABI v4 device profile fingerprint, folding Garnet-specific extension
+/// flags (such as RT-MLAS `multi_level_rt`) into the upstream `DeviceProfile::fingerprint()`.
+pub fn profile_fingerprint_bytes(device: &Device, multi_level_rt: bool) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let base = device.profile().fingerprint();
+    let mut hasher = Sha256::new();
+    hasher.update(b"garnetx-v4-profile\0");
+    hasher.update(GARNETX_ABI_VERSION.to_le_bytes());
+    hasher.update(base);
+    hasher.update([u8::from(multi_level_rt)]);
+    hasher.finalize().into()
+}

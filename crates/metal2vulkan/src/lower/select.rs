@@ -1927,6 +1927,7 @@ fn identity_refusal(plan: &Plan) -> Option<String> {
                 | PushField::StencilBit
                 | PushField::RenderTargetArrayLength
                 | PushField::PrivateArenaAddress
+                | PushField::InstanceCount(_)
                 | PushField::ViewportCount
                 | PushField::IndirectRange
                 | PushField::IndirectSequence
@@ -2040,14 +2041,15 @@ fn identity_refusal(plan: &Plan) -> Option<String> {
             ));
         }
     }
-    // A bound kernel's storage views are set 0's storage buffers, one a view slot.
+    // A bound kernel's storage views and ray-query acceleration structures are set 0's descriptors.
     let bound = match views {
         true => (plan.slots.iter().flatten())
             .filter(|c| c.form == BufferForm::Descriptor)
             .count() as u64,
         false => 0,
     };
-    if plan.descriptors.descriptors() != bound
+    let accel = u64::from(plan.descriptors.acceleration_structures);
+    if plan.descriptors.descriptors() != bound + accel
         || u64::from(plan.descriptors.storage_buffers) != bound
     {
         return Some("a resource bound through a descriptor".to_owned());

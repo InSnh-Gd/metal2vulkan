@@ -72,16 +72,16 @@ fn positions(f: MatMul2dFn) -> Option<Positions> {
 /// The bytes of one element of `t`, for the element types modeled.
 fn elem_bytes(t: DataType) -> Option<u64> {
     match t {
-        DataType::Float32 | DataType::Int32 => Some(4),
+        DataType::Float32 | DataType::Int32 | DataType::UInt32 => Some(4),
         DataType::Float16 | DataType::BFloat16 => Some(2),
-        DataType::Int8 | DataType::Fp8E4M3 | DataType::Fp8E5M2 => Some(1),
+        DataType::Int8 | DataType::UInt8 | DataType::Fp8E4M3 | DataType::Fp8E5M2 => Some(1),
         _ => None,
     }
 }
 
 /// Whether a product of these element types (left, right, destination) is modeled, as measured:
 /// float, half, or bfloat inputs into float, 8-bit float inputs (both e4m3 or both e5m2) into
-/// float, and `int8_t` inputs into `int32_t`.
+/// float, `int8_t` inputs into `int32_t`, and `uint8_t` inputs into `int32_t` or `uint32_t`.
 fn modeled_types(types: [DataType; 3]) -> bool {
     matches!(
         types,
@@ -91,6 +91,8 @@ fn modeled_types(types: [DataType; 3]) -> bool {
             | [DataType::Fp8E4M3, DataType::Fp8E4M3, DataType::Float32]
             | [DataType::Fp8E5M2, DataType::Fp8E5M2, DataType::Float32]
             | [DataType::Int8, DataType::Int8, DataType::Int32]
+            | [DataType::UInt8, DataType::UInt8, DataType::Int32]
+            | [DataType::UInt8, DataType::UInt8, DataType::UInt32]
     )
 }
 
@@ -643,9 +645,9 @@ fn elem_ty(out: &mut Out<'_>, t: DataType, m: &mut Meter) -> Result<TypeId, Erro
     match t {
         DataType::Float32 => out.ty(Type::Float, m),
         DataType::Float16 => out.ty(Type::Half, m),
-        DataType::Int32 => out.int_ty(32, m),
+        DataType::Int32 | DataType::UInt32 => out.int_ty(32, m),
         DataType::BFloat16 => out.int_ty(16, m),
-        DataType::Int8 => out.int_ty(8, m),
+        DataType::Int8 | DataType::UInt8 => out.int_ty(8, m),
         _ => Err(invariant("a lowered matmul2d element type")),
     }
 }
@@ -656,7 +658,7 @@ fn load_wide(out: &mut Out<'_>, t: DataType, ptr: Value, m: &mut Meter) -> Resul
     let f32t = out.ty(Type::Float, m)?;
     match t {
         DataType::Float32 => out.load(f32t, ptr, 4, m),
-        DataType::Int32 => out.load(i32t, ptr, 4, m),
+        DataType::Int32 | DataType::UInt32 => out.load(i32t, ptr, 4, m),
         DataType::Float16 => {
             let half = out.ty(Type::Half, m)?;
             let h = out.load(half, ptr, 2, m)?;
@@ -674,6 +676,11 @@ fn load_wide(out: &mut Out<'_>, t: DataType, ptr: Value, m: &mut Meter) -> Resul
             let i8t = out.int_ty(8, m)?;
             let b = out.load(i8t, ptr, 1, m)?;
             out.cast(CastOp::SExt, b, i32t, m)
+        }
+        DataType::UInt8 => {
+            let i8t = out.int_ty(8, m)?;
+            let b = out.load(i8t, ptr, 1, m)?;
+            out.cast(CastOp::ZExt, b, i32t, m)
         }
         DataType::Fp8E4M3 | DataType::Fp8E5M2 => {
             let i8t = out.int_ty(8, m)?;
@@ -971,5 +978,18 @@ fn tensor_op(
         Tensor::InitStrided { .. } => tensor::init(out, args, rank, m).map(|()| None),
         Tensor::Slice => tensor::copy(out, args, rank, m).map(|()| None),
         Tensor::DescriptorSize => Err(invariant("a tensor size lowered as a body")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matmul2d_models_uint8_into_int32_and_uint32() {
+        assert_eq!(elem_bytes(DataType::UInt8), Some(1));
+        assert_eq!(elem_bytes(DataType::UInt32), Some(4));
+        assert!(modeled_types([DataType::UInt8, DataType::UInt8, DataType::Int32]));
+        assert!(modeled_types([DataType::UInt8, DataType::UInt8, DataType::UInt32]));
     }
 }

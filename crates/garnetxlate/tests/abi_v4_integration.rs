@@ -409,6 +409,39 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
     assert_eq!(json["capabilities"]["uses_multi_level_rt"], true);
     assert_eq!(json["capabilities"]["max_rt_levels"], 3);
     garnetx_free(jptr, jlen);
+
+    // With RayQuery unlocked under IdentityDomains, multi-level RT AIR translates to valid SPIR-V.
+    let mut spv_ptr = ptr::null_mut();
+    let mut spv_len = 0usize;
+    let mut meta_ptr = ptr::null_mut();
+    let mut meta_len = 0usize;
+    let opts = GarnetxV4CompileOptions::default();
+    let rc_t = garnetx_v4_translate_stage(
+        bc.as_ptr(),
+        bc.len(),
+        ptr::null(),
+        0,
+        ptr::null(),
+        0,
+        &p,
+        &opts,
+        &mut spv_ptr,
+        &mut spv_len,
+        &mut meta_ptr,
+        &mut meta_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_t, GARNETX_RC_OK, "translate ml_rt_kernel failed: {}", err_str(&err));
+    let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+    run_spirv_val(spv);
+    let meta: serde_json::Value =
+        serde_json::from_slice(unsafe { slice::from_raw_parts(meta_ptr, meta_len) }).unwrap();
+    assert_eq!(meta["uses_multi_level_rt"], true);
+    assert_eq!(meta["max_rt_levels"], 3);
+    assert_eq!(meta["device_multi_level_rt_enabled"], true);
+    garnetx_free(spv_ptr, spv_len);
+    garnetx_free(meta_ptr, meta_len);
 }
 
 #[test]

@@ -306,8 +306,8 @@ pub extern "C" fn garnetx_v4_profile_fingerprint(
         if out_sha256.is_null() {
             return Err((GARNETX_RC_BAD_ARGS, "out_sha256 is null".to_owned()));
         }
-        let (device, _) = read_profile(profile)?;
-        let fp = device.profile().fingerprint();
+        let (device, multi_level_rt) = read_profile(profile)?;
+        let fp = device_profile::profile_fingerprint_bytes(&device, multi_level_rt);
         unsafe {
             ptr::copy_nonoverlapping(fp.as_ptr(), out_sha256, 32);
         }
