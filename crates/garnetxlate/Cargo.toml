@@ -1,0 +1,19 @@
+[package]
+name = "garnetxlate"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+publish = false
+description = "C ABI v4 dynamic translator facade over metal2vulkan v0.2.0 for GarnetMetal"
+
+[lib]
+name = "garnetxlate"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+metal2vulkan = { path = "../metal2vulkan", features = ["serde"] }
+metal2vulkan-air = { path = "../metal2vulkan-air", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true

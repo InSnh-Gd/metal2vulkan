@@ -1,0 +1,196 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+/* garnetxlate C ABI header (ABI version 4: pure-Rust AIR/metallib v0.2.0). */
+
+#ifndef GARNETXLATE_H
+#define GARNETXLATE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GARNETX_ABI_VERSION 4u
+
+#define GARNETX_RC_OK       0
+#define GARNETX_RC_REFUSED  1
+#define GARNETX_RC_PANIC    2
+#define GARNETX_RC_BAD_ARGS 3
+
+#define GARNETX_V4_STAGE_VERTEX   0u
+#define GARNETX_V4_STAGE_FRAGMENT 1u
+#define GARNETX_V4_STAGE_KERNEL   2u
+#define GARNETX_V4_STAGE_OBJECT   3u
+#define GARNETX_V4_STAGE_MESH     4u
+
+/* GarnetxV4DeviceProfile::feature_flags bits */
+#define GARNETX_V4_FEAT_BUFFER_DEVICE_ADDRESS    (1ull << 0)
+#define GARNETX_V4_FEAT_SHADER_INT64             (1ull << 1)
+#define GARNETX_V4_FEAT_SHADER_FLOAT16           (1ull << 2)
+#define GARNETX_V4_FEAT_SHADER_INT16             (1ull << 3)
+#define GARNETX_V4_FEAT_SHADER_INT8              (1ull << 4)
+#define GARNETX_V4_FEAT_NULL_DESCRIPTOR          (1ull << 5)
+#define GARNETX_V4_FEAT_SCALAR_BLOCK_LAYOUT      (1ull << 6)
+#define GARNETX_V4_FEAT_SUBGROUP_SIZE_CONTROL    (1ull << 7)
+#define GARNETX_V4_FEAT_COMPUTE_FULL_SUBGROUPS   (1ull << 8)
+#define GARNETX_V4_FEAT_ZERO_INIT_WORKGROUP_MEM  (1ull << 9)
+#define GARNETX_V4_FEAT_PIPELINE_ROBUSTNESS      (1ull << 10)
+#define GARNETX_V4_FEAT_ROBUST_BUFFER_ACCESS2    (1ull << 11)
+#define GARNETX_V4_FEAT_ROBUST_BUFFER_UAB        (1ull << 12)
+#define GARNETX_V4_FEAT_ROBUST_IMAGE_ACCESS2     (1ull << 13)
+#define GARNETX_V4_FEAT_RAY_QUERY                (1ull << 14)
+#define GARNETX_V4_FEAT_ACCEL_STRUCT             (1ull << 15)
+#define GARNETX_V4_FEAT_MULTI_LEVEL_RT           (1ull << 16)
+#define GARNETX_V4_FEAT_MESH_SHADER              (1ull << 17)
+#define GARNETX_V4_FEAT_TESSELLATION             (1ull << 18)
+#define GARNETX_V4_FEAT_STORAGE_IMAGE_READ_WO    (1ull << 19)
+#define GARNETX_V4_FEAT_STORAGE_IMAGE_WRITE_WO   (1ull << 20)
+#define GARNETX_V4_FEAT_SHADER_RESOURCE_MIN_LOD  (1ull << 21)
+#define GARNETX_V4_FEAT_FRAGMENT_STORES_ATOMICS  (1ull << 22)
+#define GARNETX_V4_FEAT_VERTEX_STORES_ATOMICS    (1ull << 23)
+#define GARNETX_V4_FEAT_DESCRIPTOR_INDEXING      (1ull << 24)
+#define GARNETX_V4_FEAT_MAINTENANCE4             (1ull << 25)
+#define GARNETX_V4_FEAT_SYNCHRONIZATION2         (1ull << 26)
+#define GARNETX_V4_FEAT_VULKAN_MEMORY_MODEL      (1ull << 27)
+#define GARNETX_V4_FEAT_STORAGE_16BIT            (1ull << 28)
+#define GARNETX_V4_FEAT_STORAGE_8BIT             (1ull << 29)
+#define GARNETX_V4_FEAT_INT64_ATOMICS            (1ull << 30)
+
+/* GarnetxV4CompileOptions::flags bits */
+#define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)
+#define GARNETX_V4_OPT_STANDALONE_STAGE  (1u << 1)
+
+typedef struct GarnetxV4LinkedModule {
+    const uint8_t *symbol;
+    size_t symbol_len;
+    const uint8_t *air;
+    size_t air_len;
+} GarnetxV4LinkedModule;
+
+typedef struct GarnetxV4DeviceProfile {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t api_version;
+    uint32_t max_push_constants_size;
+    uint32_t subgroup_size;
+    uint32_t min_subgroup_size;
+    uint32_t max_subgroup_size;
+    uint32_t max_compute_shared_memory_size;
+    uint32_t max_compute_workgroup_invocations;
+    uint32_t max_compute_workgroup_size_x;
+    uint32_t max_compute_workgroup_size_y;
+    uint32_t max_compute_workgroup_size_z;
+    uint32_t min_storage_buffer_offset_alignment;
+    uint32_t max_storage_buffer_range;
+    uint64_t feature_flags;
+    uint64_t reserved;
+} GarnetxV4DeviceProfile;
+
+typedef struct GarnetxV4CompileOptions {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t raster_samples;
+    uint32_t timeout_ms;
+    uint32_t color_format_count;
+    uint32_t color_formats[8];
+    uint32_t depth_format;
+    uint32_t stencil_format;
+    uint32_t reserved0;
+    uint32_t reserved1;
+} GarnetxV4CompileOptions;
+
+uint32_t garnetx_abi_version(void);
+void garnetx_free(uint8_t *ptr, size_t len);
+
+int garnetx_v4_profile_fingerprint(
+    const GarnetxV4DeviceProfile *profile,
+    uint8_t *out_sha256,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_inspect_air(
+    const uint8_t *air,
+    size_t air_len,
+    uint8_t **out_json,
+    size_t *out_json_len,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_translate_stage(
+    const uint8_t *air,
+    size_t air_len,
+    const uint8_t *entry_name,
+    size_t entry_name_len,
+    const GarnetxV4LinkedModule *linked,
+    size_t nlinked,
+    const GarnetxV4DeviceProfile *profile,
+    const GarnetxV4CompileOptions *opts,
+    uint8_t **out_spv,
+    size_t *out_spv_len,
+    uint8_t **out_meta,
+    size_t *out_meta_len,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_translate_render(
+    const uint8_t *vert_air,
+    size_t vert_air_len,
+    const uint8_t *vert_name,
+    size_t vert_name_len,
+    const uint8_t *frag_air,
+    size_t frag_air_len,
+    const uint8_t *frag_name,
+    size_t frag_name_len,
+    const GarnetxV4DeviceProfile *profile,
+    const GarnetxV4CompileOptions *opts,
+    uint8_t **out_vert_spv,
+    size_t *out_vert_spv_len,
+    uint8_t **out_frag_spv,
+    size_t *out_frag_spv_len,
+    uint8_t **out_meta,
+    size_t *out_meta_len,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_specialize_spirv(
+    const uint8_t *spv,
+    size_t spv_len,
+    const uint32_t *spec_ids,
+    const uint32_t *spec_vals,
+    size_t count,
+    uint8_t **out_spv,
+    size_t *out_spv_len,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_texture_word(
+    uint32_t pixel_format,
+    uint32_t swz_r,
+    uint32_t swz_g,
+    uint32_t swz_b,
+    uint32_t swz_a,
+    uint32_t *out_word);
+
+int garnetx_v4_sampler_word(
+    uint32_t min_filter,
+    uint32_t mag_filter,
+    uint32_t mip_filter,
+    uint32_t s_addr,
+    uint32_t t_addr,
+    uint32_t r_addr,
+    uint32_t border_color,
+    uint32_t normalized_coords,
+    float lod_min_clamp,
+    float lod_max_clamp,
+    uint32_t max_anisotropy,
+    uint32_t compare_func,
+    uint32_t reduction_mode,
+    uint32_t *out_word);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GARNETXLATE_H */
