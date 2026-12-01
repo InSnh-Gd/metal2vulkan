@@ -72,7 +72,7 @@ pub use matrix::{MatElem, SimdMatrix};
 pub use mesh::Mesh;
 pub use objects::{
     AccelerationStructure, AsyncCopy, CommandStage, FunctionTable, IndirectCommand, RenderState,
-    Tensor,
+    Tensor, TensorElem,
 };
 #[cfg(test)]
 pub use sig::ImmKind;

@@ -199,6 +199,63 @@ impl AccelerationStructure {
     }
 }
 
+/// Element data type token for direct global tensor read/write intrinsics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TensorElem {
+    /// 32-bit IEEE float (`f32`).
+    F32,
+    /// 16-bit IEEE float (`f16`).
+    F16,
+    /// 16-bit bfloat16 (`bf16`).
+    BF16,
+    /// Signed 32-bit integer (`i32`).
+    I32,
+    /// Unsigned 32-bit integer (`u32`).
+    U32,
+    /// Signed 16-bit integer (`i16`).
+    I16,
+    /// Unsigned 16-bit integer (`u16`).
+    U16,
+    /// Signed 8-bit integer (`i8`).
+    I8,
+    /// Unsigned 8-bit integer (`u8`).
+    U8,
+    /// Packed 4-bit signed integer (two elements per byte, unpacked to signed `i8`).
+    I4,
+    /// Packed 4-bit unsigned integer (two elements per byte, unpacked to unsigned `i8`).
+    U4,
+}
+
+impl TensorElem {
+    fn parse(token: &str) -> Option<TensorElem> {
+        Some(match token {
+            "f32" => TensorElem::F32,
+            "f16" => TensorElem::F16,
+            "bf16" => TensorElem::BF16,
+            "i32" => TensorElem::I32,
+            "u32" => TensorElem::U32,
+            "i16" => TensorElem::I16,
+            "u16" => TensorElem::U16,
+            "i8" => TensorElem::I8,
+            "u8" => TensorElem::U8,
+            "i4" => TensorElem::I4,
+            "u4" => TensorElem::U4,
+            _ => return None,
+        })
+    }
+
+    fn ir_elem(self) -> Elem {
+        match self {
+            TensorElem::F32 => Elem::F32,
+            TensorElem::F16 => Elem::F16,
+            TensorElem::BF16 => Elem::BF16,
+            TensorElem::I32 | TensorElem::U32 => Elem::I32,
+            TensorElem::I16 | TensorElem::U16 => Elem::I16,
+            TensorElem::I8 | TensorElem::U8 | TensorElem::I4 | TensorElem::U4 => Elem::I8,
+        }
+    }
+}
+
 /// Tensor descriptor operations (Apple's opaque tensor ABI; typed signatures only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tensor {
@@ -223,6 +280,46 @@ pub enum Tensor {
     },
     /// `air.slice_private_tensor_private_tensor.s.i32`: `void (ptr, ptr, i16, ptr, ptr)`.
     Slice,
+    /// `air.get_data_pointer_typed_global_tensor.{s,u}.{i32,i64}.{global,constant}`:
+    /// `ptr addrspace(space) (ptr addrspace(space), i16 rank, ptr coords, i8 slice)`.
+    GlobalDataPtr {
+        /// Whether coordinate indices are signed (`s`) rather than unsigned (`u`).
+        signed: bool,
+        /// Whether coordinate indices are 64-bit (`i64`) rather than 32-bit (`i32`).
+        wide_index: bool,
+        /// Address space of the tensor descriptor and backing storage (`global` or `constant`).
+        space: AddrSpace,
+    },
+    /// `air.get_extent_global_tensor.{i32,i64}` (3- or 4-arg) or
+    /// `air.get_tensor_extent[.i32|.i64]` (2-arg).
+    GlobalExtent {
+        /// Whether the returned extent is 64-bit (`i64`) rather than 32-bit (`i32`).
+        wide_index: bool,
+        /// AIR 2.9 4-arg form with trailing `i16 0`.
+        trailing: bool,
+        /// Short 2-arg form `air.get_tensor_extent(desc, dim)`.
+        two_arg: bool,
+    },
+    /// `air.get_stride_global_tensor.{i32,i64}` (3- or 4-arg) or
+    /// `air.get_tensor_stride[.i32|.i64]` (2-arg).
+    GlobalStride {
+        /// Whether the returned element stride is 64-bit (`i64`) rather than 32-bit (`i32`).
+        wide_index: bool,
+        /// AIR 2.9 4-arg form with trailing `i16 0`.
+        trailing: bool,
+        /// Short 2-arg form `air.get_tensor_stride(desc, dim)`.
+        two_arg: bool,
+    },
+    /// `air.read_tensor.<elem>`: `<T> (ptr addrspace(1) desc, i16 rank, ptr coords)`.
+    GlobalRead {
+        /// Element data type token.
+        elem: TensorElem,
+    },
+    /// `air.write_tensor.<elem>`: `void (ptr addrspace(1) desc, i16 rank, ptr coords, <T> val)`.
+    GlobalWrite {
+        /// Element data type token.
+        elem: TensorElem,
+    },
 }
 
 impl Tensor {
@@ -239,7 +336,85 @@ impl Tensor {
                 trailing: false,
             },
             "slice_private_tensor_private_tensor.s.i32" => Tensor::Slice,
-            _ => return None,
+            "get_extent_global_tensor.i32" => Tensor::GlobalExtent {
+                wide_index: false,
+                trailing: false,
+                two_arg: false,
+            },
+            "get_extent_global_tensor.i64" => Tensor::GlobalExtent {
+                wide_index: true,
+                trailing: false,
+                two_arg: false,
+            },
+            "get_tensor_extent" | "get_tensor_extent.i32" => Tensor::GlobalExtent {
+                wide_index: false,
+                trailing: false,
+                two_arg: true,
+            },
+            "get_tensor_extent.i64" => Tensor::GlobalExtent {
+                wide_index: true,
+                trailing: false,
+                two_arg: true,
+            },
+            "get_stride_global_tensor.i32" => Tensor::GlobalStride {
+                wide_index: false,
+                trailing: false,
+                two_arg: false,
+            },
+            "get_stride_global_tensor.i64" => Tensor::GlobalStride {
+                wide_index: true,
+                trailing: false,
+                two_arg: false,
+            },
+            "get_tensor_stride" | "get_tensor_stride.i32" => Tensor::GlobalStride {
+                wide_index: false,
+                trailing: false,
+                two_arg: true,
+            },
+            "get_tensor_stride.i64" => Tensor::GlobalStride {
+                wide_index: true,
+                trailing: false,
+                two_arg: true,
+            },
+            _ => {
+                if let Some(tail) = rest.strip_prefix("get_data_pointer_typed_global_tensor.") {
+                    let mut parts = tail.split('.');
+                    let signed = match parts.next()? {
+                        "s" => true,
+                        "u" => false,
+                        _ => return None,
+                    };
+                    let wide_index = match parts.next()? {
+                        "i32" => false,
+                        "i64" => true,
+                        _ => return None,
+                    };
+                    let space = match parts.next()? {
+                        "global" => AddrSpace::Device,
+                        "constant" => AddrSpace::Constant,
+                        _ => return None,
+                    };
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    return Some(Tensor::GlobalDataPtr {
+                        signed,
+                        wide_index,
+                        space,
+                    });
+                }
+                if let Some(tok) = rest.strip_prefix("read_tensor.") {
+                    return Some(Tensor::GlobalRead {
+                        elem: TensorElem::parse(tok)?,
+                    });
+                }
+                if let Some(tok) = rest.strip_prefix("write_tensor.") {
+                    return Some(Tensor::GlobalWrite {
+                        elem: TensorElem::parse(tok)?,
+                    });
+                }
+                return None;
+            }
         })
     }
 
@@ -255,6 +430,24 @@ impl Tensor {
                 data,
                 trailing: true,
             }),
+            Tensor::GlobalExtent {
+                wide_index,
+                trailing: false,
+                two_arg: false,
+            } => Some(Tensor::GlobalExtent {
+                wide_index,
+                trailing: true,
+                two_arg: false,
+            }),
+            Tensor::GlobalStride {
+                wide_index,
+                trailing: false,
+                two_arg: false,
+            } => Some(Tensor::GlobalStride {
+                wide_index,
+                trailing: true,
+                two_arg: false,
+            }),
             _ => None,
         }
     }
@@ -262,6 +455,7 @@ impl Tensor {
     /// The typed signature.
     pub fn signature(&self) -> Signature {
         let p = Operand::Ptr(AddrSpace::Thread);
+        let dev = Operand::Ptr(AddrSpace::Device);
         let i16s = num(Elem::I16, 1);
         match *self {
             Tensor::DescriptorSize => Signature::new(i16s, &[i16s, i16s]),
@@ -296,6 +490,35 @@ impl Tensor {
                 ],
             ),
             Tensor::Slice => Signature::new(Operand::Void, &[p, p, i16s, p, p]),
+            Tensor::GlobalDataPtr { space, .. } => Signature::new(
+                Operand::Ptr(space),
+                &[Operand::Ptr(space), i16s, p, num(Elem::I8, 1)],
+            ),
+            Tensor::GlobalExtent {
+                wide_index,
+                trailing,
+                two_arg,
+            }
+            | Tensor::GlobalStride {
+                wide_index,
+                trailing,
+                two_arg,
+            } => {
+                let ret = num(if wide_index { Elem::I64 } else { Elem::I32 }, 1);
+                if two_arg {
+                    Signature::new(ret, &[dev, num(Elem::I32, 1)])
+                } else if trailing {
+                    Signature::new(ret, &[dev, i16s, i16s, i16s])
+                } else {
+                    Signature::new(ret, &[dev, i16s, i16s])
+                }
+            }
+            Tensor::GlobalRead { elem } => {
+                Signature::new(num(elem.ir_elem(), 1), &[dev, i16s, p])
+            }
+            Tensor::GlobalWrite { elem } => {
+                Signature::new(Operand::Void, &[dev, i16s, p, num(elem.ir_elem(), 1)])
+            }
         }
     }
 }

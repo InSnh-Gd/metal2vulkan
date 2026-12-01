@@ -127,6 +127,7 @@ pub mod function_table;
 mod generic;
 mod global_binding;
 mod global_builtin;
+mod global_tensor;
 mod inline;
 mod interface;
 mod legacy_matrix;
@@ -660,6 +661,9 @@ pub fn specialize_dynamic(
     let call_stack = recursion
         .as_ref()
         .and_then(recursion::Recursion::call_stack);
+    // Metal 4 global strided tensors (`air.tensor`) lowered to plain AIR over the 272-byte GPU
+    // descriptor before SCCP and thread-memory forwarding eliminate the coordinate alloca.
+    let body = global_tensor::expand(body, &mut parts, ep, m)?;
     // `matmul2d` and tensor objects: each call modeled gets a body of its own, inlined, before SCCP
     // folds the sizes of the storage it allocates.
     let (body, lanes) = matmul2d::expand(body, &mut parts, ep, m)?;

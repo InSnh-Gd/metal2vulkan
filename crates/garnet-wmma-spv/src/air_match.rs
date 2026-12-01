@@ -526,7 +526,7 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
             ..
         } => Ok(MmCall::SimdgroupSize),
         Callee::Air {
-            op: AirIntrinsic::Tensor(Tensor::Extent { .. }),
+            op: AirIntrinsic::Tensor(Tensor::Extent { .. } | Tensor::GlobalExtent { .. }),
             ..
         } => Ok(MmCall::TensorExtent),
         Callee::Llvm {

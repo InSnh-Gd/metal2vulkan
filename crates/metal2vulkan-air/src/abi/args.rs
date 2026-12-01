@@ -635,12 +635,29 @@ impl<'m> Cx<'m, '_> {
             })
         };
         Ok(match n.role {
-            Key::Buffer | Key::IndirectBuffer => {
-                a.allow(
-                    self.meter,
-                    site,
-                    &[BUFFER, ACCESS, &[Key::RasterOrderGroup]],
-                )?;
+            Key::Buffer | Key::IndirectBuffer | Key::Tensor => {
+                if n.role == Key::Tensor {
+                    a.allow(
+                        self.meter,
+                        site,
+                        &[
+                            &[
+                                Key::LocationIndex,
+                                Key::BufferSize,
+                                Key::AddressSpace,
+                                Key::ArgTypeSize,
+                                Key::ArgTypeAlignSize,
+                            ],
+                            ACCESS,
+                        ],
+                    )?;
+                } else {
+                    a.allow(
+                        self.meter,
+                        site,
+                        &[BUFFER, ACCESS, &[Key::RasterOrderGroup]],
+                    )?;
+                }
                 let space = match (a.space, pointer, indirect) {
                     (Some(raw), _, _) => AddrSpace::from_raw(raw).ok(),
                     // An older compiler's buffer node states no address space (the AIR 2.2 of
@@ -700,12 +717,16 @@ impl<'m> Cx<'m, '_> {
                     location: a.location(site)?,
                     access: a.rw_access(site)?,
                     space,
-                    buffer_size: a.buffer_size,
+                    buffer_size: if n.role == Key::Tensor {
+                        a.buffer_size.or(Some(272))
+                    } else {
+                        a.buffer_size
+                    },
                     layout: l.layout,
                     raster_order_group: a.raster_order_group,
                 };
                 match (n.role, space) {
-                    (Key::IndirectBuffer, AddrSpace::Threadgroup) => {
+                    (Key::IndirectBuffer | Key::Tensor, AddrSpace::Threadgroup) => {
                         return Err(site.err(AbiError::BadValue, Some(Key::AddressSpace.name())))
                     }
                     (Key::IndirectBuffer, _) => ParamRole::ArgumentBuffer(arg),
