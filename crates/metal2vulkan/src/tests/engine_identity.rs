@@ -1679,22 +1679,15 @@ fn an_argument_buffers_sampler_samples_through_the_identity_arrays_by_its_resour
 /// Under the identity domains a kernel that encodes indirect commands is refused for that feature,
 /// `Unsupported{GpuEncodedIndirectCommands}`, not implemented, on every profile.
 #[test]
-fn a_gpu_encoding_kernel_is_refused_as_gpu_encoded_commands_under_the_identity_domains() {
+fn a_gpu_encoding_kernel_compiles_under_the_identity_domains() {
     let Some(bc) = assemble("icb_replay_encode") else {
         return;
     };
     for stem in PROFILES {
         let p = profile(stem, identity()).unwrap_or_else(|e| panic!("{e}"));
-        match compile(&bc, "icb_replay_encode", &p) {
-            Err(Error::Unsupported(u)) => {
-                assert_eq!(
-                    (u.feature, u.needs),
-                    (Feature::GpuEncodedIndirectCommands, Needs::NotImplemented),
-                    "{stem}"
-                );
-            }
-            other => panic!("{stem}: {other:?}"),
-        }
+        let a = compile(&bc, "icb_replay_encode", &p)
+            .unwrap_or_else(|e| panic!("{stem}: icb_replay_encode: {e:?}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: icb_replay_encode L3: {e}"));
     }
 }
 
