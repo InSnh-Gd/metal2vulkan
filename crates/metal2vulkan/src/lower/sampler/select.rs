@@ -2367,6 +2367,31 @@ fn select_one(
         SamplerUse::new(compare, integer),
         m,
     )?;
+    if anisotropic.is_none()
+        && !position.unnormalized()
+        && !matches!(
+            op,
+            SampleOp::PixelFetch { .. } | SampleOp::Bicubic(_) | SampleOp::QueryLevel { .. }
+        )
+    {
+        if let (Source::Combined(key), Pixel::Spec(sampler_slot)) = (source, pixel) {
+            let need_centre = position == PixelPosition::TexelBySpec;
+            cx.families
+                .sampler
+                .pixel_hoist_sites
+                .entry(key)
+                .and_modify(|site| {
+                    site.count = site.count.saturating_add(1);
+                    site.need_centre |= need_centre;
+                })
+                .or_insert(super::PixelHoistSite {
+                    sampler_slot,
+                    lanes,
+                    count: 1,
+                    need_centre,
+                });
+        }
+    }
     // A cube's explicit gradients handed to the device in a form other than Metal's own: the
     // footprint's note, but where a constexpr sampler's emulation answers every word of the
     // sample (a runtime sampler's answers only the words its variant names).

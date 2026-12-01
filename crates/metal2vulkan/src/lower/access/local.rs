@@ -1445,19 +1445,19 @@ fn shape_of(cx: &mut SelectCx<'_>, v: Value, m: &mut Meter) -> Result<Sh, Error>
     }
 }
 
-/// The dynamic indices of the `getelementptr` that defines typed access pointer `ptr`, one per
-/// dynamic level of `path` in order, where they line up one to one with those levels; `None` where
-/// they do not (or `ptr` is no `getelementptr`), and the access recovers each index from its
-/// offset. Only `ptr`'s own definition is read, so each access costs the same however its pointer
-/// was made.
+/// The dynamic indices of the `getelementptr` chain that defines typed access pointer `ptr`,
+/// one per dynamic level of `path` in order, where they line up one to one with those levels;
+/// `None` where they do not (or `ptr` is no `getelementptr` chain back to a constant offset),
+/// and the access recovers each index from its offset.
 ///
-/// They line up where the GEP's base is at a constant offset into the object (no dynamic part
-/// before the GEP), the GEP has exactly one dynamic index per dynamic level, and each, in order,
-/// has the level's stride and steps over the same elements: an array index over an array of the
-/// level's length, or the GEP's first (pointer) index over the object's outermost level from the
-/// object's start, which spans the whole object (`count` elements of `obj`). Within its level, each
-/// such index is the one the offset recovers; a vector index, or a level the GEP does not index,
-/// falls back.
+/// They line up where the chain's base is at a constant offset into the object (no dynamic part
+/// before the chain), the chain's dynamic indices match the path's dynamic levels one to one in
+/// order, each starts at the level's exact byte offset `d.start` inside the enclosing element, and
+/// each has the level's stride and steps over the same elements: an array index over an array of
+/// the level's length, or the outermost GEP's first (pointer) index over the object's outermost
+/// level from the object's start, which spans the whole object (`count` elements of `obj`). Within
+/// its level, each such index is the one the offset recovers; a vector index, a shifted array
+/// pointer, or a level the chain does not index falls back.
 ///
 /// Where they line up, `at` (the access) reads the operands where it stands
 /// (`AccessPlan::typed_indices`), so each is carried to its block as the access's other operands
@@ -1474,28 +1474,68 @@ fn lined_up(
     if levels.is_empty() {
         return Ok(None);
     }
-    m.tick(1)?;
-    let Value::Inst(i) = ptr else {
+    let mut cur = ptr;
+    let mut steps_rev: Vec<(u64, Vec<super::IndexedTerm>)> = Vec::new();
+    let mut total_terms: usize = 0;
+    let mut start: Option<i64> = None;
+    let max_hops = levels.len().saturating_add(4);
+    for _ in 0..max_hops {
+        let Value::Inst(i) = cur else {
+            break;
+        };
+        let Some(inst) = cx.body.insts.get(i) else {
+            return Err(cx.invariant("a pointer without a definition"));
+        };
+        match &inst.kind {
+            InstKind::Gep {
+                base,
+                src_ty,
+                indices,
+                ..
+            } => {
+                let (base, src_ty) = (*base, *src_ty);
+                let (konst, terms) = super::gep_offset_indexed(cx, src_ty, indices)?;
+                let has_terms = !terms.is_empty();
+                total_terms = total_terms.saturating_add(terms.len());
+                if total_terms > levels.len() {
+                    return Ok(None);
+                }
+                let base_shape = shape_of(cx, base, m)?;
+                steps_rev.push((konst, terms));
+                match base_shape {
+                    Sh::Is(Shape::Exact(s)) => {
+                        start = Some(s);
+                        break;
+                    }
+                    Sh::Is(Shape::Strided { .. }) => {
+                        // Only chain through GEPs that index at least one dynamic level (or a
+                        // single nonzero leaf field/element offset on top of a dynamic row GEP).
+                        // This keeps arbitrary no-op `gep i8, %p, 0` chains O(1) per access.
+                        if !has_terms && (steps_rev.len() > 1 || konst == 0) {
+                            return Ok(None);
+                        }
+                        cur = base;
+                    }
+                    Sh::Empty => return Ok(None),
+                }
+            }
+            InstKind::Cast {
+                op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                v,
+            }
+            | InstKind::Freeze(v) => {
+                cur = *v;
+            }
+            _ => break,
+        }
+    }
+    let Some(start) = start else {
         return Ok(None);
     };
-    let Some(inst) = cx.body.insts.get(i) else {
-        return Err(cx.invariant("a pointer without a definition"));
-    };
-    let InstKind::Gep {
-        base,
-        src_ty,
-        indices,
-        ..
-    } = &inst.kind
-    else {
+    let Ok(mut acc) = u64::try_from(start) else {
         return Ok(None);
     };
-    let (base, src_ty) = (*base, *src_ty);
-    let Sh::Is(Shape::Exact(start)) = shape_of(cx, base, m)? else {
-        return Ok(None);
-    };
-    let (_, terms) = super::gep_offset_indexed(cx, src_ty, indices)?;
-    if terms.len() != levels.len() {
+    if total_terms != levels.len() {
         return Ok(None);
     }
     let whole = cx
@@ -1503,24 +1543,53 @@ fn lined_up(
         .layouts
         .alloc_size(obj)
         .and_then(|s| s.checked_mul(count));
-    let mut out = Vec::with_capacity(terms.len());
-    for (j, (t, d)) in terms.iter().zip(&levels).enumerate() {
-        let steps_over = match t.over {
-            Indexed::Array(len) => len == u64::from(d.len),
-            Indexed::Pointer => {
-                j == 0
-                    && start == 0
-                    && d.start == 0
-                    && whole == Some(u64::from(d.stride) * u64::from(d.len))
+    let mut out = Vec::with_capacity(levels.len());
+    let mut reads = Vec::with_capacity(levels.len());
+    let mut j = 0usize;
+    for (konst, terms) in steps_rev.into_iter().rev() {
+        let mut sum_before: u64 = 0;
+        for t in terms {
+            if t.before > i64::MAX as u64 {
+                return Ok(None);
             }
-            Indexed::Vector => false,
-        };
-        if t.stride != u64::from(d.stride) || !steps_over {
+            sum_before = sum_before.wrapping_add(t.before);
+            let Some(here) = acc.checked_add(t.before) else {
+                return Ok(None);
+            };
+            let Some(&d) = levels.get(j) else {
+                return Ok(None);
+            };
+            let steps_over = match t.over {
+                Indexed::Array(len) => len == u64::from(d.len) && here == u64::from(d.start),
+                Indexed::Pointer => {
+                    j == 0
+                        && start == 0
+                        && here == 0
+                        && d.start == 0
+                        && whole == Some(u64::from(d.stride) * u64::from(d.len))
+                }
+                Indexed::Vector => false,
+            };
+            if t.stride != u64::from(d.stride) || !steps_over {
+                return Ok(None);
+            }
+            out.push((t.index, t.form));
+            reads.push(t.operand);
+            acc = 0;
+            j += 1;
+        }
+        let tail = konst.wrapping_sub(sum_before);
+        if tail > i64::MAX as u64 {
             return Ok(None);
         }
-        out.push((t.index, t.form));
+        let Some(next_acc) = acc.checked_add(tail) else {
+            return Ok(None);
+        };
+        acc = next_acc;
     }
-    let reads: Vec<Value> = terms.iter().map(|t| t.operand).collect();
+    if acc != u64::from(path.tail) {
+        return Ok(None);
+    }
     cx.families.access.typed_indices.insert(at, reads);
     Ok(Some(out))
 }

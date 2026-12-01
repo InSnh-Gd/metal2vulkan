@@ -863,8 +863,8 @@ pub unsafe extern "C" fn garnetx_v4_translate_matmul2d(
         let emitted = garnet_wmma_spv::emit(&matched.spec)
             .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
         let spv = emitted.to_bytes();
-        let meta = serde_json::to_vec(&emitted.meta_v3)
-            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+        let meta = metadata::serialize_wmma_meta(&matched.spec, &emitted, &prof)
+            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
 
         alloc_out_buffer(spv, out_spv, out_spv_len);
         alloc_out_buffer(meta, out_meta, out_meta_len);
@@ -905,7 +905,10 @@ fn populate_linked_library(
             matched = true;
         }
         for (idx, info) in llib.functions().enumerate() {
-            if info.stage == FunctionStage::Visible {
+            if matches!(
+                info.stage,
+                FunctionStage::Visible | FunctionStage::Exported
+            ) {
                 if seen_fns.insert(info.name.to_owned()) {
                     if let Ok(lfn) = llib.function_at(idx as u32) {
                         lf.functions.push(LinkedFunction::new(lfn));
@@ -924,6 +927,8 @@ fn populate_linked_library(
 fn expand_linked_sources<'a>(
     linked_slice: &'a [GarnetxV4LinkedModule],
 ) -> Result<Vec<(String, &'a [u8])>, (i32, String)> {
+    use metal2vulkan_air::container::{self, FunctionStage as AirStage};
+
     let mut out = Vec::with_capacity(linked_slice.len());
     let mut seen = std::collections::BTreeSet::new();
     for (i, lm) in linked_slice.iter().enumerate() {
@@ -931,29 +936,61 @@ fn expand_linked_sources<'a>(
             .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
         let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
         let mut added = false;
-        if let Ok(llib) = Library::parse(lbytes) {
-            if llib.function(sym).is_ok() {
-                if seen.insert(sym.to_owned()) {
-                    out.push((sym.to_owned(), lbytes));
-                }
-                added = true;
-            } else if let Some(stripped) = sym.strip_prefix("binfn:") {
-                if llib.function(stripped).is_ok() {
-                    if seen.insert(stripped.to_owned()) {
-                        out.push((stripped.to_owned(), lbytes));
+        match container::parse(lbytes) {
+            Ok(container::Library::Metallib(mtlb)) => {
+                if let Some(f) = mtlb.functions.iter().find(|f| f.name == sym) {
+                    if seen.insert(sym.to_owned()) {
+                        out.push((sym.to_owned(), f.bitcode));
                     }
                     added = true;
-                }
-            } else {
-                for info in llib.functions() {
-                    if info.stage == FunctionStage::Visible {
-                        if seen.insert(info.name.to_owned()) {
-                            out.push((info.name.to_owned(), lbytes));
+                } else if let Some(stripped) = sym.strip_prefix("binfn:") {
+                    if let Some(f) = mtlb.functions.iter().find(|f| f.name == stripped) {
+                        if seen.insert(stripped.to_owned()) {
+                            out.push((stripped.to_owned(), f.bitcode));
                         }
                         added = true;
                     }
+                } else {
+                    for f in &mtlb.functions {
+                        if matches!(f.stage, AirStage::Visible | AirStage::Exported) {
+                            if seen.insert(f.name.to_owned()) {
+                                out.push((f.name.to_owned(), f.bitcode));
+                            }
+                            added = true;
+                        }
+                    }
                 }
             }
+            Ok(container::Library::Module(_)) => {
+                if let Ok(llib) = Library::parse(lbytes) {
+                    if llib.function(sym).is_ok() {
+                        if seen.insert(sym.to_owned()) {
+                            out.push((sym.to_owned(), lbytes));
+                        }
+                        added = true;
+                    } else if let Some(stripped) = sym.strip_prefix("binfn:") {
+                        if llib.function(stripped).is_ok() {
+                            if seen.insert(stripped.to_owned()) {
+                                out.push((stripped.to_owned(), lbytes));
+                            }
+                            added = true;
+                        }
+                    } else {
+                        for info in llib.functions() {
+                            if matches!(
+                                info.stage,
+                                FunctionStage::Visible | FunctionStage::Exported
+                            ) {
+                                if seen.insert(info.name.to_owned()) {
+                                    out.push((info.name.to_owned(), lbytes));
+                                }
+                                added = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
         }
         if !added && seen.insert(sym.to_owned()) {
             out.push((sym.to_owned(), lbytes));
@@ -2394,5 +2431,677 @@ entry:
         check_spv_header_and_val(spv2_slice);
         garnetx_free(spv2, spv2_len);
         garnetx_free(meta2, meta2_len);
+    }
+
+    #[test]
+    fn translate_exported_dynamic_library_resolves_visible_and_extern_exports() {
+        use metal2vulkan_devtools::metallib::{metallib_linked, wrap, MtlbFunction, MtlbLinkage};
+
+        let header = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+"#;
+        let versions = r#"!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#;
+        let install_name = "@executable_path/libgarnet_exported_test.metallib";
+
+        // Dynamic library (MTLLibraryTypeDynamic, TYPE 3 = FunctionStage::Exported) with
+        // [[visible]] compute/vertex/fragment exports.
+        let dyn_vis_ll = format!(
+            r#"{header}
+define i32 @dyn_compute_xform(i32 %x) {{
+entry:
+  %r = add i32 %x, 17
+  ret i32 %r
+}}
+
+define <4 x float> @dyn_vertex_pos(i32 %vid) {{
+entry:
+  ret <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>
+}}
+
+define <4 x float> @dyn_fragment_shade(<4 x float> %c) {{
+entry:
+  ret <4 x float> %c
+}}
+
+!air.visible = !{{!0, !10, !20}}
+!0 = !{{ptr @dyn_compute_xform, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.visible_output", !"air.arg_type_name", !"uint"}}
+!3 = !{{!4}}
+!4 = !{{i32 0, !"air.visible_input", !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}}
+!10 = !{{ptr @dyn_vertex_pos, !11, !13}}
+!11 = !{{!12}}
+!12 = !{{!"air.visible_output", !"air.arg_type_name", !"float4"}}
+!13 = !{{!14}}
+!14 = !{{i32 0, !"air.visible_input", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}}
+!20 = !{{ptr @dyn_fragment_shade, !21, !23}}
+!21 = !{{!22}}
+!22 = !{{!"air.visible_output", !"air.arg_type_name", !"float4"}}
+!23 = !{{!24}}
+!24 = !{{i32 0, !"air.visible_input", !"air.arg_type_name", !"float4", !"air.arg_name", !"c"}}
+{versions}"#
+        );
+        let dyn_vis_bc = assemble_ir_to_bitcode(&dyn_vis_ll);
+        let dyn_vis_wrapped = wrap(&dyn_vis_bc);
+        let mk_export = |name: &'static str, bc: Vec<u8>| MtlbFunction {
+            name,
+            type_code: 3, // FunctionStage::Exported
+            bitcode: bc,
+            constants: Vec::new(),
+            public: Vec::new(),
+            tags: Vec::new(),
+        };
+        let dyn_vis_mtlb = metallib_linked(
+            &[
+                mk_export("dyn_compute_xform", dyn_vis_wrapped.clone()),
+                mk_export("dyn_vertex_pos", dyn_vis_wrapped.clone()),
+                mk_export("dyn_fragment_shade", dyn_vis_wrapped),
+            ],
+            &MtlbLinkage {
+                dynamic: true,
+                install_name: Some(install_name),
+                ..MtlbLinkage::default()
+            },
+        );
+        // Confirm container exposes TYPE 3 (Exported) functions.
+        let parsed_dyn = Library::parse(&dyn_vis_mtlb).expect("parse dynamic metallib");
+        assert!(parsed_dyn
+            .functions()
+            .all(|f| f.stage == FunctionStage::Exported));
+
+        let comp_caller_ll = format!(
+            r#"{header}
+declare i32 @dyn_compute_xform(i32)
+
+define void @dl_compute_main(ptr addrspace(1) %out, i32 %gid) {{
+entry:
+  %r = call i32 @dyn_compute_xform(i32 %gid)
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %gid
+  store i32 %r, ptr addrspace(1) %p, align 4
+  ret void
+}}
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @dl_compute_main, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
+!4 = !{{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}}
+!air.visible_function_references = !{{!10}}
+!10 = !{{!"air.visible_function_reference", ptr @dyn_compute_xform, !"dyn_compute_xform"}}
+{versions}"#
+        );
+        let comp_caller_bc = assemble_ir_to_bitcode(&comp_caller_ll);
+
+        let prof = GarnetxV4DeviceProfile::default_radv();
+        let linked = [GarnetxV4LinkedModule {
+            symbol: install_name.as_ptr(),
+            symbol_len: install_name.len(),
+            air: dyn_vis_mtlb.as_ptr(),
+            air_len: dyn_vis_mtlb.len(),
+        }];
+
+        // 1. Compute via populate_linked_library.
+        let mut spv: *mut u8 = ptr::null_mut();
+        let mut spv_len = 0usize;
+        let mut meta: *mut u8 = ptr::null_mut();
+        let mut meta_len = 0usize;
+        let mut err = [0 as c_char; 512];
+        let rc = garnetx_v4_translate_stage(
+            comp_caller_bc.as_ptr(),
+            comp_caller_bc.len(),
+            b"dl_compute_main".as_ptr(),
+            b"dl_compute_main".len(),
+            linked.as_ptr(),
+            linked.len(),
+            &prof,
+            ptr::null(),
+            &mut spv,
+            &mut spv_len,
+            &mut meta,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc,
+            GARNETX_RC_OK,
+            "compute exported dynlib failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(spv, spv_len) });
+        garnetx_free(spv, spv_len);
+        garnetx_free(meta, meta_len);
+
+        // 2. Compute via expand_linked_sources (GARNETX_V4_OPT_WIDE_BUFFERS forces custom_inputs).
+        let wide_opts = GarnetxV4CompileOptions {
+            struct_size: std::mem::size_of::<GarnetxV4CompileOptions>() as u32,
+            version: GARNETX_ABI_VERSION,
+            flags: GARNETX_V4_OPT_WIDE_BUFFERS,
+            timeout_ms: 20_000,
+            color_formats: [0; 8],
+            color_format_count: 0,
+            depth_format: 0,
+            stencil_format: 0,
+            raster_samples: 0,
+            vertex_descriptor: ptr::null(),
+        };
+        let rc_wide = garnetx_v4_translate_stage(
+            comp_caller_bc.as_ptr(),
+            comp_caller_bc.len(),
+            b"dl_compute_main".as_ptr(),
+            b"dl_compute_main".len(),
+            linked.as_ptr(),
+            linked.len(),
+            &prof,
+            &wide_opts,
+            &mut spv,
+            &mut spv_len,
+            &mut meta,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc_wide,
+            GARNETX_RC_OK,
+            "compute exported dynlib (expand_linked_sources) failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(spv, spv_len) });
+        garnetx_free(spv, spv_len);
+        garnetx_free(meta, meta_len);
+
+        // 3. Render pipeline (vertex + fragment) via garnetx_v4_translate_render_linked.
+        let vert_ll = format!(
+            r#"{header}
+declare <4 x float> @dyn_vertex_pos(i32)
+
+define <4 x float> @dl_vs_main(i32 %vid) {{
+entry:
+  %p = call <4 x float> @dyn_vertex_pos(i32 %vid)
+  ret <4 x float> %p
+}}
+
+!air.vertex = !{{!0}}
+!0 = !{{ptr @dl_vs_main, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.position", !"air.arg_type_name", !"float4"}}
+!3 = !{{!4}}
+!4 = !{{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint"}}
+!air.visible_function_references = !{{!10}}
+!10 = !{{!"air.visible_function_reference", ptr @dyn_vertex_pos, !"dyn_vertex_pos"}}
+{versions}"#
+        );
+        let frag_ll = format!(
+            r#"{header}
+declare <4 x float> @dyn_fragment_shade(<4 x float>)
+
+define <4 x float> @dl_fs_main() {{
+entry:
+  %c = call <4 x float> @dyn_fragment_shade(<4 x float> <float 0.5, float 0.5, float 0.75, float 1.0>)
+  ret <4 x float> %c
+}}
+
+!air.fragment = !{{!0}}
+!0 = !{{ptr @dl_fs_main, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}}
+!3 = !{{}}
+!air.visible_function_references = !{{!10}}
+!10 = !{{!"air.visible_function_reference", ptr @dyn_fragment_shade, !"dyn_fragment_shade"}}
+{versions}"#
+        );
+        let vert_bc = assemble_ir_to_bitcode(&vert_ll);
+        let frag_bc = assemble_ir_to_bitcode(&frag_ll);
+        let render_opts = GarnetxV4CompileOptions {
+            struct_size: std::mem::size_of::<GarnetxV4CompileOptions>() as u32,
+            version: GARNETX_ABI_VERSION,
+            flags: 0,
+            timeout_ms: 20_000,
+            color_formats: [PixelFormat::RGBA8Unorm.as_raw(), 0, 0, 0, 0, 0, 0, 0],
+            color_format_count: 1,
+            depth_format: 0,
+            stencil_format: 0,
+            raster_samples: 1,
+            vertex_descriptor: ptr::null(),
+        };
+        let mut vspv: *mut u8 = ptr::null_mut();
+        let mut vspv_len = 0usize;
+        let mut fspv: *mut u8 = ptr::null_mut();
+        let mut fspv_len = 0usize;
+        let rc_render = garnetx_v4_translate_render_linked(
+            vert_bc.as_ptr(),
+            vert_bc.len(),
+            b"dl_vs_main".as_ptr(),
+            b"dl_vs_main".len(),
+            linked.as_ptr(),
+            linked.len(),
+            frag_bc.as_ptr(),
+            frag_bc.len(),
+            b"dl_fs_main".as_ptr(),
+            b"dl_fs_main".len(),
+            linked.as_ptr(),
+            linked.len(),
+            &prof,
+            &render_opts,
+            &mut vspv,
+            &mut vspv_len,
+            &mut fspv,
+            &mut fspv_len,
+            &mut meta,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc_render,
+            GARNETX_RC_OK,
+            "render exported dynlib failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv, vspv_len) });
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(fspv, fspv_len) });
+        garnetx_free(vspv, vspv_len);
+        garnetx_free(fspv, fspv_len);
+        garnetx_free(meta, meta_len);
+
+        // 4. Native extern dynamic library import (air.dyld_flat_table, no !air.visible) still resolves
+        // via DynamicLibraries::preloaded even though Exported functions are also queued in LinkedFunctions.
+        let ext_sym = "_Z9dyl_scalej";
+        let ext_dyn_ll = format!(
+            r#"{header}
+define i32 @{ext_sym}(i32 %x) {{
+entry:
+  %r = mul i32 %x, 5
+  ret i32 %r
+}}
+{versions}"#
+        );
+        let ext_dyn_bc = assemble_ir_to_bitcode(&ext_dyn_ll);
+        let ext_dyn_mtlb = metallib_linked(
+            &[mk_export(ext_sym, wrap(&ext_dyn_bc))],
+            &MtlbLinkage {
+                dynamic: true,
+                install_name: Some(install_name),
+                ..MtlbLinkage::default()
+            },
+        );
+        let ext_caller_ll = format!(
+            r#"{header}
+declare i32 @{ext_sym}(i32)
+@air.dyld_flat_table = hidden global [1 x ptr] [ptr @{ext_sym}], section "air.dyld_flat_table"
+@llvm.used = appending global [1 x ptr] [ptr @air.dyld_flat_table], section "llvm.metadata"
+
+define void @dl_ext_main(ptr addrspace(1) %out, i32 %gid) {{
+entry:
+  %r = call i32 @{ext_sym}(i32 %gid)
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %gid
+  store i32 %r, ptr addrspace(1) %p, align 4
+  ret void
+}}
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @dl_ext_main, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
+!4 = !{{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}}
+{versions}"#
+        );
+        let ext_caller_bc = assemble_ir_to_bitcode(&ext_caller_ll);
+        let ext_linked = [GarnetxV4LinkedModule {
+            symbol: install_name.as_ptr(),
+            symbol_len: install_name.len(),
+            air: ext_dyn_mtlb.as_ptr(),
+            air_len: ext_dyn_mtlb.len(),
+        }];
+        let rc_ext = garnetx_v4_translate_stage(
+            ext_caller_bc.as_ptr(),
+            ext_caller_bc.len(),
+            b"dl_ext_main".as_ptr(),
+            b"dl_ext_main".len(),
+            ext_linked.as_ptr(),
+            ext_linked.len(),
+            &prof,
+            ptr::null(),
+            &mut spv,
+            &mut spv_len,
+            &mut meta,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc_ext,
+            GARNETX_RC_OK,
+            "extern exported dynlib failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(spv, spv_len) });
+        garnetx_free(spv, spv_len);
+        garnetx_free(meta, meta_len);
+
+        // 5. Missing symbol fails closed.
+        let rc_miss = garnetx_v4_translate_stage(
+            comp_caller_bc.as_ptr(),
+            comp_caller_bc.len(),
+            b"dl_compute_main".as_ptr(),
+            b"dl_compute_main".len(),
+            ext_linked.as_ptr(),
+            ext_linked.len(),
+            &prof,
+            ptr::null(),
+            &mut spv,
+            &mut spv_len,
+            &mut meta,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc_miss, GARNETX_RC_REFUSED);
+    }
+
+    #[test]
+    fn translate_matmul2d_emits_abi_v4_bind_plan_and_storage_bindings_for_all_dtypes() {
+        let mut prof = GarnetxV4DeviceProfile::default_radv();
+        prof.feature_flags |=
+            device_profile::FEAT_COOPERATIVE_MATRIX | device_profile::FEAT_SHADER_BFLOAT16;
+
+        let cases = [
+            (
+                "gemm_f16",
+                64,
+                64,
+                4,
+                "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
+                ["half", "half", "float"],
+                "f16",
+                [128u32, 1, 1],
+            ),
+            (
+                "gemm_bf16",
+                32,
+                32,
+                1,
+                "__tensorops_impl_matmul2d_op_run_dv_b16_dv_b16_dv_f32",
+                ["bfloat", "bfloat", "float"],
+                "bf16",
+                [32u32, 1, 1],
+            ),
+            (
+                "gemm_i8",
+                16,
+                16,
+                1,
+                "__tensorops_impl_matmul2d_op_run_dv_i8_dv_i8_dv_i32",
+                ["int8_t", "int8_t", "int32_t"],
+                "i8",
+                [32u32, 1, 1],
+            ),
+            (
+                "gemm_u8",
+                16,
+                16,
+                1,
+                "__tensorops_impl_matmul2d_op_run_dv_ui8_dv_ui8_dv_i32",
+                ["uint8_t", "uint8_t", "int32_t"],
+                "u8_i32",
+                [32u32, 1, 1],
+            ),
+        ];
+
+        for (entry, m, n, sg, run_fn, elems, exp_tag, exp_local) in cases {
+            let ll = f1_matmul2d_ll(entry, m, n, 0, sg, run_fn, elems);
+            let bc = assemble_ir_to_bitcode(&ll);
+            let mut spv: *mut u8 = ptr::null_mut();
+            let mut spv_len = 0usize;
+            let mut meta: *mut u8 = ptr::null_mut();
+            let mut meta_len = 0usize;
+            let mut err = [0i8; 512];
+
+            let rc = unsafe {
+                garnetx_v4_translate_matmul2d(
+                    bc.as_ptr(),
+                    bc.len(),
+                    entry.as_ptr(),
+                    entry.len(),
+                    &prof,
+                    &mut spv,
+                    &mut spv_len,
+                    &mut meta,
+                    &mut meta_len,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(
+                rc,
+                GARNETX_RC_OK,
+                "{entry} ({exp_tag}) failed: {}",
+                unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+            );
+            check_spv_header_and_val(unsafe { slice::from_raw_parts(spv, spv_len) });
+            let mj: serde_json::Value =
+                serde_json::from_slice(unsafe { slice::from_raw_parts(meta, meta_len) })
+                    .expect("valid ABI v4 WMMA meta JSON");
+
+            assert_eq!(mj["abi_version"], 4, "{entry}");
+            assert_eq!(mj["kind"], "compute", "{entry}");
+            assert_eq!(mj["stage"], "Kernel", "{entry}");
+            assert_eq!(mj["entry_point"], entry, "{entry}");
+            assert_eq!(mj["kernel_dispatch"], "Workgroups", "{entry}");
+            assert_eq!(mj["tensor_matrix"], exp_tag, "{entry}");
+            assert_eq!(mj["local_size"], serde_json::json!(exp_local), "{entry}");
+            assert_eq!(mj["wmma"]["version"], garnet_wmma_spv::WMMA_VERSION, "{entry}");
+
+            let bp = &mj["bind_plan"];
+            let pw = bp["push_window"].as_u64().expect("push_window");
+            assert!((128..=256).contains(&pw), "{entry}: push_window={pw}");
+            assert_eq!(bp["push_range_offset"], 0, "{entry}");
+            assert_eq!(bp["push_range_size"], 0, "{entry}");
+            assert_eq!(bp["binds_kernel_buffers"], 1, "{entry}");
+            assert_eq!(bp["uses_bindless_heap"], 0, "{entry}");
+
+            let set0 = bp["set0"].as_array().expect("bind_plan.set0");
+            assert_eq!(set0.len(), 3, "{entry}");
+            for (i, s0) in set0.iter().enumerate() {
+                assert_eq!(s0["binding"], i as u64, "{entry} set0[{i}]");
+                assert_eq!(s0["vk_type"], 7, "{entry} set0[{i}] STORAGE_BUFFER");
+                assert_eq!(s0["count"], 1, "{entry} set0[{i}]");
+                assert_eq!(s0["stage_mask"], 32, "{entry} set0[{i}] COMPUTE_BIT");
+                assert_eq!(s0["source_kind"], 1, "{entry} set0[{i}] SRC_BUFFER");
+                assert_eq!(s0["slot_stage"], 2, "{entry} set0[{i}] STAGE_KERNEL");
+                assert_eq!(s0["slot_index"], i as u64, "{entry} set0[{i}]");
+            }
+
+            let stages = bp["stages"].as_array().expect("bind_plan.stages");
+            assert_eq!(stages.len(), 1, "{entry}");
+            assert_eq!(stages[0]["stage"], 2, "{entry}");
+            assert_eq!(stages[0]["vk_stage"], 32, "{entry}");
+            assert_eq!(stages[0]["entry"], entry, "{entry}");
+            assert_eq!(stages[0]["required_subgroup_size"], 32, "{entry}");
+            assert_eq!(stages[0]["require_full_subgroups"], 1, "{entry}");
+
+            let bindings = mj["bindings"].as_array().expect("bindings");
+            assert_eq!(bindings.len(), 3, "{entry}");
+            for (i, b) in bindings.iter().enumerate() {
+                assert_eq!(b["kind"], "StorageBuffer", "{entry} bindings[{i}]");
+                assert_eq!(b["binding"], i as u64, "{entry} bindings[{i}]");
+                assert_eq!(b["metal_index"], i as u64, "{entry} bindings[{i}]");
+                assert_eq!(b["descriptor"]["set"], 0, "{entry} bindings[{i}]");
+                assert_eq!(b["descriptor"]["binding"], i as u64, "{entry} bindings[{i}]");
+                assert_eq!(b["descriptor"]["count"], 1, "{entry} bindings[{i}]");
+                assert_eq!(
+                    b["access"],
+                    if i == 2 { "ReadWrite" } else { "ReadOnly" },
+                    "{entry} bindings[{i}]"
+                );
+            }
+
+            garnetx_free(spv, spv_len);
+            garnetx_free(meta, meta_len);
+        }
+    }
+
+    #[test]
+    fn translate_divergent_pull_model_render_validates_with_spirv_val() {
+        let ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+%vout = type { <4 x float>, <2 x float>, <2 x float>, <2 x half> }
+
+declare <2 x float> @air.interpolate_center_no_perspective.v2f32(ptr addrspace(1) readonly captures(none))
+declare <2 x float> @air.interpolate_centroid_no_perspective.v2f32(ptr addrspace(1) readonly captures(none))
+declare <2 x float> @air.interpolate_sample_no_perspective.v2f32(ptr addrspace(1) readonly captures(none), i32)
+declare <2 x float> @air.interpolate_offset_no_perspective.v2f32(ptr addrspace(1) readonly captures(none), <2 x float>)
+declare <2 x float> @air.interpolate_center_perspective.v2f32(ptr addrspace(1) readonly captures(none))
+declare <2 x float> @air.interpolate_sample_perspective.v2f32(ptr addrspace(1) readonly captures(none), i32)
+declare <2 x float> @air.interpolate_offset_perspective.v2f32(ptr addrspace(1) readonly captures(none), <2 x float>)
+declare <2 x half> @air.interpolate_offset_no_perspective.v2f16(ptr addrspace(1) readonly captures(none), <2 x float>)
+declare i32 @air.convert.u.i32.f.f32(float)
+
+define %vout @vs_pull(i32 %vid) {
+entry:
+  %vf = uitofp i32 %vid to float
+  %p = insertelement <4 x float> <float 0.0, float 0.0, float 0.5, float 1.0>, float %vf, i32 0
+  %uv = insertelement <2 x float> <float 0.0, float 0.5>, float %vf, i32 0
+  %uh = fptrunc <2 x float> %uv to <2 x half>
+  %o0 = insertvalue %vout undef, <4 x float> %p, 0
+  %o1 = insertvalue %vout %o0, <2 x float> %uv, 1
+  %o2 = insertvalue %vout %o1, <2 x float> %uv, 2
+  %o3 = insertvalue %vout %o2, <2 x half> %uh, 3
+  ret %vout %o3
+}
+
+define <4 x float> @fs_pull(
+    ptr addrspace(1) %in0,
+    ptr addrspace(1) %in1,
+    ptr addrspace(1) %in2,
+    <4 x float> %pos,
+    i32 %sid,
+    ptr addrspace(1) %out) {
+entry:
+  %pxf = extractelement <4 x float> %pos, i32 0
+  %px = call i32 @air.convert.u.i32.f.f32(float %pxf)
+  %ok_x = icmp ult i32 %px, 16
+  %ok_s = icmp ult i32 %sid, 4
+  %cond = and i1 %ok_x, %ok_s
+  br i1 %cond, label %if.then, label %if.end
+
+if.then:
+  %c_np = call <2 x float> @air.interpolate_center_no_perspective.v2f32(ptr addrspace(1) %in1)
+  %ct_np = call <2 x float> @air.interpolate_centroid_no_perspective.v2f32(ptr addrspace(1) %in1)
+  %s_np = call <2 x float> @air.interpolate_sample_no_perspective.v2f32(ptr addrspace(1) %in1, i32 %sid)
+  %o_np = call <2 x float> @air.interpolate_offset_no_perspective.v2f32(ptr addrspace(1) %in1, <2 x float> <float 2.500000e-01, float 7.500000e-01>)
+  %c_p = call <2 x float> @air.interpolate_center_perspective.v2f32(ptr addrspace(1) %in0)
+  %s_p = call <2 x float> @air.interpolate_sample_perspective.v2f32(ptr addrspace(1) %in0, i32 %sid)
+  %o_p = call <2 x float> @air.interpolate_offset_perspective.v2f32(ptr addrspace(1) %in0, <2 x float> <float 2.500000e-01, float 7.500000e-01>)
+  %dyn_off = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %o_dyn = call <2 x float> @air.interpolate_offset_no_perspective.v2f32(ptr addrspace(1) %in1, <2 x float> %dyn_off)
+  %o_h = call <2 x half> @air.interpolate_offset_no_perspective.v2f16(ptr addrspace(1) %in2, <2 x float> <float 2.500000e-01, float 7.500000e-01>)
+  %o_hf = fpext <2 x half> %o_h to <2 x float>
+  %a0 = fadd <2 x float> %c_np, %ct_np
+  %a1 = fadd <2 x float> %a0, %s_np
+  %a2 = fadd <2 x float> %a1, %o_np
+  %a3 = fadd <2 x float> %a2, %c_p
+  %a4 = fadd <2 x float> %a3, %s_p
+  %a5 = fadd <2 x float> %a4, %o_p
+  %a6 = fadd <2 x float> %a5, %o_dyn
+  %a7 = fadd <2 x float> %a6, %o_hf
+  store <2 x float> %a7, ptr addrspace(1) %out, align 8
+  br label %if.end
+
+if.end:
+  ret <4 x float> <float 0.0, float 1.0, float 0.0, float 1.0>
+}
+
+!air.version = !{!0}
+!air.language_version = !{!1}
+!air.vertex = !{!2}
+!air.fragment = !{!10}
+!0 = !{i32 2, i32 8, i32 0}
+!1 = !{!"Metal", i32 4, i32 0, i32 0}
+!2 = !{ptr @vs_pull, !3, !8}
+!3 = !{!4, !5, !6, !7}
+!4 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!5 = !{!"air.vertex_output", !"user(uv_p)", !"air.arg_type_name", !"float2"}
+!6 = !{!"air.vertex_output", !"user(uv_np)", !"air.arg_type_name", !"float2"}
+!7 = !{!"air.vertex_output", !"user(uv_h)", !"air.arg_type_name", !"half2"}
+!8 = !{!9}
+!9 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint"}
+!10 = !{ptr @fs_pull, !11, !13}
+!11 = !{!12}
+!12 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!13 = !{!14, !15, !16, !17, !18, !19}
+!14 = !{i32 0, !"air.fragment_input", !"user(uv_p)", !"air.interpolation_function", !"air.perspective", !"air.arg_type_name", !"float2"}
+!15 = !{i32 1, !"air.fragment_input", !"user(uv_np)", !"air.interpolation_function", !"air.no_perspective", !"air.arg_type_name", !"float2"}
+!16 = !{i32 2, !"air.fragment_input", !"user(uv_h)", !"air.interpolation_function", !"air.no_perspective", !"air.arg_type_name", !"half2"}
+!17 = !{i32 3, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4"}
+!18 = !{i32 4, !"air.sample_id", !"air.arg_type_name", !"uint"}
+!19 = !{i32 5, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"float2"}
+"#;
+        let bc = assemble_ir_to_bitcode(ll);
+        let prof = GarnetxV4DeviceProfile::default_radv();
+        let mut opts = GarnetxV4CompileOptions::default();
+        opts.raster_samples = 4;
+        opts.color_format_count = 1;
+        opts.color_formats[0] = 70; // RGBA8Unorm
+
+        let mut vspv = ptr::null_mut();
+        let mut vlen = 0usize;
+        let mut fspv = ptr::null_mut();
+        let mut flen = 0usize;
+        let mut meta = ptr::null_mut();
+        let mut mlen = 0usize;
+        let mut err = [0i8; 512];
+
+        let rc = garnetx_v4_translate_render(
+            bc.as_ptr(),
+            bc.len(),
+            b"vs_pull".as_ptr(),
+            7,
+            bc.as_ptr(),
+            bc.len(),
+            b"fs_pull".as_ptr(),
+            7,
+            &prof,
+            &opts,
+            &mut vspv,
+            &mut vlen,
+            &mut fspv,
+            &mut flen,
+            &mut meta,
+            &mut mlen,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc,
+            GARNETX_RC_OK,
+            "divergent pull-model render failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv, vlen) });
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(fspv, flen) });
+
+        let mj: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) })
+                .expect("valid render meta JSON");
+        let fspecs = mj["bind_plan"]["stages"][1]["spec"]
+            .as_array()
+            .expect("fragment spec array");
+        assert!(
+            fspecs.iter().any(|s| s["kind"] == 10),
+            "expected SpecKey::SampleCount (kind=10) in fragment bind_plan: {fspecs:?}"
+        );
+
+        garnetx_free(vspv, vlen);
+        garnetx_free(fspv, flen);
+        garnetx_free(meta, mlen);
     }
 }

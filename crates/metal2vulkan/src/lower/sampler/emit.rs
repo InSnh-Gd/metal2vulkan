@@ -621,6 +621,146 @@ pub(super) fn by_anisotropy(
     ))
 }
 
+/// Hoisted runtime pixel-coordinate scaling values for one identity-domain combined binding,
+/// computed once in the entry prologue ([`emit_entry`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoistedPixelScale {
+    pub lanes: u8,
+    pub is_pixel: SValue,
+    /// Under fast math (`use_mul == true`): `1.0 / float(size)` when `is_pixel`, else `1.0`.
+    /// Under strict math (`use_mul == false`): `float(size)` when `is_pixel`, else `1.0`.
+    pub scale: SValue,
+    pub use_mul: bool,
+    /// Precomputed `SamplerWord::nearest_pixel` test when any sampling on this key uses
+    /// `PixelPosition::TexelBySpec`.
+    pub do_centre: Option<SValue>,
+}
+
+/// True when the function body contains any CFG cycle (loop).
+fn body_has_loop(body: &crate::air::ir::Body) -> bool {
+    let n = body.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    // 0 = unvisited, 1 = on DFS stack, 2 = finished.
+    let mut color = vec![0u8; n];
+    let mut stack: Vec<(crate::air::ir::BlockId, Vec<crate::air::ir::BlockId>)> = Vec::new();
+    for (start, _) in body.blocks.iter() {
+        let sidx = start.raw() as usize;
+        if color.get(sidx).copied().unwrap_or(2) != 0 {
+            continue;
+        }
+        color[sidx] = 1;
+        stack.push((start, body.successors(start).collect()));
+        while let Some((b, succs)) = stack.last_mut() {
+            if let Some(next) = succs.pop() {
+                let nidx = next.raw() as usize;
+                match color.get(nidx).copied() {
+                    Some(1) => return true,
+                    Some(0) => {
+                        color[nidx] = 1;
+                        stack.push((next, body.successors(next).collect()));
+                    }
+                    _ => {}
+                }
+            } else {
+                let bidx = b.raw() as usize;
+                if let Some(slot) = color.get_mut(bidx) {
+                    *slot = 2;
+                }
+                stack.pop();
+            }
+        }
+    }
+    false
+}
+
+/// Entry-prologue hook for identity-domain combined bindings with runtime pixel-coordinate
+/// scaling: when a binding is sampled multiple times or the function contains a loop, hoist
+/// its image/sampler loads, pixel-coordinate check, `OpImageQuerySizeLod`, and scaling factor
+/// (reciprocal under fast math, float size under strict math) once before the body walk so
+/// per-tap sampling stays branchless and preserves VMEM clausing.
+pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    if !cx.plan.families.access.identity || cx.plan.families.sampler.pixel_hoist_sites.is_empty() {
+        return Ok(());
+    }
+    let has_loop = body_has_loop(cx.body);
+    let sites: Vec<(super::BindingKey, super::PixelHoistSite)> = cx
+        .plan
+        .families
+        .sampler
+        .pixel_hoist_sites
+        .iter()
+        .filter(|(key, site)| {
+            (site.count >= 2 || has_loop) && cx.plan.families.sampler.identity.contains_key(key)
+        })
+        .map(|(&key, &site)| (key, site))
+        .collect();
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let use_mul = cx.entry.compile.fast_math == Some(true);
+    for (key, site) in sites {
+        cx.record_hook_block(fb);
+        let (image, info) = identity_image(cx, fb, key)?;
+        let _sampler = identity_sampler(cx, fb, key.sampler, info.use_)?;
+        let word = sampler_word(cx, fb, Pixel::Spec(site.sampler_slot))?;
+        let is_pixel = word_states(fb, word, SamplerWord::PIXEL_COORDINATES)?;
+        let lanes = site.lanes;
+        let combined = info.combined();
+        let size_lanes = combined.plane + u8::from(combined.arrayed);
+        let scale_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, _| {
+            let zero = fb.u32_const(0)?;
+            let zero = fb.module().const_value(zero)?;
+            let size = fb.query(ImageQuery::SizeLod(zero), image)?;
+            let plane = match (lanes, size_lanes) {
+                (l, s) if l == s => size,
+                (1, _) => fb.composite_extract(size, &[0])?,
+                (l, _) => {
+                    let idx: Vec<u32> = (0..u32::from(l)).collect();
+                    fb.vector_shuffle(size, size, &idx)?
+                }
+            };
+            let f = f32_ty(fb)?;
+            let ty = vec(fb, f, lanes)?;
+            let fsize = fb.convert(ConvOp::ConvertUToF, plane, ty)?;
+            let val = if use_mul {
+                let one = f32_splat(fb, 1.0f32.to_bits(), lanes)?;
+                fb.binary(BinOp::FDiv, one, fsize)?
+            } else {
+                fsize
+            };
+            Ok(ArmEnd::FallThrough(vec![val]))
+        });
+        let unit_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, _| {
+            let one = f32_splat(fb, 1.0f32.to_bits(), lanes)?;
+            Ok(ArmEnd::FallThrough(vec![one]))
+        });
+        let Merged(merged) = fb.if_(cx, is_pixel, scale_arm, Some(unit_arm))?;
+        let [scale] = merged.as_slice() else {
+            return Err(cx.fail("hoisted pixel-coordinate branch without merged scale"));
+        };
+        cx.record_hook_block(fb);
+        let do_centre = if site.need_centre {
+            let mask = SamplerWord::nearest_pixel(info.image.texel != TexelClass::Float);
+            Some(word_states(fb, word, mask)?)
+        } else {
+            None
+        };
+        cx.record_hoisted_pixel_scale(
+            key,
+            HoistedPixelScale {
+                lanes,
+                is_pixel,
+                scale: *scale,
+                use_mul,
+                do_centre,
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Loaded image (and sampler, where separate) of a sampling source. Keeping `(image, sampler)`
 /// separate lets a dynamic pixel-coordinate branch query `image` inside its `then` arm and emit
 /// `OpSampledImage(image, sampler)` once in the merge block.
@@ -1230,6 +1370,48 @@ pub(super) fn sampled_value(
         coord = offset_texels(cx, fb, s, centre)?;
     } else if s.position == PixelPosition::Unnormalized {
         coord = offset_texels(cx, fb, s, coord)?;
+    } else if let Some(hoisted) = match (s.source, s.pixel) {
+        (Source::Combined(key), Pixel::Spec(_)) => {
+            cx.hoisted_pixel_scale(key).filter(|h| h.lanes == s.lanes)
+        }
+        _ => None,
+    } {
+        let pos_centre = match s.position {
+            PixelPosition::TexelBySpec => match hoisted.do_centre {
+                Some(c) => Centre::TexelWhere(c),
+                None => Centre::None,
+            },
+            PixelPosition::Texel => Centre::TexelWhere(hoisted.is_pixel),
+            PixelPosition::Scaled
+            | PixelPosition::Unnormalized
+            | PixelPosition::UnnormalizedTexel
+            | PixelPosition::TexelByWord => Centre::None,
+        };
+        let pos = placed(fb, coord, s.lanes, pos_centre)?;
+        if hoisted.use_mul {
+            coord = fb.binary(BinOp::FMul, pos, hoisted.scale)?;
+            grad = match grad {
+                Some((dx, dy)) => Some((
+                    fb.binary(BinOp::FMul, dx, hoisted.scale)?,
+                    fb.binary(BinOp::FMul, dy, hoisted.scale)?,
+                )),
+                None => None,
+            };
+        } else {
+            let sc = fb.binary(BinOp::FDiv, pos, hoisted.scale)?;
+            coord = fb.select(hoisted.is_pixel, sc, coord)?;
+            grad = match grad {
+                Some((dx, dy)) => {
+                    let sdx = fb.binary(BinOp::FDiv, dx, hoisted.scale)?;
+                    let sdy = fb.binary(BinOp::FDiv, dy, hoisted.scale)?;
+                    Some((
+                        fb.select(hoisted.is_pixel, sdx, dx)?,
+                        fb.select(hoisted.is_pixel, sdy, dy)?,
+                    ))
+                }
+                None => None,
+            };
+        }
     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
         let size_lanes = image.plane + u8::from(image.arrayed);
         let dynamic = spec.is_some()
@@ -1555,6 +1737,9 @@ pub(super) fn identity_image(
     let Some(i) = cx.plan.families.sampler.identity.get(&key).copied() else {
         return Err(cx.fail(format!("combined binding {key:?} has no identity sampling")));
     };
+    if let Some(img) = cx.recall_identity_image(fb, key.texture, i.class) {
+        return Ok((img, i));
+    }
     let slot = cx
         .plan
         .families
@@ -1571,6 +1756,7 @@ pub(super) fn identity_image(
     let base = fb.module().global_value(images)?;
     let p = fb.access_chain(base, &[element])?;
     let img = fb.load(p, MemAccess::default())?;
+    cx.remember_identity_image(fb, key.texture, i.class, img);
     Ok((img, i))
 }
 
@@ -1584,6 +1770,9 @@ fn identity_sampler(
     sampler: SamplerRef,
     use_: SamplerUse,
 ) -> BResult<SValue> {
+    if let Some(s) = cx.recall_identity_sampler(fb, sampler, use_) {
+        return Ok(s);
+    }
     let Some(samplers) = cx.decl.families.sampler.identity.get(&use_).copied() else {
         return Err(cx.fail(format!("the sampler array of {use_:?} is not declared")));
     };
@@ -1599,7 +1788,9 @@ fn identity_sampler(
     };
     let base = fb.module().global_value(samplers)?;
     let p = fb.access_chain(base, &[element])?;
-    fb.load(p, MemAccess::default())
+    let s = fb.load(p, MemAccess::default())?;
+    cx.remember_identity_sampler(fb, sampler, use_, s);
+    Ok(s)
 }
 
 /// Field `field` of the sampler table entry an argument buffer's sampler handle `handle` names: the

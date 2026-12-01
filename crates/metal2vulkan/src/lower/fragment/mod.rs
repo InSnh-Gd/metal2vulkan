@@ -124,7 +124,12 @@ impl FamilyStrategy for FragmentStrategy {
             FragmentStrategy::IsHelperThread => 32,
             // An offset's move and clamp, and their constants, or a sample's mask; the read is
             // the parameter's use (`stage_io`).
-            FragmentStrategy::Interpolate(_) => 32,
+            FragmentStrategy::Interpolate(read) => match read.at {
+                crate::lower::stage_io::InterpolantAt::HoistedOffset(_) => 48,
+                crate::lower::stage_io::InterpolantAt::PlaneOffset { .. } => 128,
+                crate::lower::stage_io::InterpolantAt::Sample(_) => 256,
+                _ => 32,
+            },
         }
     }
 }
@@ -651,7 +656,7 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
         Callee::Air {
             op: AirIntrinsic::Interpolate(i),
             ..
-        } => return interpolate::select(cx, i, &call.args),
+        } => return interpolate::select(cx, at, i, &call.args),
         _ => return Err(cx.invariant("a call routed to the fragment family is no fragment op")),
     };
     match op {

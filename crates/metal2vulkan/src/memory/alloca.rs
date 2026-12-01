@@ -692,6 +692,9 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypedPath {
     pub steps: Vec<Step>,
+    /// Constant byte offset inside the innermost dynamic level's element (or from the object's
+    /// start when `steps` has no dynamic levels), consumed by the trailing constant `steps`.
+    pub(crate) tail: u32,
 }
 
 impl TypedPath {
@@ -875,13 +878,17 @@ fn path_to<R>(
     let (mut ty, mut off) = (obj, base % size);
     for _ in 0..=MAX_DEPTH {
         let Some(&stride) = pending.peek() else {
+            let tail = u32::try_from(off).ok()?;
             let r = walk(e, layouts, ty, off, stop, &mut steps)?;
-            return Some((TypedPath { steps }, r));
+            return Some((TypedPath { steps, tail }, r));
         };
         if let Some(Type::Array { elem, len }) = e.module.types().get(ty) {
             let es = layouts.alloc_size(*elem).filter(|&s| s > 0)?;
-            if es >= stride {
-                // The stride's own level, or an array enclosing a deeper dynamic level.
+            if es == stride || (*len > 1 && es > stride) {
+                // The stride's own level, or a multi-element array enclosing a deeper dynamic
+                // level. A single-element array (`len == 1`) enclosing a deeper stride holds only
+                // element 0, so it resolves to `Step::Const(0)` below; any out-of-range offset
+                // is still caught by the deeper dynamic level's bounds check.
                 if es == stride {
                     pending.next();
                 }

@@ -61,6 +61,7 @@ extern "C" {
 #define GARNETX_V4_FEAT_SHADER_FLOAT8                (1ull << 33)
 #define GARNETX_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC  (1ull << 34)
 #define GARNETX_V4_FEAT_SHADER_RESOURCE_RESIDENCY    (1ull << 35)
+#define GARNETX_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK (1ull << 36)
 
 /* GarnetxV4CompileOptions::flags bits */
 #define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)

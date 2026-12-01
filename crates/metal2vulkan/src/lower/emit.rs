@@ -183,12 +183,15 @@ pub struct EmitCx<'a> {
     /// The function's entry block: a value emitted there dominates every block, so its memo
     /// entries outlive the block that emitted them.
     entry_block: Option<SBlockId>,
-    /// The block the entry hooks end in, where the walk of the body starts: it dominates every
-    /// block of the body, so its memo entries outlive the block that emitted them too. It is the
-    /// entry block but where a hook closed a construct there: a dispatch past its grid
-    /// (`dispatch::emit_entry`) returns from an arm, and the hooks after it, the sink's address
-    /// among them (`access::dynamic::emit_entry`), run in its merge.
-    hooks_block: Option<SBlockId>,
+    /// Blocks along the entry-hook spine, each dominating every block of the body so memo entries
+    /// emitted there outlive any construct closed by later hooks or body blocks.
+    hooks_blocks: Vec<SBlockId>,
+    /// Hoisted identity-domain runtime pixel-coordinate scaling values emitted by
+    /// `sampler::emit_entry` before the body walk.
+    hoisted_pixel_scales: Vec<(
+        crate::lower::sampler::BindingKey,
+        crate::lower::sampler::HoistedPixelScale,
+    )>,
     /// While a workgroup synchronization of a predicated walk is emitted, the calling invocation's
     /// live flag: a lane that is not live takes part with null operands. `None`: every invocation
     /// executing the synchronization is live.
@@ -262,6 +265,13 @@ enum Invariant {
     SlotAddress(SlotRef, bool),
     /// A 16-byte line of the function's parameter block ([`EmitCx::block_line`]).
     BlockLine(u32),
+    /// An identity-domain texture slot loaded from its set-1 image array.
+    IdentityImage(u32, crate::pipeline::sym::ImageHandleClass),
+    /// An identity-domain sampler loaded from its set-1 sampler array.
+    IdentitySampler(
+        crate::pipeline::sym::SamplerRef,
+        crate::metal::sampler::SamplerUse,
+    ),
 }
 
 impl<'a> EmitCx<'a> {
@@ -279,7 +289,8 @@ impl<'a> EmitCx<'a> {
             memo: Vec::new(),
             spine: Vec::new(),
             entry_block: None,
-            hooks_block: None,
+            hooks_blocks: Vec::new(),
+            hoisted_pixel_scales: Vec::new(),
             live: None,
             active: None,
             entry_live: None,
@@ -321,10 +332,10 @@ impl<'a> EmitCx<'a> {
             .map(|(_, v, _)| *v)
     }
 
-    /// Whether block `at` dominates every block of the body: the function's entry block, or the
-    /// block the entry hooks end in.
+    /// Whether block `at` dominates every block of the body: the function's entry block, or any
+    /// recorded block along the entry-hook spine.
     fn dominates_body(&self, at: SBlockId) -> bool {
-        Some(at) == self.entry_block || Some(at) == self.hooks_block
+        Some(at) == self.entry_block || self.hooks_blocks.contains(&at)
     }
 
     /// Record the function's entry block before the entry hooks run: a hook that runs after one
@@ -336,9 +347,19 @@ impl<'a> EmitCx<'a> {
         Ok(())
     }
 
+    /// Record the currently open block as part of the entry-hook spine so values emitted there
+    /// dominate every block of the body even when a later entry hook closes a construct.
+    pub(crate) fn record_hook_block(&mut self, fb: &FunctionBuilder<'_>) {
+        if let Some(here) = fb.current_block() {
+            if !self.hooks_blocks.contains(&here) {
+                self.hooks_blocks.push(here);
+            }
+        }
+    }
+
     /// Record the open block as the one the entry hooks end in, where the walk starts.
     fn end_hooks(&mut self, fb: &FunctionBuilder<'_>) -> BResult<()> {
-        self.hooks_block = fb.current_block();
+        self.record_hook_block(fb);
         Ok(())
     }
 
@@ -401,6 +422,62 @@ impl<'a> EmitCx<'a> {
     /// `word`, ran in the open block.
     pub(crate) fn cubic_tested(&mut self, fb: &FunctionBuilder<'_>, handle: ValueId, word: SValue) {
         self.remember(fb, Invariant::CubicTested(handle), word);
+    }
+
+    pub(crate) fn recall_identity_image(
+        &self,
+        fb: &FunctionBuilder<'_>,
+        texture: u32,
+        class: crate::pipeline::sym::ImageHandleClass,
+    ) -> Option<SValue> {
+        self.recall(fb, Invariant::IdentityImage(texture, class))
+    }
+
+    pub(crate) fn remember_identity_image(
+        &mut self,
+        fb: &FunctionBuilder<'_>,
+        texture: u32,
+        class: crate::pipeline::sym::ImageHandleClass,
+        value: SValue,
+    ) {
+        self.remember(fb, Invariant::IdentityImage(texture, class), value);
+    }
+
+    pub(crate) fn recall_identity_sampler(
+        &self,
+        fb: &FunctionBuilder<'_>,
+        sampler: crate::pipeline::sym::SamplerRef,
+        use_: crate::metal::sampler::SamplerUse,
+    ) -> Option<SValue> {
+        self.recall(fb, Invariant::IdentitySampler(sampler, use_))
+    }
+
+    pub(crate) fn remember_identity_sampler(
+        &mut self,
+        fb: &FunctionBuilder<'_>,
+        sampler: crate::pipeline::sym::SamplerRef,
+        use_: crate::metal::sampler::SamplerUse,
+        value: SValue,
+    ) {
+        self.remember(fb, Invariant::IdentitySampler(sampler, use_), value);
+    }
+
+    pub(crate) fn hoisted_pixel_scale(
+        &self,
+        key: crate::lower::sampler::BindingKey,
+    ) -> Option<crate::lower::sampler::HoistedPixelScale> {
+        self.hoisted_pixel_scales
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+    }
+
+    pub(crate) fn record_hoisted_pixel_scale(
+        &mut self,
+        key: crate::lower::sampler::BindingKey,
+        scale: crate::lower::sampler::HoistedPixelScale,
+    ) {
+        self.hoisted_pixel_scales.push((key, scale));
     }
 
     /// The first word of a fragment function's tile memory in the pass's buffer, the tile that
@@ -869,10 +946,11 @@ impl<'a> EmitCx<'a> {
             }
         }
         self.spine.truncate(spine);
-        let (entry, hooks) = (self.entry_block, self.hooks_block);
+        let entry = self.entry_block;
+        let hooks = &self.hooks_blocks;
         let kept = &self.spine;
         self.memo
-            .retain(|(_, _, at)| Some(*at) == entry || Some(*at) == hooks || kept.contains(at));
+            .retain(|(_, _, at)| Some(*at) == entry || hooks.contains(at) || kept.contains(at));
     }
 }
 
@@ -992,7 +1070,8 @@ impl<'a> Emitter<'a> {
                 memo: Vec::new(),
                 spine: Vec::new(),
                 entry_block: None,
-                hooks_block: None,
+                hooks_blocks: Vec::new(),
+                hoisted_pixel_scales: Vec::new(),
                 live: None,
                 active: None,
                 entry_live: None,
@@ -1019,6 +1098,8 @@ impl<'a> Emitter<'a> {
             + vec_bytes(&self.cx.bound)
             + vec_bytes(&self.cx.memo)
             + vec_bytes(&self.cx.spine)
+            + vec_bytes(&self.cx.hooks_blocks)
+            + vec_bytes(&self.cx.hoisted_pixel_scales)
             + self.lists
             + tree_bytes(
                 self.constants.len(),
@@ -1787,6 +1868,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
                 .and_then(|()| stage_io::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| tessellation::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| fragment::emit_entry(&mut em.cx, &mut fb))
+                .and_then(|()| sampler::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| em.cx.end_hooks(&fb))
                 .map_err(Error::from)
                 .and_then(|()| {

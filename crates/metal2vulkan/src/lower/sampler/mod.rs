@@ -174,8 +174,8 @@ mod select;
 mod shared;
 
 pub use constexpr::{address_modes, constexpr_desc, state_of, state_words};
-pub(crate) use emit::sampler_word;
-pub use emit::{hoisted_gradients, sampling_value};
+pub(crate) use emit::{sampler_word, HoistedPixelScale};
+pub use emit::{emit_entry, hoisted_gradients, sampling_value};
 pub use select::{select_heap_sampling, select_sampling};
 pub(crate) use shared::{shared_value, Candidates};
 
@@ -1234,6 +1234,19 @@ pub struct SamplerPlan {
     /// Under the identity domains, each combined binding's image and sampler, set by [`finish`]
     /// in place of its declaration ([`IdentitySampling`]).
     pub identity: BTreeMap<BindingKey, IdentitySampling>,
+    /// Under the identity domains, combined bindings with runtime pixel-coordinate scaling
+    /// (`Pixel::Spec`) eligible to hoist `OpImageQuerySizeLod` and reciprocal/size computation
+    /// once into the entry prologue when sampled multiple times or inside a loop.
+    pub pixel_hoist_sites: BTreeMap<BindingKey, PixelHoistSite>,
+}
+
+/// Summary of runtime pixel-coordinate scaling sites sharing one combined binding key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelHoistSite {
+    pub sampler_slot: u32,
+    pub lanes: u8,
+    pub count: u32,
+    pub need_centre: bool,
 }
 
 /// Under the identity domains, a texture slot sampled through a runtime sampler slot: the slot's

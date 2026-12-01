@@ -49,8 +49,9 @@ pub const FEAT_SHADER_BFLOAT16: u64 = 1 << 32;
 pub const FEAT_SHADER_FLOAT8: u64 = 1 << 33;
 pub const FEAT_FRAGMENT_SHADER_BARYCENTRIC: u64 = 1 << 34;
 pub const FEAT_SHADER_RESOURCE_RESIDENCY: u64 = 1 << 35;
+pub const FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK: u64 = 1 << 36;
 
-const KNOWN_FEATURE_MASK: u64 = (1 << 36) - 1;
+const KNOWN_FEATURE_MASK: u64 = (1 << 37) - 1;
 const FEAT_MATRIX_MASK: u64 =
     FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
 
@@ -412,6 +413,14 @@ pub fn build_device(
             VkFeature::ShaderResourceResidency,
         );
     }
+    if (f & FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::FragmentShaderPixelInterlock,
+        );
+    }
 
     desc.features = features;
     desc.extensions = extensions;
@@ -737,6 +746,7 @@ mod tests {
             FEAT_SHADER_FLOAT8,
             FEAT_FRAGMENT_SHADER_BARYCENTRIC,
             FEAT_SHADER_RESOURCE_RESIDENCY,
+            FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK,
             FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8,
         ] {
             let mut p = base_p;
@@ -750,10 +760,34 @@ mod tests {
             seen.push(fp);
         }
 
-        // Unknown feature bits above bit 35 remain rejected.
+        // Unknown feature bits above bit 36 remain rejected.
         let mut bad = base_p;
-        bad.feature_flags |= 1u64 << 36;
+        bad.feature_flags |= 1u64 << 37;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn fragment_shader_pixel_interlock_enables_rog_feature_and_extension() {
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        let (dev_off, _) = build_device(&base_p).expect("baseline profile");
+        assert!(
+            !dev_off.profile().enabled().features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            "pixel interlock must stay off unless feature bit 36 is set"
+        );
+        assert!(!dev_off.profile().fragment().pixel_interlock);
+
+        let mut on_p = base_p;
+        on_p.feature_flags |= FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK;
+        let (dev_on, _) = build_device(&on_p).expect("pixel interlock profile");
+        assert!(
+            dev_on.profile().enabled().features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            "bit 36 must enable VkFeature::FragmentShaderPixelInterlock"
+        );
+        assert!(
+            dev_on.profile().enabled().extensions.contains(&VkExtension::ExtFragmentShaderInterlock),
+            "bit 36 must enable VK_EXT_fragment_shader_interlock"
+        );
+        assert!(dev_on.profile().fragment().pixel_interlock);
     }
 
     #[test]

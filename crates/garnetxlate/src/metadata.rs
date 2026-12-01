@@ -730,3 +730,78 @@ pub fn serialize_standalone_meta(
     };
     serde_json::to_vec(&meta).map_err(|e| e.to_string())
 }
+
+pub fn serialize_wmma_meta(
+    spec: &garnet_wmma_spv::KernelSpec,
+    emitted: &garnet_wmma_spv::Emitted,
+    raw_profile: &GarnetxV4DeviceProfile,
+) -> Result<Vec<u8>, String> {
+    let (entry, slots) = match &spec.iface {
+        garnet_wmma_spv::Interface::GarnetTensorV1 { entry, slots } => (entry.as_str(), *slots),
+        garnet_wmma_spv::Interface::VulkanPush48 => {
+            return Err("WMMA ABI v4 metadata requires GarnetTensorV1 interface".to_owned());
+        }
+    };
+    let push_window = if raw_profile.max_push_constants_size == 0 {
+        128
+    } else {
+        raw_profile.max_push_constants_size.clamp(128, 256)
+    };
+    let vk_compute = vk::ShaderStage::COMPUTE.as_raw();
+    let vk_storage_buf = vk::DescriptorType::STORAGE_BUFFER.as_raw() as u32;
+    let set0: Vec<BindSet0EntryV4> = slots
+        .into_iter()
+        .map(|slot| BindSet0EntryV4 {
+            binding: slot,
+            vk_type: vk_storage_buf,
+            count: 1,
+            stage_mask: vk_compute,
+            source_kind: 1, // RDNA4X_V4_SET0_SRC_BUFFER
+            slot_stage: 2,  // RDNA4X_V4_STAGE_KERNEL
+            slot_index: slot,
+        })
+        .collect();
+    let bind_plan = BindPlanV4 {
+        push_window,
+        push_range_offset: 0,
+        push_range_size: 0,
+        push_stage_mask: 0,
+        uses_bindless_heap: 0,
+        binds_kernel_buffers: 1,
+        private_arena_slot_bytes: 0,
+        needs_zero_address: 0,
+        uses_multi_level_rt: 0,
+        max_rt_levels: 0,
+        set0,
+        constexpr_samplers: Vec::new(),
+        stages: vec![BindStagePlanV4 {
+            stage: 2, // RDNA4X_V4_STAGE_KERNEL
+            vk_stage: vk_compute,
+            entry: entry.to_owned(),
+            required_subgroup_size: emitted.required_subgroup_size,
+            require_full_subgroups: 1,
+            allow_varying_subgroup_size: 0,
+            argument_table_size: 0,
+            has_tail_word: 0,
+            tail_word: 0,
+            push_offset: 0,
+            push_size: 0,
+            spec: Vec::new(),
+            push: Vec::new(),
+        }],
+        vertex_bindings: Vec::new(),
+        vertex_attributes: Vec::new(),
+    };
+
+    let mut meta = emitted.meta_v3.clone();
+    let obj = meta
+        .as_object_mut()
+        .ok_or_else(|| "WMMA metadata root is not a JSON object".to_owned())?;
+    obj.insert("abi_version".to_owned(), serde_json::json!(GARNETX_ABI_VERSION));
+    obj.insert("kind".to_owned(), serde_json::json!("compute"));
+    obj.insert(
+        "bind_plan".to_owned(),
+        serde_json::to_value(&bind_plan).map_err(|e| e.to_string())?,
+    );
+    serde_json::to_vec(&meta).map_err(|e| e.to_string())
+}

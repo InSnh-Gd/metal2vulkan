@@ -205,7 +205,16 @@ mod tests {
                     );
                     assert_eq!(emitted.meta_v3["wmma"]["version"], WMMA_VERSION);
                     assert_eq!(emitted.meta_v3["wmma"]["tier"], tile.tier.as_str());
-                    assert_eq!(emitted.meta_v3["bindings"].as_array().unwrap().len(), 3);
+                    let bindings = emitted.meta_v3["bindings"].as_array().unwrap();
+                    assert_eq!(bindings.len(), 3);
+                    for (i, b) in bindings.iter().enumerate() {
+                        assert_eq!(b["kind"], "StorageBuffer");
+                        assert_eq!(b["binding"], i as u64);
+                        assert_eq!(b["metal_index"], i as u64);
+                        assert_eq!(b["descriptor"]["set"], 0);
+                        assert_eq!(b["descriptor"]["binding"], i as u64);
+                        assert_eq!(b["access"], if i == 2 { "ReadWrite" } else { "ReadOnly" });
+                    }
                     spirv_val_check(
                         &emitted.words,
                         &format!(

@@ -782,6 +782,9 @@ pub fn specialize_dynamic(
     // Each private array of nested arrays allocated as far as its accesses reach, where the
     // constants bound every index of it.
     let body = reach::narrow(body, &mut parts, func, m)?;
+    // Rewrite 2-iteration alternating boolean-PHI latch exits to standard `i32` counters so
+    // downstream SPIR-V/NIR loop analysers determine `trip_count = 2` and unroll `Unroll` loops.
+    let body = unroll::normalize_bool_loops(body, &mut parts, m)?;
     // OpenCL mode: each threadgroup barrier's flags, its call site's now where it is out of line,
     // are OpenCL's `cl_mem_fence_flags`, read again as such; the post-check refuses one with a
     // flag OpenCL does not name.

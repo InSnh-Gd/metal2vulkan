@@ -416,7 +416,8 @@ pub fn build_meta_v3(spec: &KernelSpec) -> Value {
                 .enumerate()
                 .map(|(index, &slot)| {
                     json!({
-                        "kind": "Buffer",
+                        "kind": "StorageBuffer",
+                        "binding": slot,
                         "metal_index": slot,
                         "param_index": index,
                         "descriptor": { "set": 0, "binding": slot, "count": 1 },

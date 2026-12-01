@@ -4,10 +4,11 @@
 //! same at each of a triangle's vertices, as an `interpolant` at sample 0 or at an offset of
 //! (0.25, 0.25):
 //! - past the function's first block (in a branch on the pixel's column), at a sample or at an
-//!   offset, and after a `discard_fragment` in the first block: the state is refused on every
-//!   device, `Unsupported(DivergentInterpolation)`, a typed gap of its own;
-//! - the same reads in the first block: the state is made and draws the colour, which is every
-//!   read's value.
+//!   offset: the reads are hoisted to the entry prologue so the state is made and draws the colour;
+//! - after an unconditional `discard_fragment` in the first block: the state is made and every
+//!   fragment is discarded (draws black);
+//! - the same reads in the first block (and before a discard): the state is made and draws the
+//!   colour, which is every read's value.
 //!
 //! `llvm-as` assembles the functions; without it the test skips visibly.
 
@@ -19,7 +20,6 @@ mod on_device {
         GREEN,
     };
     use crate::{Error, Library, PixelFormat, PrimitiveType, StageSource, TextureUsage};
-    use metal2vulkan::error::{Feature, Needs};
     use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
 
     /// The fragment functions' module but their bodies (`BODIES`).
@@ -148,11 +148,11 @@ keep:
         }
     }
 
-    /// A read at a sample or an offset past the first block, or after a discard in it, is one
-    /// typed gap on every device; the same reads in the first block, and before a discard, draw
-    /// the colour.
+    /// A read at a sample or an offset past the first block, or after a discard in it, is hoisted
+    /// to the entry prologue while the full quad is active so every device builds and draws the
+    /// expected result.
     #[test]
-    fn every_device_refuses_interpolation_where_the_quad_may_have_left() {
+    fn every_device_lowers_interpolation_where_the_quad_may_have_left() {
         let (Some(examples), Some(fragments)) = (examples(), fragments()) else {
             return;
         };
@@ -164,20 +164,13 @@ keep:
             d
         };
         each_device("divergent_interpolation", |name, _, device| {
-            for function in ["sample_in_branch", "offset_in_branch", "after_discard"] {
-                match device
-                    .new_render_pipeline_state(&with(function), crate::tests::no_constexpr_samplers)
-                {
-                    Err(Error::Translation {
-                        error: metal2vulkan::error::Error::Unsupported(u),
-                        ..
-                    }) if u.feature == Feature::DivergentInterpolation
-                        && u.needs == Needs::NotImplemented => {}
-                    Err(error) => panic!("{name}: {function}: {error}"),
-                    Ok(_) => panic!("{name}: {function} was made"),
-                }
-            }
-            for function in ["first_block", "discard_after_reads"] {
+            for (function, expected_rows) in [
+                ("first_block", GREEN),
+                ("discard_after_reads", GREEN),
+                ("sample_in_branch", GREEN),
+                ("offset_in_branch", GREEN),
+                ("after_discard", BLACK),
+            ] {
                 let state = state(&format!("{name}: {function}"), &device, &with(function));
                 let mut buffers = Buffers::new(&device);
                 let (positions, colors) = vertices(&device, &mut buffers);
@@ -199,13 +192,13 @@ keep:
                 encoder.end_encoding();
                 run(name, &command_buffer);
                 let want = texels(|_, y| match y {
-                    0..4 => GREEN,
+                    0..4 => expected_rows,
                     _ => BLACK,
                 });
                 assert_eq!(read(&color, 4), want, "{name}: {function}: the texels");
             }
             println!(
-                "{name}: three reads where the quad may have left refused, two in the first block drawn"
+                "{name}: all five pull-model interpolation shapes built and drew expected pixels"
             );
         });
     }

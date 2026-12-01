@@ -222,9 +222,9 @@ define void @{name}(ptr addrspace(1) %out, ptr addrspace(1) %inp, i32 %t) {{
 }
 
 /// Every in-range element of a `float[8][8]` threadgroup object moves as its bits whichever way
-/// the read's pointer is formed; the indices line up where the GEP indexes each level itself
-/// (its own levels, or the pointer's index over the rows), and are recovered from the offset for a
-/// row pointer indexed again and for a flattened `float *` index that crosses the rows.
+/// the read's pointer is formed; the indices line up where the GEP (or multi-step row-pointer GEP
+/// chain) indexes each level directly, and are recovered from the offset for a flattened `float *`
+/// index that crosses the rows.
 #[test]
 fn every_in_range_element_moves_as_its_bits_however_the_pointer_is_formed() {
     // (name, the read's pointer `%q` to a[x][y], whether the read's indices line up)
@@ -243,7 +243,7 @@ fn every_in_range_element_moves_as_its_bits_however_the_pointer_is_formed() {
             "row_pointer",
             "  %row = getelementptr inbounds [8 x [8 x float]], ptr addrspace(3) @a, i64 0, i64 %xi\n  \
              %q = getelementptr inbounds [8 x float], ptr addrspace(3) %row, i64 0, i64 %yi",
-            false,
+            true,
         ),
         (
             "flattened",
@@ -593,5 +593,177 @@ fn a_tiled_matrix_product_through_typed_tiles_is_exact() {
         }
         let res = resources(&plan, (16, 16), &[bits(&a), bits(&b), vec![0; n * n]]);
         assert_eq!(run_both(&m, &res, 2), want, "{stem}");
+    }
+}
+
+/// A 6D private accumulator `[1 x [1 x [2 x [4 x [2 x [2 x float]]]]]]` with two enclosing
+/// unit-length axes (`len == 1`), multi-step GEP chains, and 2-iteration alternating boolean-PHI
+/// loops (`false -> true` and `true -> false`) compiles to a typed `Private` object whose every
+/// access lines up directly across the 4 real dynamic axes (no bogus `len == 1` dynamic level, no
+/// byte-offset shift/mask unpacking), rewrites the bool-PHI exits to `i32` trip counters, and
+/// executes bit-for-bit against the CPU reference.
+#[test]
+fn six_dim_private_array_with_unit_axes_and_bool_loops_lines_up_and_is_exact() {
+    let body = format!(
+        r#"define void @conv_acc6d(ptr addrspace(1) %out, ptr addrspace(1) %inp, i32 %t) {{
+entry:
+  %acc = alloca [1 x [1 x [2 x [4 x [2 x [2 x float]]]]]], align 4
+  %ip = getelementptr inbounds i32, ptr addrspace(1) %inp, i32 %t
+  %bits = load i32, ptr addrspace(1) %ip, align 4
+  %seed = bitcast i32 %bits to float
+  br label %init_c
+
+init_c:
+  %ic_done = phi i1 [ false, %entry ], [ true, %init_c_latch ]
+  %ic = phi i64 [ 0, %entry ], [ 1, %init_c_latch ]
+  %p_c = getelementptr inbounds [1 x [1 x [2 x [4 x [2 x [2 x float]]]]]], ptr %acc, i64 0, i64 0, i64 0, i64 %ic
+  br label %init_r
+
+init_r:
+  %ir = phi i64 [ 0, %init_c ], [ %ir_next, %init_r_latch ]
+  %p_r = getelementptr inbounds [4 x [2 x [2 x float]]], ptr %p_c, i64 0, i64 %ir
+  br label %init_k
+
+init_k:
+  %ik_keep = phi i1 [ true, %init_r ], [ false, %init_k_latch ]
+  %ik = phi i64 [ 0, %init_r ], [ 1, %init_k_latch ]
+  %p_k = getelementptr inbounds [2 x [2 x float]], ptr %p_r, i64 0, i64 %ik
+  br label %init_l
+
+init_l:
+  %il = phi i64 [ 0, %init_k ], [ %il_next, %init_l ]
+  %p_l = getelementptr inbounds [2 x float], ptr %p_k, i64 0, i64 %il
+  %c_sh = shl i64 %ic, 4
+  %r_sh = shl i64 %ir, 2
+  %k_sh = shl i64 %ik, 1
+  %idx0 = add i64 %c_sh, %r_sh
+  %idx1 = add i64 %idx0, %k_sh
+  %idx2 = add i64 %idx1, %il
+  %idx32 = trunc i64 %idx2 to i32
+  %idxf = sitofp i32 %idx32 to float
+  %val = fadd float %seed, %idxf
+  store float %val, ptr %p_l, align 4
+  %il_next = add nuw nsw i64 %il, 1
+  %il_done = icmp eq i64 %il_next, 2
+  br i1 %il_done, label %init_k_latch, label %init_l
+
+init_k_latch:
+  br i1 %ik_keep, label %init_k, label %init_r_latch
+
+init_r_latch:
+  %ir_next = add nuw nsw i64 %ir, 1
+  %ir_done = icmp eq i64 %ir_next, 4
+  br i1 %ir_done, label %init_c_latch, label %init_r
+
+init_c_latch:
+  br i1 %ic_done, label %sum_c, label %init_c
+
+sum_c:
+  %sc_done = phi i1 [ false, %init_c_latch ], [ true, %sum_c_latch ]
+  %sc = phi i64 [ 0, %init_c_latch ], [ 1, %sum_c_latch ]
+  %sum_c_acc = phi float [ 0.0, %init_c_latch ], [ %sum_r_out, %sum_c_latch ]
+  br label %sum_r
+
+sum_r:
+  %sr = phi i64 [ 0, %sum_c ], [ %sr_next, %sum_r_latch ]
+  %sum_r_acc = phi float [ %sum_c_acc, %sum_c ], [ %sum_k_out, %sum_r_latch ]
+  br label %sum_k
+
+sum_k:
+  %sk_keep = phi i1 [ true, %sum_r ], [ false, %sum_k_latch ]
+  %sk = phi i64 [ 0, %sum_r ], [ 1, %sum_k_latch ]
+  %sum_k_acc = phi float [ %sum_r_acc, %sum_r ], [ %sum_l_out, %sum_k_latch ]
+  br label %sum_l
+
+sum_l:
+  %sl = phi i64 [ 0, %sum_k ], [ %sl_next, %sum_l ]
+  %sum_l_acc = phi float [ %sum_k_acc, %sum_k ], [ %sum_l_out, %sum_l ]
+  %q = getelementptr inbounds [1 x [1 x [2 x [4 x [2 x [2 x float]]]]]], ptr %acc, i64 0, i64 0, i64 0, i64 %sc, i64 %sr, i64 %sk, i64 %sl
+  %elem = load float, ptr %q, align 4
+  %sum_l_out = fadd float %sum_l_acc, %elem
+  %sl_next = add nuw nsw i64 %sl, 1
+  %sl_done = icmp eq i64 %sl_next, 2
+  br i1 %sl_done, label %sum_k_latch, label %sum_l
+
+sum_k_latch:
+  br i1 %sk_keep, label %sum_k, label %sum_r_latch
+
+sum_r_latch:
+  %sum_k_out = phi float [ %sum_l_out, %sum_k_latch ]
+  %sr_next = add nuw nsw i64 %sr, 1
+  %sr_done = icmp eq i64 %sr_next, 4
+  br i1 %sr_done, label %sum_c_latch, label %sum_r
+
+sum_c_latch:
+  %sum_r_out = phi float [ %sum_k_out, %sum_r_latch ]
+  br i1 %sc_done, label %done, label %sum_c
+
+done:
+  %out_bits = bitcast float %sum_r_out to i32
+  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %t
+  store i32 %out_bits, ptr addrspace(1) %o, align 4
+  ret void
+}}
+
+{}"#,
+        kernel_md("conv_acc6d")
+    );
+    let Some(bc) = assemble("conv_acc6d", &body) else {
+        return;
+    };
+    let seeds: Vec<f32> = (0..16u32).map(|t| (t as f32) * 0.25 - 1.5).collect();
+    let inp: Vec<u32> = seeds.iter().map(|f| f.to_bits()).collect();
+    let want: Vec<u32> = seeds
+        .iter()
+        .map(|&s| {
+            let mut sum = 0.0f32;
+            for i in 0..32u32 {
+                sum += s + (i as f32);
+            }
+            sum.to_bits()
+        })
+        .collect();
+    for stem in PROFILES {
+        let prof = p(stem);
+        l3(&bc, "conv_acc6d", &prof, stem);
+        let (plan, m) = typed_module(&bc, "conv_acc6d", &prof).expect("module");
+        let local = &plan.families.access.local;
+        assert_eq!(local.private, None, "{stem}: private arena unused");
+        assert_eq!(local.typed.len(), 1, "{stem}: one typed 6D object");
+        let accesses = typed_accesses(&plan);
+        assert_eq!(accesses.len(), 2, "{stem}: one store and one load");
+        for (op, a) in accesses {
+            assert_eq!(
+                a.path.dynamic().count(),
+                4,
+                "{stem}: {op}: unit-length axes must be Step::Const, leaving 4 dynamic levels"
+            );
+            assert!(
+                a.indices.is_some(),
+                "{stem}: {op}: direct/multi-step GEP must line up without offset recovery"
+            );
+        }
+        // Every loop-exit comparison must be an integer comparison (IEqual/INotEqual), never a
+        // direct load of an alternating boolean PHI.
+        let int_cmps = m
+            .blocks()
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|node| {
+                matches!(
+                    node.inst,
+                    crate::spirv::ir::Inst::Binary {
+                        op: crate::spirv::ir::BinOp::IEqual | crate::spirv::ir::BinOp::INotEqual,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            int_cmps >= 8,
+            "{stem}: expected all 8 nested loops to use integer exit comparisons, saw {int_cmps}"
+        );
+        let res = resources(&plan, (16, 1), &[vec![0; 16], inp.clone()]);
+        assert_eq!(run_both(&m, &res, 0), want, "{stem}");
     }
 }
