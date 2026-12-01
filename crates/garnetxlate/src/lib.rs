@@ -6,7 +6,7 @@ pub mod device_profile;
 mod metadata;
 pub mod rt_pipeline;
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_int};
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -241,14 +241,14 @@ fn read_opt_utf8<'a>(ptr: *const u8, len: usize, label: &str) -> Result<Option<&
 
 fn read_profile(
     profile: *const GarnetxV4DeviceProfile,
-) -> Result<(Device, bool, GarnetxV4DeviceProfile), (i32, String)> {
+) -> Result<(Device, device_profile::GarnetProfileExtras, GarnetxV4DeviceProfile), (i32, String)> {
     let p = if profile.is_null() {
         GarnetxV4DeviceProfile::default_radv()
     } else {
         unsafe { *profile }
     };
-    let (device, ml_rt) = device_profile::build_device(&p).map_err(|e| (GARNETX_RC_BAD_ARGS, e))?;
-    Ok((device, ml_rt, p))
+    let (device, extras) = device_profile::build_device(&p).map_err(|e| (GARNETX_RC_BAD_ARGS, e))?;
+    Ok((device, extras, p))
 }
 
 fn read_vertex_descriptor(
@@ -433,8 +433,8 @@ pub extern "C" fn garnetx_v4_profile_fingerprint(
         if out_sha256.is_null() {
             return Err((GARNETX_RC_BAD_ARGS, "out_sha256 is null".to_owned()));
         }
-        let (device, multi_level_rt, _) = read_profile(profile)?;
-        let fp = device_profile::profile_fingerprint_bytes(&device, multi_level_rt);
+        let (device, extras, _) = read_profile(profile)?;
+        let fp = device_profile::profile_fingerprint_bytes(&device, extras);
         unsafe {
             ptr::copy_nonoverlapping(fp.as_ptr(), out_sha256, 32);
         }
@@ -698,6 +698,176 @@ pub extern "C" fn garnetx_v4_translate_stage(
             device_ml_rt,
         )
         .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+        alloc_out_buffer(spv, out_spv, out_spv_len);
+        alloc_out_buffer(meta, out_meta, out_meta_len);
+        Ok(())
+    })
+}
+
+fn check_matmul2d_profile(
+    prof: &GarnetxV4DeviceProfile,
+    ty: Option<garnet_wmma_spv::MmaType>,
+) -> Result<(), (i32, String)> {
+    if prof.api_version != 0 {
+        let major = (prof.api_version >> 22) & 0x7f;
+        let minor = (prof.api_version >> 12) & 0x3ff;
+        if (major, minor) < (1, 3) {
+            return Err((
+                GARNETX_RC_REFUSED,
+                format!("cooperative-matrix emitter requires Vulkan 1.3+, got {major}.{minor}"),
+            ));
+        }
+    }
+
+    let req_base = device_profile::FEAT_COOPERATIVE_MATRIX
+        | device_profile::FEAT_SUBGROUP_SIZE_CONTROL
+        | device_profile::FEAT_COMPUTE_FULL_SUBGROUPS
+        | device_profile::FEAT_BUFFER_DEVICE_ADDRESS
+        | device_profile::FEAT_SHADER_INT64
+        | device_profile::FEAT_VULKAN_MEMORY_MODEL;
+    if (prof.feature_flags & req_base) != req_base {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!(
+                "device profile missing cooperative-matrix prerequisites (missing={:#x})",
+                req_base & !prof.feature_flags
+            ),
+        ));
+    }
+
+    let sg_min = if prof.min_subgroup_size > 0 {
+        prof.min_subgroup_size
+    } else {
+        32
+    };
+    let sg_max = if prof.max_subgroup_size > 0 {
+        prof.max_subgroup_size
+    } else {
+        64
+    };
+    if sg_min > 32 || sg_max < 32 {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!("device subgroup size range {sg_min}..={sg_max} excludes 32"),
+        ));
+    }
+
+    if let Some(ty) = ty {
+        let mut req_ty = 0u64;
+        if ty.needs_16bit_storage() {
+            req_ty |= device_profile::FEAT_STORAGE_16BIT | device_profile::FEAT_SHADER_INT16;
+        }
+        if ty.needs_8bit_storage() {
+            req_ty |= device_profile::FEAT_STORAGE_8BIT | device_profile::FEAT_SHADER_INT8;
+        }
+        if ty.needs_f16() {
+            req_ty |= device_profile::FEAT_SHADER_FLOAT16;
+        }
+        if ty.needs_bf16() {
+            req_ty |= device_profile::FEAT_SHADER_BFLOAT16;
+        }
+        if ty.needs_fp8() {
+            req_ty |= device_profile::FEAT_SHADER_FLOAT8;
+        }
+        if (prof.feature_flags & req_ty) != req_ty {
+            return Err((
+                GARNETX_RC_REFUSED,
+                format!(
+                    "device profile missing required feature flags for {} (missing={:#x})",
+                    ty.tensor_matrix_tag().unwrap_or("custom"),
+                    req_ty & !prof.feature_flags
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn garnetx_v4_translate_matmul2d(
+    air: *const u8,
+    air_len: usize,
+    entry_name: *const u8,
+    entry_name_len: usize,
+    profile: *const GarnetxV4DeviceProfile,
+    out_spv: *mut *mut u8,
+    out_spv_len: *mut usize,
+    out_meta: *mut *mut u8,
+    out_meta_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    ffi_guard(err, err_len, || {
+        if out_spv.is_null()
+            || out_spv_len.is_null()
+            || out_meta.is_null()
+            || out_meta_len.is_null()
+        {
+            return Err((GARNETX_RC_BAD_ARGS, "null output pointer".to_owned()));
+        }
+        unsafe {
+            *out_spv = ptr::null_mut();
+            *out_spv_len = 0;
+            *out_meta = ptr::null_mut();
+            *out_meta_len = 0;
+        }
+        let air_bytes = read_bytes(air, air_len, "air")?;
+        let name = read_opt_utf8(entry_name, entry_name_len, "entry_name")?;
+        let prof = if profile.is_null() {
+            GarnetxV4DeviceProfile::default_radv()
+        } else {
+            let p = unsafe { *profile };
+            p.validate().map_err(|e| (GARNETX_RC_BAD_ARGS, e))?;
+            p
+        };
+
+        check_matmul2d_profile(&prof, None)?;
+
+        let matched = garnet_wmma_spv::air_match::match_air_bytes(air_bytes, name)
+            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+
+        check_matmul2d_profile(&prof, Some(matched.spec.ty))?;
+
+        let local_x = matched.spec.tile.local_size()[0];
+        if prof.max_compute_workgroup_invocations > 0
+            && local_x > prof.max_compute_workgroup_invocations
+        {
+            return Err((
+                GARNETX_RC_REFUSED,
+                format!(
+                    "local_size.x {local_x} exceeds max_compute_workgroup_invocations {}",
+                    prof.max_compute_workgroup_invocations
+                ),
+            ));
+        }
+        if prof.max_compute_workgroup_size_x > 0 && local_x > prof.max_compute_workgroup_size_x {
+            return Err((
+                GARNETX_RC_REFUSED,
+                format!(
+                    "local_size.x {local_x} exceeds max_compute_workgroup_size_x {}",
+                    prof.max_compute_workgroup_size_x
+                ),
+            ));
+        }
+        let lds_alloc = (matched.spec.tile.lds_a_uvec2() + matched.spec.tile.lds_b_uvec2()) * 8;
+        if prof.max_compute_shared_memory_size > 0
+            && lds_alloc > prof.max_compute_shared_memory_size
+        {
+            return Err((
+                GARNETX_RC_REFUSED,
+                format!(
+                    "shared memory {lds_alloc} B exceeds max_compute_shared_memory_size {} B",
+                    prof.max_compute_shared_memory_size
+                ),
+            ));
+        }
+
+        let emitted = garnet_wmma_spv::emit(&matched.spec)
+            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+        let spv = emitted.to_bytes();
+        let meta = serde_json::to_vec(&emitted.meta_v3)
+            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+
         alloc_out_buffer(spv, out_spv, out_spv_len);
         alloc_out_buffer(meta, out_meta, out_meta_len);
         Ok(())
@@ -1122,5 +1292,554 @@ mod tests {
         let mut err = [0i8; 256];
         let rc = garnetx_v4_profile_fingerprint(&p, fp.as_mut_ptr(), err.as_mut_ptr(), err.len());
         assert_eq!(rc, GARNETX_RC_BAD_ARGS);
+    }
+
+    fn assemble_ir_to_bitcode(ll: &str) -> Vec<u8> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        if let Ok(mut child) = Command::new("llvm-as")
+            .args(["-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            child.stdin.as_mut().unwrap().write_all(ll.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "llvm-as failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return out.stdout;
+        }
+
+        let mut child = Command::new("clang")
+            .args([
+                "-x",
+                "ir",
+                "-emit-llvm",
+                "-c",
+                "-O0",
+                "-Xclang",
+                "-disable-llvm-passes",
+                "-Wno-override-module",
+                "-Wno-unused-command-line-argument",
+                "-o",
+                "-",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("either llvm-as or clang must be on PATH");
+        child.stdin.as_mut().unwrap().write_all(ll.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "clang IR bitcode emit failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn check_spv_header_and_val(spv: &[u8]) {
+        assert!(spv.len() >= 20 && (spv.len() & 3) == 0);
+        let magic = u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]);
+        let version = u32::from_le_bytes([spv[4], spv[5], spv[6], spv[7]]);
+        assert_eq!(magic, garnet_wmma_spv::spirv::SPIRV_MAGIC);
+        assert_eq!(version, garnet_wmma_spv::spirv::SPIRV_VERSION_1_5);
+
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if let Ok(mut child) = Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            child.stdin.as_mut().unwrap().write_all(spv).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "spirv-val failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    fn f1_matmul2d_ll(
+        entry: &str,
+        m: u32,
+        n: u32,
+        k: u32,
+        simdgroups: u32,
+        run_fn: &str,
+        elem_names: [&str; 3],
+    ) -> String {
+        format!(
+            r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+%"struct.mpp::tensor_ops::matmul2d_descriptor" = type {{ i32, i32, i32, i8, i8, i8, i32 }}
+%view = type {{ [2 x i32], ptr addrspace(1) }}
+
+@desc = internal unnamed_addr constant %"struct.mpp::tensor_ops::matmul2d_descriptor" {{ i32 {m}, i32 {n}, i32 {k}, i8 0, i8 0, i8 0, i32 0 }}, align 4
+
+declare i32 @air.get_simdgroup_size.i32()
+declare void @{run_fn}(ptr, ptr, i8, ptr, i8, ptr, i8, i32) section "air.externally_defined"
+
+define void @{entry}(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c, <2 x i32> %tgid) {{
+entry:
+  %sg = call i32 @air.get_simdgroup_size.i32()
+  %threads = mul i32 %sg, {simdgroups}
+  %tx = extractelement <2 x i32> %tgid, i32 0
+  %ty = extractelement <2 x i32> %tgid, i32 1
+  %gx = mul i32 %tx, {n}
+  %gy = mul i32 %ty, {m}
+
+  %va = alloca %view, align 8
+  %va_b = getelementptr inbounds %view, ptr %va, i64 0, i32 1
+  store ptr addrspace(1) %a, ptr %va_b, align 8
+  %va_0 = getelementptr inbounds %view, ptr %va, i64 0, i32 0, i64 0
+  store i32 0, ptr %va_0, align 4
+  %va_1 = getelementptr inbounds %view, ptr %va, i64 0, i32 0, i64 1
+  store i32 %gy, ptr %va_1, align 4
+
+  %vb = alloca %view, align 8
+  %vb_b = getelementptr inbounds %view, ptr %vb, i64 0, i32 1
+  store ptr addrspace(1) %b, ptr %vb_b, align 8
+  %vb_0 = getelementptr inbounds %view, ptr %vb, i64 0, i32 0, i64 0
+  store i32 %gx, ptr %vb_0, align 4
+  %vb_1 = getelementptr inbounds %view, ptr %vb, i64 0, i32 0, i64 1
+  store i32 0, ptr %vb_1, align 4
+
+  %vc = alloca %view, align 8
+  %vc_b = getelementptr inbounds %view, ptr %vc, i64 0, i32 1
+  store ptr addrspace(1) %c, ptr %vc_b, align 8
+  %vc_0 = getelementptr inbounds %view, ptr %vc, i64 0, i32 0, i64 0
+  store i32 %gx, ptr %vc_0, align 4
+  %vc_1 = getelementptr inbounds %view, ptr %vc, i64 0, i32 0, i64 1
+  store i32 %gy, ptr %vc_1, align 4
+
+  call void @{run_fn}(ptr @desc, ptr %va, i8 1, ptr %vb, i8 1, ptr %vc, i8 1, i32 %threads)
+  ret void
+}}
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @{entry}, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5, !6}}
+!3 = !{{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<{a_ty}, dextents<int, 2>>"}}
+!4 = !{{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<{b_ty}, dextents<int, 2>>"}}
+!5 = !{{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<{c_ty}, dextents<int, 2>>"}}
+!6 = !{{i32 3, !"air.threadgroup_position_in_grid"}}
+!air.version = !{{!90}}
+!air.language_version = !{{!91}}
+!90 = !{{i32 2, i32 8, i32 0}}
+!91 = !{{!"Metal", i32 4, i32 0, i32 0}}
+"#,
+            a_ty = elem_names[0],
+            b_ty = elem_names[1],
+            c_ty = elem_names[2],
+        )
+    }
+
+    fn f2_e4m3_kloop_ll() -> &'static str {
+        r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+%"struct.mpp::tensor_ops::matmul2d_descriptor" = type { i32, i32, i32, i8, i8, i8, i32 }
+%view = type { [2 x i32], ptr addrspace(1) }
+
+@desc = internal unnamed_addr constant %"struct.mpp::tensor_ops::matmul2d_descriptor" { i32 32, i32 32, i32 64, i8 0, i8 0, i8 0, i32 1 }, align 4
+
+declare i32 @air.get_simdgroup_size.i32()
+declare i32 @air.get_extent_global_tensor.i32.p1(ptr addrspace(1), i32)
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i8, i32, i32, i32, i8, i8, i8, i32, ptr, i32) section "air.externally_defined"
+declare ptr @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i8, i32, i32, i32, i8, i8, i8, i32, ptr, i16, i32) section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_fp8e4m3_dv_fp8e4m3_f32(ptr, ptr, i8, ptr, i8, ptr, i32) section "air.externally_defined"
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_f32(i8, i32, i32, i32, i8, i8, i8, i32, ptr, ptr, i8, i8, i32, i32, i32) section "air.externally_defined"
+
+define void @f2_e4m3_gemm(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c, <2 x i32> %tgid) {
+entry:
+  %sg = call i32 @air.get_simdgroup_size.i32()
+  %threads = mul i32 %sg, 2
+  %tx = extractelement <2 x i32> %tgid, i32 0
+  %ty = extractelement <2 x i32> %tgid, i32 1
+  %gx = mul i32 %tx, 32
+  %gy = mul i32 %ty, 32
+  %k_ext = call i32 @air.get_extent_global_tensor.i32.p1(ptr addrspace(1) %a, i32 0)
+  %coop_buf = alloca [128 x i8], align 16
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i8 2, i32 32, i32 32, i32 64, i8 0, i8 0, i8 0, i32 1, ptr %coop_buf, i32 %threads)
+  %coop_ptr = call ptr @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i8 2, i32 32, i32 32, i32 64, i8 0, i8 0, i8 0, i32 1, ptr %coop_buf, i16 -1, i32 %threads)
+  br label %hdr
+
+hdr:
+  %k = phi i32 [ 0, %entry ], [ %k_next, %body ]
+  %cmp = icmp ult i32 %k, %k_ext
+  br i1 %cmp, label %body, label %exit
+
+body:
+  %va = alloca %view, align 8
+  %va_b = getelementptr inbounds %view, ptr %va, i64 0, i32 1
+  store ptr addrspace(1) %a, ptr %va_b, align 8
+  %va_0 = getelementptr inbounds %view, ptr %va, i64 0, i32 0, i64 0
+  store i32 %k, ptr %va_0, align 4
+  %va_1 = getelementptr inbounds %view, ptr %va, i64 0, i32 0, i64 1
+  store i32 %gy, ptr %va_1, align 4
+
+  %vb = alloca %view, align 8
+  %vb_b = getelementptr inbounds %view, ptr %vb, i64 0, i32 1
+  store ptr addrspace(1) %b, ptr %vb_b, align 8
+  %vb_0 = getelementptr inbounds %view, ptr %vb, i64 0, i32 0, i64 0
+  store i32 %gx, ptr %vb_0, align 4
+  %vb_1 = getelementptr inbounds %view, ptr %vb, i64 0, i32 0, i64 1
+  store i32 %k, ptr %vb_1, align 4
+
+  call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_fp8e4m3_dv_fp8e4m3_f32(ptr @desc, ptr %va, i8 1, ptr %vb, i8 1, ptr %coop_ptr, i32 %threads)
+  %k_next = add i32 %k, 64
+  br label %hdr
+
+exit:
+  %vc = alloca %view, align 8
+  %vc_b = getelementptr inbounds %view, ptr %vc, i64 0, i32 1
+  store ptr addrspace(1) %c, ptr %vc_b, align 8
+  %vc_0 = getelementptr inbounds %view, ptr %vc, i64 0, i32 0, i64 0
+  store i32 %gx, ptr %vc_0, align 4
+  %vc_1 = getelementptr inbounds %view, ptr %vc, i64 0, i32 0, i64 1
+  store i32 %gy, ptr %vc_1, align 4
+
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_f32(i8 2, i32 32, i32 32, i32 64, i8 0, i8 0, i8 0, i32 1, ptr %coop_buf, ptr %vc, i8 1, i8 2, i32 268435464, i32 268435464, i32 %threads)
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @f2_e4m3_gemm, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<fp8_e4m3, dextents<int, 2>>"}
+!4 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<fp8_e4m3, dextents<int, 2>>"}
+!5 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 2>>"}
+!6 = !{i32 3, !"air.threadgroup_position_in_grid"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#
+    }
+
+    #[test]
+    fn profile_fingerprint_ffi_tracks_matrix_feature_bits() {
+        let base = GarnetxV4DeviceProfile::default_radv();
+        let mut fp_base = [0u8; 32];
+        let mut err = [0i8; 256];
+        assert_eq!(
+            garnetx_v4_profile_fingerprint(&base, fp_base.as_mut_ptr(), err.as_mut_ptr(), err.len()),
+            GARNETX_RC_OK
+        );
+
+        let mut seen = vec![fp_base];
+        for bit in [
+            device_profile::FEAT_COOPERATIVE_MATRIX,
+            device_profile::FEAT_SHADER_BFLOAT16,
+            device_profile::FEAT_SHADER_FLOAT8,
+        ] {
+            let mut p = base;
+            p.feature_flags |= bit;
+            let mut fp = [0u8; 32];
+            assert_eq!(
+                garnetx_v4_profile_fingerprint(&p, fp.as_mut_ptr(), err.as_mut_ptr(), err.len()),
+                GARNETX_RC_OK
+            );
+            assert!(!seen.contains(&fp));
+            seen.push(fp);
+        }
+    }
+
+    #[test]
+    fn translate_matmul2d_enforces_bad_args_and_feature_gates() {
+        let mut spv: *mut u8 = ptr::null_mut();
+        let mut spv_len = 0usize;
+        let mut meta: *mut u8 = ptr::null_mut();
+        let mut meta_len = 0usize;
+        let mut err = [0i8; 256];
+
+        // Null output pointers -> BAD_ARGS
+        let rc = unsafe {
+            garnetx_v4_translate_matmul2d(
+                b"dummy".as_ptr(),
+                5,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, GARNETX_RC_BAD_ARGS);
+
+        // Missing FEAT_COOPERATIVE_MATRIX (default_radv and NULL profile) -> REFUSED
+        let base = GarnetxV4DeviceProfile::default_radv();
+        for prof_ptr in [ptr::null(), &base as *const _] {
+            let rc = unsafe {
+                garnetx_v4_translate_matmul2d(
+                    b"dummy".as_ptr(),
+                    5,
+                    ptr::null(),
+                    0,
+                    prof_ptr,
+                    &mut spv,
+                    &mut spv_len,
+                    &mut meta,
+                    &mut meta_len,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc, GARNETX_RC_REFUSED);
+            assert!(spv.is_null() && meta.is_null());
+        }
+
+        // Missing subgroup control / full subgroups -> REFUSED
+        for drop_bit in [
+            device_profile::FEAT_SUBGROUP_SIZE_CONTROL,
+            device_profile::FEAT_COMPUTE_FULL_SUBGROUPS,
+            device_profile::FEAT_BUFFER_DEVICE_ADDRESS,
+        ] {
+            let mut p = base;
+            p.feature_flags |= device_profile::FEAT_COOPERATIVE_MATRIX;
+            p.feature_flags &= !drop_bit;
+            let rc = unsafe {
+                garnetx_v4_translate_matmul2d(
+                    b"dummy".as_ptr(),
+                    5,
+                    ptr::null(),
+                    0,
+                    &p,
+                    &mut spv,
+                    &mut spv_len,
+                    &mut meta,
+                    &mut meta_len,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc, GARNETX_RC_REFUSED);
+        }
+
+        // Non-matmul2d AIR bytes with full matrix flags -> REFUSED
+        let mut full = base;
+        full.feature_flags |= device_profile::FEAT_COOPERATIVE_MATRIX
+            | device_profile::FEAT_SHADER_BFLOAT16
+            | device_profile::FEAT_SHADER_FLOAT8;
+        let rc = unsafe {
+            garnetx_v4_translate_matmul2d(
+                b"NOT_AN_AIR_MODULE".as_ptr(),
+                17,
+                ptr::null(),
+                0,
+                &full,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, GARNETX_RC_REFUSED);
+    }
+
+    #[test]
+    fn translate_matmul2d_f1_and_f2_emit_valid_spirv_and_meta() {
+        let mut prof = GarnetxV4DeviceProfile::default_radv();
+        prof.feature_flags |= device_profile::FEAT_COOPERATIVE_MATRIX;
+
+        // 1. F1 f16 -> f32 (64x64, 4 simdgroups, dynamic K)
+        let f1_ll = f1_matmul2d_ll(
+            "f1_f16_gemm",
+            64,
+            64,
+            0,
+            4,
+            "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
+            ["half", "half", "float"],
+        );
+        let f1_bc = assemble_ir_to_bitcode(&f1_ll);
+        let entry = b"f1_f16_gemm";
+
+        let mut spv: *mut u8 = ptr::null_mut();
+        let mut spv_len = 0usize;
+        let mut meta: *mut u8 = ptr::null_mut();
+        let mut meta_len = 0usize;
+        let mut err = [0i8; 512];
+
+        let rc = unsafe {
+            garnetx_v4_translate_matmul2d(
+                f1_bc.as_ptr(),
+                f1_bc.len(),
+                entry.as_ptr(),
+                entry.len(),
+                &prof,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            GARNETX_RC_OK,
+            "F1 f16 failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        let spv_slice = unsafe { slice::from_raw_parts(spv, spv_len) };
+        let meta_slice = unsafe { slice::from_raw_parts(meta, meta_len) };
+        check_spv_header_and_val(spv_slice);
+        let mj: serde_json::Value = serde_json::from_slice(meta_slice).expect("valid meta_v3 JSON");
+        assert_eq!(mj["tensor_matrix"], "f16");
+        assert_eq!(mj["kernel_dispatch"], "Workgroups");
+        assert_eq!(mj["local_size"], serde_json::json!([128, 1, 1]));
+        assert_eq!(mj["wmma"]["version"], garnet_wmma_spv::WMMA_VERSION);
+        assert_eq!(mj["wmma"]["tier"], "B");
+        assert_eq!(mj["wmma"]["tile"], serde_json::json!([64, 64, 32]));
+        assert_eq!(mj["bindings"].as_array().unwrap().len(), 3);
+        garnetx_free(spv, spv_len);
+        garnetx_free(meta, meta_len);
+
+        // Insufficient shared memory refuses cleanly
+        let mut tiny_lds = prof;
+        tiny_lds.max_compute_shared_memory_size = 4096;
+        let rc_lds = unsafe {
+            garnetx_v4_translate_matmul2d(
+                f1_bc.as_ptr(),
+                f1_bc.len(),
+                entry.as_ptr(),
+                entry.len(),
+                &tiny_lds,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc_lds, GARNETX_RC_REFUSED);
+
+        // 2. F1 bf16 -> f32 requires FEAT_SHADER_BFLOAT16
+        let bf16_ll = f1_matmul2d_ll(
+            "f1_bf16_gemm",
+            16,
+            16,
+            0,
+            1,
+            "__tensorops_impl_matmul2d_op_run_dv_b16_dv_b16_dv_f32",
+            ["bfloat", "bfloat", "float"],
+        );
+        let bf16_bc = assemble_ir_to_bitcode(&bf16_ll);
+        let rc_no_bf16 = unsafe {
+            garnetx_v4_translate_matmul2d(
+                bf16_bc.as_ptr(),
+                bf16_bc.len(),
+                ptr::null(),
+                0,
+                &prof,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc_no_bf16, GARNETX_RC_REFUSED);
+
+        let mut prof_bf16 = prof;
+        prof_bf16.feature_flags |= device_profile::FEAT_SHADER_BFLOAT16;
+        let rc_bf16 = unsafe {
+            garnetx_v4_translate_matmul2d(
+                bf16_bc.as_ptr(),
+                bf16_bc.len(),
+                ptr::null(),
+                0,
+                &prof_bf16,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc_bf16, GARNETX_RC_OK);
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(spv, spv_len) });
+        let mj_bf16: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta, meta_len) }).unwrap();
+        assert_eq!(mj_bf16["tensor_matrix"], "bf16");
+        assert_eq!(mj_bf16["wmma"]["tier"], "A");
+        garnetx_free(spv, spv_len);
+        garnetx_free(meta, meta_len);
+
+        // 3. F2 cooperative-tensor K-loop e4m3 -> f32 requires FEAT_SHADER_FLOAT8
+        let f2_bc = assemble_ir_to_bitcode(f2_e4m3_kloop_ll());
+        let rc_no_fp8 = unsafe {
+            garnetx_v4_translate_matmul2d(
+                f2_bc.as_ptr(),
+                f2_bc.len(),
+                ptr::null(),
+                0,
+                &prof,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc_no_fp8, GARNETX_RC_REFUSED);
+
+        let mut prof_fp8 = prof;
+        prof_fp8.feature_flags |= device_profile::FEAT_SHADER_FLOAT8;
+        let rc_fp8 = unsafe {
+            garnetx_v4_translate_matmul2d(
+                f2_bc.as_ptr(),
+                f2_bc.len(),
+                ptr::null(),
+                0,
+                &prof_fp8,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc_fp8,
+            GARNETX_RC_OK,
+            "F2 e4m3 failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(spv, spv_len) });
+        let mj_fp8: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta, meta_len) }).unwrap();
+        assert_eq!(mj_fp8["tensor_matrix"], "e4m3");
+        assert_eq!(mj_fp8["wmma"]["tier"], "B");
+        assert_eq!(mj_fp8["wmma"]["tile"], serde_json::json!([32, 32, 64]));
+        garnetx_free(spv, spv_len);
+        garnetx_free(meta, meta_len);
     }
 }

@@ -14,8 +14,8 @@ use serde::Serialize;
 
 use crate::air_inspect::AirCapabilitySummary;
 use crate::device_profile::{
-    profile_fingerprint_bytes, GarnetxV4DeviceProfile, FEAT_COMPUTE_FULL_SUBGROUPS,
-    FEAT_SUBGROUP_SIZE_CONTROL, GARNETX_ABI_VERSION,
+    profile_fingerprint_bytes, GarnetProfileExtras, GarnetxV4DeviceProfile,
+    FEAT_COMPUTE_FULL_SUBGROUPS, FEAT_SUBGROUP_SIZE_CONTROL, GARNETX_ABI_VERSION,
 };
 
 fn spirv_uses_group_non_uniform(words: &[u32]) -> bool {
@@ -601,7 +601,7 @@ pub fn serialize_compute_meta(
     raw_profile: &GarnetxV4DeviceProfile,
     pipeline: &ComputePipeline,
     caps: &AirCapabilitySummary,
-    device_multi_level_rt: bool,
+    device_extras: GarnetProfileExtras,
 ) -> Result<Vec<u8>, String> {
     let profile = device.profile();
     let bind_plan = build_bind_plan(
@@ -617,14 +617,14 @@ pub fn serialize_compute_meta(
     let meta = PipelineMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "compute",
-        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_multi_level_rt)),
+        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_extras)),
         push_window: profile.push_window(),
         binds_kernel_buffers: profile.binds_kernel_buffers(),
         private_arena_slot_bytes: extract_private_arena_slot_bytes(&pipeline.dependencies),
         needs_zero_address: interface_needs_zero_address(&pipeline.interface),
         uses_multi_level_rt: caps.uses_multi_level_rt,
         max_rt_levels: caps.max_rt_levels,
-        device_multi_level_rt_enabled: device_multi_level_rt,
+        device_multi_level_rt_enabled: device_extras.multi_level_rt,
         stages: vec![make_stage_meta(&pipeline.stage, raw_profile)],
         layout: &pipeline.layout,
         interface: &pipeline.interface,
@@ -643,7 +643,7 @@ pub fn serialize_render_meta(
     raw_profile: &GarnetxV4DeviceProfile,
     pipeline: &RenderPipeline,
     caps: &AirCapabilitySummary,
-    device_multi_level_rt: bool,
+    device_extras: GarnetProfileExtras,
 ) -> Result<Vec<u8>, String> {
     let profile = device.profile();
     let stage_refs: Vec<&StageModule> = pipeline.stages.iter().collect();
@@ -660,14 +660,14 @@ pub fn serialize_render_meta(
     let meta = PipelineMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "render",
-        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_multi_level_rt)),
+        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_extras)),
         push_window: profile.push_window(),
         binds_kernel_buffers: profile.binds_kernel_buffers(),
         private_arena_slot_bytes: extract_private_arena_slot_bytes(&pipeline.dependencies),
         needs_zero_address: interface_needs_zero_address(&pipeline.interface),
         uses_multi_level_rt: caps.uses_multi_level_rt,
         max_rt_levels: caps.max_rt_levels,
-        device_multi_level_rt_enabled: device_multi_level_rt,
+        device_multi_level_rt_enabled: device_extras.multi_level_rt,
         stages: pipeline
             .stages
             .iter()
@@ -692,7 +692,7 @@ pub fn serialize_standalone_meta(
     entry_point: &str,
     spirv_bytes: usize,
     caps: &AirCapabilitySummary,
-    device_multi_level_rt: bool,
+    device_extras: GarnetProfileExtras,
 ) -> Result<Vec<u8>, String> {
     let profile = device.profile();
     let stage = match compiled.stage() {
@@ -711,12 +711,12 @@ pub fn serialize_standalone_meta(
     let meta = StandaloneMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "standalone",
-        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_multi_level_rt)),
+        profile_fingerprint: hex(&profile_fingerprint_bytes(device, device_extras)),
         push_window: profile.push_window(),
         binds_kernel_buffers: profile.binds_kernel_buffers(),
         uses_multi_level_rt: caps.uses_multi_level_rt,
         max_rt_levels: caps.max_rt_levels,
-        device_multi_level_rt_enabled: device_multi_level_rt,
+        device_multi_level_rt_enabled: device_extras.multi_level_rt,
         stage,
         entry_point,
         spirv_bytes,

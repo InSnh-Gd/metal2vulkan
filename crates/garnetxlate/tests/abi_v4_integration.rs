@@ -14,15 +14,18 @@ use std::process::{Command, Stdio};
 use std::ptr;
 use std::slice;
 
-use garnetxlate::device_profile::{FEAT_ACCEL_STRUCT, FEAT_MULTI_LEVEL_RT, FEAT_RAY_QUERY};
+use garnetxlate::device_profile::{
+    FEAT_ACCEL_STRUCT, FEAT_COOPERATIVE_MATRIX, FEAT_MULTI_LEVEL_RT, FEAT_RAY_QUERY,
+    FEAT_SHADER_BFLOAT16, FEAT_SHADER_FLOAT8,
+};
 use garnetxlate::{
     garnetx_abi_version, garnetx_free, garnetx_v4_inspect_air, garnetx_v4_lower_rt_raygen,
     garnetx_v4_lower_rt_stage, garnetx_v4_profile_fingerprint, garnetx_v4_rt_pipeline_profile,
     garnetx_v4_sampler_word, garnetx_v4_specialize_spirv, garnetx_v4_texture_word,
-    garnetx_v4_translate_render, garnetx_v4_translate_stage, GarnetxV4CompileOptions,
-    GarnetxV4DeviceProfile, GarnetxV4LinkedModule, GarnetxV4VertexAttribute,
-    GarnetxV4VertexBufferLayout, GarnetxV4VertexDescriptor, GARNETX_RC_OK, GARNETX_RC_REFUSED,
-    GARNETX_V4_OPT_RT_CURVES, GARNETX_V4_OPT_RT_IFT, GARNETX_V4_OPT_RT_MOTION,
+    garnetx_v4_translate_matmul2d, garnetx_v4_translate_render, garnetx_v4_translate_stage,
+    GarnetxV4CompileOptions, GarnetxV4DeviceProfile, GarnetxV4LinkedModule,
+    GarnetxV4VertexAttribute, GarnetxV4VertexBufferLayout, GarnetxV4VertexDescriptor, GARNETX_RC_OK,
+    GARNETX_RC_REFUSED, GARNETX_V4_OPT_RT_CURVES, GARNETX_V4_OPT_RT_IFT, GARNETX_V4_OPT_RT_MOTION,
     GARNETX_V4_OPT_STANDALONE_STAGE,
 };
 
@@ -34,14 +37,35 @@ fn assemble_fixture(stem: &str) -> Vec<u8> {
     let ll = repo_root()
         .join("crates/metal2vulkan-validation/fixtures/public/engine")
         .join(format!("{stem}.ll"));
-    let out = Command::new("llvm-as")
-        .args(["-o", "-"])
+    if let Ok(out) = Command::new("llvm-as").args(["-o", "-"]).arg(&ll).output() {
+        assert!(
+            out.status.success(),
+            "llvm-as failed on {}: {}",
+            ll.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return out.stdout;
+    }
+    let out = Command::new("clang")
+        .args([
+            "-x",
+            "ir",
+            "-emit-llvm",
+            "-c",
+            "-O0",
+            "-Xclang",
+            "-disable-llvm-passes",
+            "-Wno-override-module",
+            "-Wno-unused-command-line-argument",
+            "-o",
+            "-",
+        ])
         .arg(&ll)
         .output()
-        .expect("llvm-as must be on PATH");
+        .expect("either llvm-as or clang must be on PATH");
     assert!(
         out.status.success(),
-        "llvm-as failed on {}: {}",
+        "clang IR emit failed on {}: {}",
         ll.display(),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -377,18 +401,47 @@ fn resource_words_match_upstream_tsv_bit_for_bit() {
 }
 
 fn assemble_ll_text(text: &str) -> Vec<u8> {
-    let mut child = Command::new("llvm-as")
+    if let Ok(mut child) = Command::new("llvm-as")
         .args(["-o", "-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("llvm-as must be on PATH");
+    {
+        child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "llvm-as failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return out.stdout;
+    }
+    let mut child = Command::new("clang")
+        .args([
+            "-x",
+            "ir",
+            "-emit-llvm",
+            "-c",
+            "-O0",
+            "-Xclang",
+            "-disable-llvm-passes",
+            "-Wno-override-module",
+            "-Wno-unused-command-line-argument",
+            "-o",
+            "-",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("either llvm-as or clang must be on PATH");
     child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
-        "llvm-as failed:\n{}",
+        "clang IR emit failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     out.stdout
@@ -1210,4 +1263,75 @@ fn optional_external_raw_air_corpus_ingests_without_libllvm() {
         "raw AIR corpus summary: {inspected}/{} parsed cleanly via metal2vulkan-air (translated+spirv-val={translated}, refused={refused})",
         files.len()
     );
+}
+
+#[test]
+fn matmul2d_refuses_non_pure_fixtures_and_fingerprint_matches_meta() {
+    let mut profile = GarnetxV4DeviceProfile::default_radv();
+    profile.feature_flags |= FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
+
+    let mut fp = [0u8; 32];
+    let mut err = [0i8; 512];
+    assert_eq!(
+        garnetx_v4_profile_fingerprint(&profile, fp.as_mut_ptr(), err.as_mut_ptr(), err.len()),
+        GARNETX_RC_OK
+    );
+    let fp_hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+
+    // Non-matmul2d kernel and multi-variant raw-buffer matmul2d must fail closed to canon path.
+    for (stem, entry) in [("sampling", "sample_level"), ("tns_mm_float", "tns_mm_float")] {
+        let bc = assemble_fixture(stem);
+        let mut spv = ptr::null_mut();
+        let mut spv_len = 0usize;
+        let mut meta = ptr::null_mut();
+        let mut meta_len = 0usize;
+        let rc = unsafe {
+            garnetx_v4_translate_matmul2d(
+                bc.as_ptr(),
+                bc.len(),
+                entry.as_ptr(),
+                entry.len(),
+                &profile,
+                &mut spv,
+                &mut spv_len,
+                &mut meta,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, GARNETX_RC_REFUSED, "expected {stem} to refuse fast path");
+        assert!(spv.is_null() && meta.is_null());
+    }
+
+    // Standard compute pipeline metadata carries the exact same fingerprint including matrix bits.
+    let bc = assemble_fixture("sampling");
+    let entry = b"sample_level";
+    let opts = GarnetxV4CompileOptions::default();
+    let mut spv = ptr::null_mut();
+    let mut spv_len = 0usize;
+    let mut meta = ptr::null_mut();
+    let mut meta_len = 0usize;
+    let rc = garnetx_v4_translate_stage(
+        bc.as_ptr(),
+        bc.len(),
+        entry.as_ptr(),
+        entry.len(),
+        ptr::null(),
+        0,
+        &profile,
+        &opts,
+        &mut spv,
+        &mut spv_len,
+        &mut meta,
+        &mut meta_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc, GARNETX_RC_OK, "translate_stage failed: {}", err_str(&err));
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(unsafe { slice::from_raw_parts(meta, meta_len) }).unwrap();
+    assert_eq!(meta_json["profile_fingerprint"], fp_hex);
+    garnetx_free(spv, spv_len);
+    garnetx_free(meta, meta_len);
 }

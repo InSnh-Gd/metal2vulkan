@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [dependencies]
+garnet-wmma-spv = { path = "../garnet-wmma-spv", features = ["air"] }
 metal2vulkan = { path = "../metal2vulkan", features = ["serde"] }
 metal2vulkan-air = { path = "../metal2vulkan-air", features = ["serde"] }
 serde.workspace = true

@@ -44,8 +44,20 @@ pub const FEAT_VULKAN_MEMORY_MODEL: u64 = 1 << 27;
 pub const FEAT_STORAGE_16BIT: u64 = 1 << 28;
 pub const FEAT_STORAGE_8BIT: u64 = 1 << 29;
 pub const FEAT_INT64_ATOMICS: u64 = 1 << 30;
+pub const FEAT_COOPERATIVE_MATRIX: u64 = 1 << 31;
+pub const FEAT_SHADER_BFLOAT16: u64 = 1 << 32;
+pub const FEAT_SHADER_FLOAT8: u64 = 1 << 33;
 
-const KNOWN_FEATURE_MASK: u64 = (1 << 31) - 1;
+const KNOWN_FEATURE_MASK: u64 = (1 << 34) - 1;
+const FEAT_MATRIX_MASK: u64 =
+    FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
+
+/// Garnet-specific device profile flags outside upstream `metal2vulkan::device::Device`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GarnetProfileExtras {
+    pub multi_level_rt: bool,
+    pub matrix_feature_bits: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -176,7 +188,9 @@ fn enable_extension(extensions: &mut BTreeSet<VkExtension>, api: ApiVersion, ext
 }
 
 /// Build a validated `DeviceDescription` and `Device` from `GarnetxV4DeviceProfile`.
-pub fn build_device(profile: &GarnetxV4DeviceProfile) -> Result<(Device, bool), String> {
+pub fn build_device(
+    profile: &GarnetxV4DeviceProfile,
+) -> Result<(Device, GarnetProfileExtras), String> {
     profile.validate()?;
     let api = decode_api_version(profile.api_version);
     if api < ApiVersion::V1_2 {
@@ -638,20 +652,79 @@ pub fn build_device(profile: &GarnetxV4DeviceProfile) -> Result<(Device, bool), 
     desc.formats = formats;
     desc.allocation = AllocationLimits::new(16u64 << 30, 16u64 << 30);
 
-    let multi_level_rt = (f & FEAT_MULTI_LEVEL_RT) != 0;
+    let extras = GarnetProfileExtras {
+        multi_level_rt: (f & FEAT_MULTI_LEVEL_RT) != 0,
+        matrix_feature_bits: f & FEAT_MATRIX_MASK,
+    };
     let device = Device::from_queries(desc, DevicePolicy::default()).map_err(|e| e.to_string())?;
-    Ok((device, multi_level_rt))
+    Ok((device, extras))
 }
 
-/// Computes the 32-byte ABI v4 device profile fingerprint, folding Garnet-specific extension
-/// flags (such as RT-MLAS `multi_level_rt`) into the upstream `DeviceProfile::fingerprint()`.
-pub fn profile_fingerprint_bytes(device: &Device, multi_level_rt: bool) -> [u8; 32] {
+fn profile_fingerprint_with_wmma_version(
+    device: &Device,
+    extras: GarnetProfileExtras,
+    wmma_version: u32,
+) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let base = device.profile().fingerprint();
     let mut hasher = Sha256::new();
     hasher.update(b"garnetx-v4-profile\0");
     hasher.update(GARNETX_ABI_VERSION.to_le_bytes());
     hasher.update(base);
-    hasher.update([u8::from(multi_level_rt)]);
+    hasher.update([u8::from(extras.multi_level_rt)]);
+    hasher.update(b"wmma-v\0");
+    hasher.update(wmma_version.to_le_bytes());
+    hasher.update((extras.matrix_feature_bits & FEAT_MATRIX_MASK).to_le_bytes());
     hasher.finalize().into()
+}
+
+/// Computes the 32-byte ABI v4 device profile fingerprint, folding Garnet-specific extension
+/// flags (RT-MLAS `multi_level_rt`, cooperative-matrix feature bits) and `WMMA_VERSION`
+/// into the upstream `DeviceProfile::fingerprint()`.
+pub fn profile_fingerprint_bytes(device: &Device, extras: GarnetProfileExtras) -> [u8; 32] {
+    profile_fingerprint_with_wmma_version(device, extras, garnet_wmma_spv::WMMA_VERSION)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_changes_on_matrix_feature_bits_and_wmma_version() {
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        let (dev_base, ex_base) = build_device(&base_p).expect("baseline profile");
+        let fp_base = profile_fingerprint_bytes(&dev_base, ex_base);
+
+        // Bumping WMMA_VERSION must invalidate the fingerprint.
+        let fp_bumped = profile_fingerprint_with_wmma_version(
+            &dev_base,
+            ex_base,
+            garnet_wmma_spv::WMMA_VERSION.wrapping_add(1),
+        );
+        assert_ne!(fp_base, fp_bumped, "WMMA_VERSION must fold into fingerprint");
+
+        // Each matrix feature bit (31..=33) must validate and yield a distinct fingerprint.
+        let mut seen = vec![fp_base];
+        for bit in [
+            FEAT_COOPERATIVE_MATRIX,
+            FEAT_SHADER_BFLOAT16,
+            FEAT_SHADER_FLOAT8,
+            FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8,
+        ] {
+            let mut p = base_p;
+            p.feature_flags |= bit;
+            let (dev, ex) = build_device(&p).expect("matrix feature profile");
+            let fp = profile_fingerprint_bytes(&dev, ex);
+            assert!(
+                !seen.contains(&fp),
+                "feature bit {bit:#x} did not change profile fingerprint"
+            );
+            seen.push(fp);
+        }
+
+        // Unknown feature bits above bit 33 remain rejected.
+        let mut bad = base_p;
+        bad.feature_flags |= 1u64 << 34;
+        assert!(bad.validate().is_err());
+    }
 }

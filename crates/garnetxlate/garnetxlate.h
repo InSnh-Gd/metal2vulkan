@@ -56,6 +56,9 @@ extern "C" {
 #define GARNETX_V4_FEAT_STORAGE_16BIT            (1ull << 28)
 #define GARNETX_V4_FEAT_STORAGE_8BIT             (1ull << 29)
 #define GARNETX_V4_FEAT_INT64_ATOMICS            (1ull << 30)
+#define GARNETX_V4_FEAT_COOPERATIVE_MATRIX       (1ull << 31)
+#define GARNETX_V4_FEAT_SHADER_BFLOAT16          (1ull << 32)
+#define GARNETX_V4_FEAT_SHADER_FLOAT8            (1ull << 33)
 
 /* GarnetxV4CompileOptions::flags bits */
 #define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)
@@ -173,6 +176,19 @@ int garnetx_v4_translate_stage(
     size_t nlinked,
     const GarnetxV4DeviceProfile *profile,
     const GarnetxV4CompileOptions *opts,
+    uint8_t **out_spv,
+    size_t *out_spv_len,
+    uint8_t **out_meta,
+    size_t *out_meta_len,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_translate_matmul2d(
+    const uint8_t *air,
+    size_t air_len,
+    const uint8_t *entry_name,
+    size_t entry_name_len,
+    const GarnetxV4DeviceProfile *profile,
     uint8_t **out_spv,
     size_t *out_spv_len,
     uint8_t **out_meta,
