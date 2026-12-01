@@ -235,6 +235,24 @@ int garnetx_v4_texture_word(
     uint32_t swz_a,
     uint32_t *out_word);
 
+/* Optional read-only format helpers (GARNETX_ABI_VERSION remains 4).
+ * swizzle_packed packs MTLTextureSwizzleChannels as 4 bytes:
+ *   bits  0..7 : red   (0=Zero, 1=One, 2=Red, 3=Green, 4=Blue, 5=Alpha)
+ *   bits  8..15: green
+ *   bits 16..23: blue
+ *   bits 24..31: alpha
+ * Identity swizzle (R, G, B, A) is 0x05040302u.
+ * Returns BICUBIC_TEXELS_UNBOUND when mtl_pixel_format == 0 (unbound),
+ * and 0 when mtl_pixel_format is unsupported/unknown or any swizzle byte > 5. */
+uint32_t garnetx_v4_bicubic_texels(
+    uint32_t mtl_pixel_format,
+    uint32_t swizzle_packed);
+
+/* Returns PushField::TextureIntegerChannels word for <32-bit integer formats,
+ * or 0 for float, 32-bit integer, unbound (0), or unknown formats. */
+uint32_t garnetx_v4_int_channels(
+    uint32_t mtl_pixel_format);
+
 int garnetx_v4_sampler_word(
     uint32_t min_filter,
     uint32_t mag_filter,

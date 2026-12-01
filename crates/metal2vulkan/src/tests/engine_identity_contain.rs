@@ -420,3 +420,334 @@ fn an_access_outside_the_pushed_buffer_reads_zero_and_writes_nothing() {
         assert_eq!(zero, vec![0; 16], "{case}: the zero range");
     }
 }
+
+/// Coalesced scalar PSB loads and stores (`float4`, `half4`, and alias-blocked scalar pairs):
+/// verifies vectorized `OpLoad`/`OpStore` on the fast path, hoisted `SlotAddress` `OpBitcast`
+/// (at most once per slot), `spirv-val` validity, exact partial-OOB boundary reads and writes,
+/// `half` NaN payload preservation, and alias-barrier soundness on intervening stores.
+#[test]
+fn coalesced_psb_vector_loads_and_stores_preserve_partial_oob_and_aliasing() {
+    const MODULE: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @vec4_float_copy(ptr addrspace(1) noundef %0, ptr addrspace(1) noundef %1, ptr addrspace(2) noundef %2, <3 x i32> noundef %3) {
+entry:
+  %t = extractelement <3 x i32> %3, i64 0
+  %k = load i32, ptr addrspace(2) %2, align 4
+  %i = add i32 %t, %k
+  %ie = zext i32 %i to i64
+  %p0 = getelementptr inbounds float, ptr addrspace(1) %0, i64 %ie
+  %l0 = load float, ptr addrspace(1) %p0, align 4
+  %v0 = insertelement <4 x float> undef, float %l0, i64 0
+  %p1 = getelementptr inbounds float, ptr addrspace(1) %p0, i64 1
+  %l1 = load float, ptr addrspace(1) %p1, align 4
+  %v1 = insertelement <4 x float> %v0, float %l1, i64 1
+  %p2 = getelementptr inbounds float, ptr addrspace(1) %p0, i64 2
+  %l2 = load float, ptr addrspace(1) %p2, align 4
+  %v2 = insertelement <4 x float> %v1, float %l2, i64 2
+  %p3 = getelementptr inbounds float, ptr addrspace(1) %p0, i64 3
+  %l3 = load float, ptr addrspace(1) %p3, align 4
+  %v3 = insertelement <4 x float> %v2, float %l3, i64 3
+  %q0 = getelementptr inbounds float, ptr addrspace(1) %1, i64 %ie
+  %e0 = extractelement <4 x float> %v3, i64 0
+  store float %e0, ptr addrspace(1) %q0, align 4
+  %q1 = getelementptr inbounds float, ptr addrspace(1) %q0, i64 1
+  %e1 = extractelement <4 x float> %v3, i64 1
+  store float %e1, ptr addrspace(1) %q1, align 4
+  %q2 = getelementptr inbounds float, ptr addrspace(1) %q0, i64 2
+  %e2 = extractelement <4 x float> %v3, i64 2
+  store float %e2, ptr addrspace(1) %q2, align 4
+  %q3 = getelementptr inbounds float, ptr addrspace(1) %q0, i64 3
+  %e3 = extractelement <4 x float> %v3, i64 3
+  store float %e3, ptr addrspace(1) %q3, align 4
+  ret void
+}
+
+define void @vec4_half_copy(ptr addrspace(1) noundef %0, ptr addrspace(1) noundef %1, ptr addrspace(2) noundef %2, <3 x i32> noundef %3) {
+entry:
+  %t = extractelement <3 x i32> %3, i64 0
+  %k = load i32, ptr addrspace(2) %2, align 4
+  %i = add i32 %t, %k
+  %byte = shl i32 %i, 3
+  %be = zext i32 %byte to i64
+  %p0 = getelementptr inbounds i8, ptr addrspace(1) %0, i64 %be
+  %h0 = load half, ptr addrspace(1) %p0, align 8
+  %p1 = getelementptr inbounds half, ptr addrspace(1) %p0, i64 1
+  %h1 = load half, ptr addrspace(1) %p1, align 2
+  %p2 = getelementptr inbounds half, ptr addrspace(1) %p0, i64 2
+  %h2 = load half, ptr addrspace(1) %p2, align 4
+  %p3 = getelementptr inbounds half, ptr addrspace(1) %p0, i64 3
+  %h3 = load half, ptr addrspace(1) %p3, align 2
+  %q0 = getelementptr inbounds i8, ptr addrspace(1) %1, i64 %be
+  store half %h0, ptr addrspace(1) %q0, align 8
+  %q1 = getelementptr inbounds half, ptr addrspace(1) %q0, i64 1
+  store half %h1, ptr addrspace(1) %q1, align 2
+  %q2 = getelementptr inbounds half, ptr addrspace(1) %q0, i64 2
+  store half %h2, ptr addrspace(1) %q2, align 4
+  %q3 = getelementptr inbounds half, ptr addrspace(1) %q0, i64 3
+  store half %h3, ptr addrspace(1) %q3, align 2
+  ret void
+}
+
+define void @aliased_barrier(ptr addrspace(1) noundef %0, ptr addrspace(1) noundef %1, ptr addrspace(2) noundef %2, <3 x i32> noundef %3) {
+entry:
+  %t = extractelement <3 x i32> %3, i64 0
+  %k = load i32, ptr addrspace(2) %2, align 4
+  %i = add i32 %t, %k
+  %ie = zext i32 %i to i64
+  %p0 = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %ie
+  %a0 = load i32, ptr addrspace(1) %p0, align 4
+  %q1 = getelementptr inbounds i32, ptr addrspace(1) %1, i64 1
+  store i32 777, ptr addrspace(1) %q1, align 4
+  %p1 = getelementptr inbounds i32, ptr addrspace(1) %p0, i64 1
+  %a1 = load i32, ptr addrspace(1) %p1, align 4
+  %s = add i32 %a0, %a1
+  store i32 %s, ptr addrspace(1) %1, align 4
+  ret void
+}
+
+!air.kernel = !{!9, !19, !29}
+!air.version = !{!17}
+!air.language_version = !{!18}
+!9 = !{ptr @vec4_float_copy, !10, !11}
+!19 = !{ptr @vec4_half_copy, !10, !21}
+!29 = !{ptr @aliased_barrier, !10, !31}
+!10 = !{}
+!11 = !{!12, !13, !14, !15}
+!12 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src"}
+!13 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!14 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"k"}
+!15 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+!21 = !{!22, !23, !14, !15}
+!22 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"half4", !"air.arg_name", !"src"}
+!23 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"half4", !"air.arg_name", !"dst"}
+!31 = !{!32, !33, !14, !15}
+!32 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"src"}
+!33 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"dst"}
+!17 = !{i32 2, i32 8, i32 0}
+!18 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+    let dir = std::env::temp_dir().join(format!("m2v-coalesce-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let ll = dir.join("k.ll");
+    std::fs::write(&ll, MODULE).expect("write");
+    let bc = match llvm_assemble(&ll) {
+        Ok(b) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            b
+        }
+        Err(AssembleError::Missing(why)) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("coalesce: {e:?}");
+        }
+    };
+
+    // Count vectorized PSB loads/stores and u64 OpBitcasts.
+    let psb_vec_counts = |words: &[u32]| -> (usize, usize, usize) {
+        use crate::spv::Op;
+        let mut vec_types = BTreeSet::new();
+        let mut vec_ptrs = BTreeSet::new();
+        let mut u64_ty = None;
+        let mut vec_loads = 0usize;
+        let mut u64_bitcasts = 0usize;
+        for (op, i) in insts(words) {
+            if op == Op::TypeInt as u32 && i.get(2) == Some(&64) {
+                u64_ty = Some(i[1]);
+            } else if op == Op::TypeVector as u32 && i.get(3).is_some_and(|&n| n >= 2) {
+                vec_types.insert(i[1]);
+            } else if op == Op::TypePointer as u32
+                && i.get(2) == Some(&(crate::spv::StorageClass::PhysicalStorageBuffer as u32))
+                && i.get(3).is_some_and(|t| vec_types.contains(t))
+            {
+                vec_ptrs.insert(i[1]);
+            } else if op == Op::Load as u32 && i.get(1).is_some_and(|t| vec_types.contains(t)) {
+                // PhysicalStorageBuffer loads carry Aligned operand (len >= 5).
+                if i.len() >= 5 {
+                    vec_loads += 1;
+                }
+            } else if op == Op::Bitcast as u32 && i.get(1) == u64_ty.as_ref() {
+                u64_bitcasts += 1;
+            }
+        }
+        // Narrow vec_stores to stores whose pointer has a vector PhysicalStorageBuffer type.
+        let mut ptr_is_vec = BTreeSet::new();
+        for (op, i) in insts(words) {
+            if (op == Op::AccessChain as u32 || op == Op::ConvertUToPtr as u32)
+                && i.get(1).is_some_and(|t| vec_ptrs.contains(t))
+            {
+                ptr_is_vec.insert(i[2]);
+            }
+        }
+        let vec_stores = insts(words)
+            .filter(|(op, i)| *op == Op::Store as u32 && i.get(1).is_some_and(|p| ptr_is_vec.contains(p)))
+            .count();
+        (vec_loads, vec_stores, u64_bitcasts)
+    };
+
+    let profiles = identity_profiles();
+    assert!(!profiles.is_empty());
+
+    // 1. Validate SPIR-V and vectorization + hoisted SlotAddress across identity profiles.
+    for (stem, p) in &profiles {
+        let (a_f, _, _) = compile_kept(&bc, "vec4_float_copy", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (_, w_f) = link_and_validate(&a_f, p).unwrap_or_else(|e| panic!("{stem} float L3: {e}"));
+        let (vl, vs, bc64) = psb_vec_counts(&w_f);
+        assert_eq!((vl, vs), (1, 1), "{stem}: vec4_float_copy must emit 1 vec load + 1 vec store");
+        assert!(bc64 <= 3, "{stem}: expected hoisted SlotAddress bitcasts (<=3), got {bc64}");
+
+        let (a_h, _, _) = compile_kept(&bc, "vec4_half_copy", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (_, w_h) = link_and_validate(&a_h, p).unwrap_or_else(|e| panic!("{stem} half L3: {e}"));
+        let (vl_h, vs_h, _) = psb_vec_counts(&w_h);
+        assert_eq!((vl_h, vs_h), (1, 1), "{stem}: vec4_half_copy must emit 1 uvec2 load + 1 uvec2 store");
+
+        let (a_a, _, _) = compile_kept(&bc, "aliased_barrier", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (_, w_a) = link_and_validate(&a_a, p).unwrap_or_else(|e| panic!("{stem} alias L3: {e}"));
+        let (vl_a, vs_a, _) = psb_vec_counts(&w_a);
+        assert_eq!((vl_a, vs_a), (0, 0), "{stem}: intervening store must block coalescing");
+    }
+
+    // 2. Execute on the CPU SPIR-V interpreter to verify fast path, partial OOB, NaN payloads, and aliasing.
+    let (_, p) = &profiles[0];
+    let run_kernel = |entry: &str,
+                      k: u32,
+                      src_bytes: Vec<u8>,
+                      dst_bytes: Vec<u8>,
+                      src_bounds: (u32, u32),
+                      dst_bounds: (u32, u32),
+                      alias_same: bool|
+     -> (Vec<u8>, Vec<u8>) {
+        let (_, plan, typed) = compile_kept(&bc, entry, p).unwrap();
+        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+        let dst_addr = if alias_same { DATA } else { OUT };
+        for f in &plan.push.fields {
+            let PushLoc::Push { offset } = f.loc else {
+                panic!("unexpected spill");
+            };
+            let o = offset as usize;
+            match f.field {
+                PushField::DispatchRegion => {
+                    push[o..o + 32].copy_from_slice(&region_bytes([0; 3], [1, 1, 1], [1, 1, 1]).unwrap());
+                }
+                PushField::SlotGuestBase(s) if s == slot(0) => {
+                    push[o..o + 8].copy_from_slice(&slot_word(DATA).to_le_bytes());
+                }
+                PushField::SlotGuestBase(s) if s == slot(1) => {
+                    push[o..o + 8].copy_from_slice(&slot_word(dst_addr).to_le_bytes());
+                }
+                PushField::SlotGuestBase(s) if s == slot(2) => {
+                    push[o..o + 8].copy_from_slice(&slot_word(K).to_le_bytes());
+                }
+                PushField::SlotBounds(s) if s == slot(0) => {
+                    push[o..o + 4].copy_from_slice(&src_bounds.0.to_le_bytes());
+                    push[o + 4..o + 8].copy_from_slice(&src_bounds.1.to_le_bytes());
+                }
+                PushField::SlotBounds(s) if s == slot(1) => {
+                    push[o..o + 4].copy_from_slice(&dst_bounds.0.to_le_bytes());
+                    push[o + 4..o + 8].copy_from_slice(&dst_bounds.1.to_le_bytes());
+                }
+                PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO.to_le_bytes()),
+                other => panic!("unexpected push field {other:?}"),
+            }
+        }
+        let mut spec = BTreeMap::new();
+        spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
+        let mut buffers = vec![
+            Buffer {
+                slot: None,
+                address: Some(DATA),
+                bytes: src_bytes,
+            },
+            Buffer {
+                slot: None,
+                address: Some(K),
+                bytes: k.to_le_bytes().to_vec(),
+            },
+            Buffer {
+                slot: None,
+                address: Some(ZERO),
+                bytes: vec![0u8; 64],
+            },
+        ];
+        if !alias_same {
+            buffers.push(Buffer {
+                slot: None,
+                address: Some(OUT),
+                bytes: dst_bytes,
+            });
+        }
+        let res = Resources {
+            buffers,
+            push,
+            spec,
+        };
+        let cfg = Config {
+            workgroups: [1, 1, 1],
+            ..Config::default()
+        };
+        let out = run(&typed, &cfg, res).expect("interp");
+        let dst_out = if alias_same {
+            out.buffers[0].clone()
+        } else {
+            out.buffers[3].clone()
+        };
+        (dst_out, out.buffers[2].clone())
+    };
+
+    let words_to_bytes = |ws: &[u32]| -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
+    let bytes_to_words = |bs: &[u8]| -> Vec<u32> {
+        bs.chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+
+    let src_f = words_to_bytes(&[0x3F80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000, 0x40A0_0000]);
+    let init_dst = words_to_bytes(&[SENTINEL; 6]);
+
+    // Fast path: all 4 lanes in bounds.
+    let (dst, z) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 20), (0, 24), false);
+    assert_eq!(bytes_to_words(&dst)[0..5], [0x3F80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000, SENTINEL]);
+    assert!(z.iter().all(|&b| b == 0));
+
+    // Partial OOB read (src len = 8 bytes -> lanes 0,1 real, lanes 2,3 zero).
+    let (dst, _) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 8), (0, 24), false);
+    assert_eq!(bytes_to_words(&dst)[0..4], [0x3F80_0000, 0x4000_0000, 0, 0]);
+
+    // Partial OOB read at non-zero offset (k=1 -> offset 4, src len=12 -> reads words 1,2 then 0,0).
+    let (dst, _) = run_kernel("vec4_float_copy", 1, src_f.clone(), init_dst.clone(), (0, 12), (0, 24), false);
+    assert_eq!(bytes_to_words(&dst)[0..5], [SENTINEL, 0x4000_0000, 0x4040_0000, 0, 0]);
+
+    // Partial OOB write (dst len = 8 bytes -> writes lanes 0,1 only; lanes 2,3 remain SENTINEL).
+    let (dst, _) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 20), (0, 8), false);
+    assert_eq!(bytes_to_words(&dst)[0..4], [0x3F80_0000, 0x4000_0000, SENTINEL, SENTINEL]);
+
+    // Full OOB read + write.
+    let (dst, _) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 0), (0, 0), false);
+    assert_eq!(bytes_to_words(&dst)[0..4], [SENTINEL; 4]);
+
+    // Half4 fast path + NaN payload preservation + partial OOB (6 bytes = 3 halves in bounds, 4th zero).
+    let h_in: [u16; 4] = [0x7E13, 0x7C55, 0x3C00, 0xBC00];
+    let h_bytes: Vec<u8> = h_in.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let h_dst = vec![0xEEu8; 16];
+    let (dst, _) = run_kernel("vec4_half_copy", 0, h_bytes.clone(), h_dst.clone(), (0, 8), (0, 16), false);
+    assert_eq!(&dst[0..8], &h_bytes[..], "half4 fast path must preserve NaN payloads bit-for-bit");
+    let (dst, _) = run_kernel("vec4_half_copy", 0, h_bytes.clone(), h_dst.clone(), (0, 6), (0, 16), false);
+    assert_eq!(&dst[0..6], &h_bytes[0..6], "half4 partial OOB must keep in-bounds lanes & NaN payloads");
+    assert_eq!(&dst[6..8], &[0, 0], "half4 partial OOB lane 3 must read zero");
+    // Half4 partial OOB write (dst len = 6 bytes -> writes lanes 0..2, preserves sentinel bytes 6..8).
+    let (dst, _) = run_kernel("vec4_half_copy", 0, h_bytes.clone(), h_dst.clone(), (0, 8), (0, 6), false);
+    assert_eq!(&dst[0..6], &h_bytes[0..6], "half4 partial OOB write must store lanes 0..2");
+    assert_eq!(&dst[6..8], &[0xEE, 0xEE], "half4 partial OOB write must drop lane 3");
+
+    // Alias barrier: when src and dst point to the same buffer, store 777 to dst[1] must be observed by load src[1].
+    let alias_buf = words_to_bytes(&[100, 200, 300, 400]);
+    let (dst, _) = run_kernel("aliased_barrier", 0, alias_buf, Vec::new(), (0, 16), (0, 16), true);
+    assert_eq!(bytes_to_words(&dst)[0..2], [877, 777]);
+}

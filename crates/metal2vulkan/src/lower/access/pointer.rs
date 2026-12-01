@@ -773,17 +773,6 @@ fn biased(cx: &EmitCx<'_>) -> bool {
     cx.plan.families.access.identity && !cx.plan.families.access.replay
 }
 
-/// Buffer slot `slot`'s `SlotGuestBase` word (a `uvec2`, low word first) as a `u64` (needs
-/// `shaderInt64`).
-fn slot_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, slot: SlotRef) -> BResult<SValue> {
-    let v = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
-    let u64_ = fb.module().ty(SType::Int {
-        width: 64,
-        signed: false,
-    })?;
-    fb.convert(ConvOp::Bitcast, v, u64_)
-}
-
 /// Buffer slot `slot`'s Metal address, the bound buffer's `gpuAddress` plus the bind offset, as a
 /// `u64` (needs `shaderInt64`): its `SlotGuestBase` word, plus
 /// [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS) where the word is biased ([`biased`]). What a
@@ -793,12 +782,7 @@ pub(super) fn slot_address(
     fb: &mut FunctionBuilder<'_>,
     slot: SlotRef,
 ) -> BResult<SValue> {
-    let word = slot_word(cx, fb, slot)?;
-    if !biased(cx) {
-        return Ok(word);
-    }
-    let bias = k64(fb, super::SLOT_ADDRESS_BIAS)?;
-    fb.binary(BinOp::IAdd, word, bias)
+    cx.slot_address_u64(fb, slot, false, biased(cx))
 }
 
 /// Buffer slot `slot`'s Metal address less [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS), a
@@ -809,12 +793,7 @@ pub(super) fn biased_slot_address(
     fb: &mut FunctionBuilder<'_>,
     slot: SlotRef,
 ) -> BResult<SValue> {
-    let word = slot_word(cx, fb, slot)?;
-    if biased(cx) {
-        return Ok(word);
-    }
-    let bias = k64(fb, super::SLOT_ADDRESS_BIAS)?;
-    fb.binary(BinOp::ISub, word, bias)
+    cx.slot_address_u64(fb, slot, true, biased(cx))
 }
 
 /// The start of the 2³² bytes a pointer into plan slot `slot` whose offset range the analysis

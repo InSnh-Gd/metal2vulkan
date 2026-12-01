@@ -257,6 +257,9 @@ enum Invariant {
     Bounds(SlotRef, bool),
     /// A checked slot's limit for accesses of a size in bytes ([`EmitCx::slot_limit`]).
     Limit(SlotRef, u32),
+    /// Buffer slot's 64-bit address (`false` = Metal address, `true` = Metal address less
+    /// `SLOT_ADDRESS_BIAS`), derived once from `PushField::SlotGuestBase` ([`EmitCx::slot_address_u64`]).
+    SlotAddress(SlotRef, bool),
     /// A 16-byte line of the function's parameter block ([`EmitCx::block_line`]).
     BlockLine(u32),
 }
@@ -364,7 +367,7 @@ impl<'a> EmitCx<'a> {
     }
 
     /// Record the open SPIR-V block as part of the spine: the block's top-level code runs there.
-    fn on_spine(&mut self, fb: &FunctionBuilder<'_>) {
+    pub(crate) fn on_spine(&mut self, fb: &FunctionBuilder<'_>) {
         if let Some(here) = fb.current_block() {
             if self.spine.last() != Some(&here) {
                 self.spine.push(here);
@@ -652,6 +655,51 @@ impl<'a> EmitCx<'a> {
         Ok((before, limit))
     }
 
+    /// Buffer slot `slot`'s `SlotGuestBase` as a `u64`, optionally biased by `SLOT_ADDRESS_BIAS`:
+    /// computed once in the function's entry block when `SlotGuestBase` dominates there, avoiding
+    /// repeated `OpBitcast` + bias adds on every PSB access.
+    pub(crate) fn slot_address_u64(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        slot: SlotRef,
+        want_biased: bool,
+        push_is_biased: bool,
+    ) -> BResult<SValue> {
+        let key = Invariant::SlotAddress(slot, want_biased);
+        if let Some(v) = self.recall(fb, key) {
+            return Ok(v);
+        }
+        let raw = self.push_field(fb, PushField::SlotGuestBase(slot))?;
+        let compute = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
+            let u64_ = fb.module().ty(Type::Int {
+                width: 64,
+                signed: false,
+            })?;
+            let word = fb.convert(ConvOp::Bitcast, raw, u64_)?;
+            if want_biased == push_is_biased {
+                return Ok(word);
+            }
+            let bias = access::psb::k64(fb, access::SLOT_ADDRESS_BIAS)?;
+            let op = if want_biased { BinOp::ISub } else { BinOp::IAdd };
+            fb.binary(op, word, bias)
+        };
+        let entry = fb.entry_block();
+        let at_entry = matches!(fb.origin(raw)?, ValueOrigin::Inst(b) if Some(b) == entry);
+        let v = match at_entry && fb.current_block() != entry {
+            true => {
+                let v = fb.in_entry_block(compute)?;
+                self.remember_at_entry(fb, key, v);
+                v
+            }
+            false => {
+                let v = compute(fb)?;
+                self.remember(fb, key, v);
+                v
+            }
+        };
+        Ok(v)
+    }
+
     /// Line `line` of the function's parameter block at device address `block`
     /// (`access::table::read_line`), read once where it dominates the open block:
     /// [`EmitCx::load_push_fields`] reads every spilled field in the function's first block, so
@@ -806,14 +854,14 @@ impl<'a> EmitCx<'a> {
     }
 
     /// The bound values and spine blocks so far, for [`EmitCx::unwind`].
-    fn mark(&self) -> (usize, usize) {
+    pub(crate) fn mark(&self) -> (usize, usize) {
         (self.bound.len(), self.spine.len())
     }
 
     /// Forget the values bound and the spine blocks entered since `mark`, and the invariant
     /// values emitted off the remaining spine: a construct was closed, and what its arms defined
     /// does not dominate what follows it.
-    fn unwind(&mut self, (bound, spine): (usize, usize)) {
+    pub(crate) fn unwind(&mut self, (bound, spine): (usize, usize)) {
         let later: Vec<ValueId> = self.bound.drain(bound.min(self.bound.len())..).collect();
         for v in later {
             if let Some(slot) = self.env.get_mut(v.index()) {
@@ -1152,6 +1200,115 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// Record a defined value and write its demoted variable if `v` crosses blocks.
+    fn finish_value(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        v: ValueId,
+        x: SValue,
+        vars: &StructVars,
+    ) -> BResult<()> {
+        self.cx.define(v, x);
+        if let Some(var) = vars.demoted_var(v) {
+            Self::store_var(fb, var, x)?;
+            if fb.is_plain_const(x)? {
+                self.constants.insert(v, x);
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit a straight-line instruction sequence, coalescing contiguous scalar PSB loads/stores.
+    fn emit_seq(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        seq: &[(InstId, ValueId)],
+        vars: &StructVars,
+        poll: &mut Poll<'_>,
+        reload: bool,
+    ) -> BResult<()> {
+        use access::coalesce::{self, Action};
+
+        let coalesced = coalesce::plan_seq(self.cx.plan, seq);
+        let mut precomputed_loads: BTreeMap<ValueId, SValue> = BTreeMap::new();
+        let mut pending_stores: BTreeMap<usize, (Option<SValue>, Vec<Option<SValue>>)> =
+            BTreeMap::new();
+
+        for (idx, &(id, v)) in seq.iter().enumerate() {
+            if reload {
+                self.ensure_operands(fb, id)?;
+            }
+            match coalesced.action(idx) {
+                None => self.inst(fb, id, v, vars)?,
+                Some(Action::LoadHead(group)) => {
+                    let lanes = coalesce::emit_load(&mut self.cx, fb, group)?;
+                    if lanes.len() != group.lanes.len() {
+                        return Err(self.cx.fail("coalesced load lane count mismatch"));
+                    }
+                    self.cx.on_spine(fb);
+                    self.finish_value(fb, v, lanes[0], vars)?;
+                    for (&lane_v, &lane_sv) in group.lanes[1..].iter().zip(&lanes[1..]) {
+                        precomputed_loads.insert(lane_v, lane_sv);
+                    }
+                }
+                Some(Action::LoadSkip) => {
+                    let Some(x) = precomputed_loads.remove(&v) else {
+                        return Err(self.cx.fail("coalesced load lane missing"));
+                    };
+                    self.finish_value(fb, v, x, vars)?;
+                }
+                Some(&Action::StoreDefer {
+                    group_id,
+                    lane,
+                    ptr0,
+                    val,
+                }) => {
+                    let val_sv = self.cx.operand(fb, val)?;
+                    let ptr0_sv = if lane == 0 {
+                        Some(self.cx.operand(fb, ptr0)?)
+                    } else {
+                        None
+                    };
+                    let entry = pending_stores
+                        .entry(group_id)
+                        .or_insert_with(|| (None, Vec::new()));
+                    if let Some(p) = ptr0_sv {
+                        entry.0 = Some(p);
+                    }
+                    if entry.1.len() <= lane {
+                        entry.1.resize(lane + 1, None);
+                    }
+                    entry.1[lane] = Some(val_sv);
+                }
+                Some(Action::StoreCommit {
+                    group_id,
+                    lane,
+                    group,
+                }) => {
+                    let last_val = self.cx.operand(fb, group.vals[*lane])?;
+                    let Some((Some(ptr0_sv), mut vals)) = pending_stores.remove(group_id) else {
+                        return Err(self.cx.fail("coalesced store missing deferred lanes"));
+                    };
+                    if vals.len() <= *lane {
+                        vals.resize(*lane + 1, None);
+                    }
+                    vals[*lane] = Some(last_val);
+                    let mut dense = Vec::with_capacity(vals.len());
+                    for item in vals {
+                        let Some(x) = item else {
+                            return Err(self.cx.fail("coalesced store missing lane value"));
+                        };
+                        dense.push(x);
+                    }
+                    coalesce::emit_store(&mut self.cx, fb, group, ptr0_sv, &dense)?;
+                    self.cx.on_spine(fb);
+                }
+            }
+            poll.count(fb)?;
+        }
+        Ok(())
+    }
+
     /// One segment of a predicated block: `seg` under `if live`, after the phis' demoted copies
     /// when `first` and before the parallel copy when `last`. What the segment bound is forgotten
     /// after it.
@@ -1184,11 +1341,7 @@ impl<'a> Emitter<'a> {
                 if phis {
                     em.phi_loads(b, fb, vars, true)?;
                 }
-                for (id, v) in seg {
-                    em.ensure_operands(fb, id)?;
-                    em.inst(fb, id, v, vars)?;
-                    poll.count(fb)?;
-                }
+                em.emit_seq(fb, &seg, vars, poll, true)?;
                 if last {
                     em.copies(b, fb, vars, true)?;
                 }
@@ -1377,6 +1530,7 @@ impl CodeEmitter for Emitter<'_> {
         let Some(block) = body.blocks.get(b) else {
             return Err(self.cx.fail(format!("{b:?} is not a block")));
         };
+        let mut seq: Vec<(InstId, ValueId)> = Vec::new();
         for id in block.inst_ids() {
             let Some(inst) = body.insts.get(id) else {
                 return Err(self.cx.fail(format!("{id:?} is missing")));
@@ -1387,9 +1541,9 @@ impl CodeEmitter for Emitter<'_> {
             let Some(v) = values.inst(id) else {
                 return Err(self.cx.fail(format!("{id:?} is out of range")));
             };
-            self.inst(fb, id, v, &vars)?;
-            poll.count(fb)?;
+            seq.push((id, v));
         }
+        self.emit_seq(fb, &seq, &vars, poll, false)?;
         self.copies(b, fb, &vars, false)
     }
 

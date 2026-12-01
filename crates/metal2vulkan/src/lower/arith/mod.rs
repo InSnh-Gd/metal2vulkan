@@ -915,15 +915,12 @@ fn lanes_of(cx: &SelectCx<'_>, v: Value) -> Result<u32, Error> {
 }
 
 /// The SPIR-V contraction of an operation with fast-math flags `fmf`: the AIR's own permission,
-/// nothing of Metal's choices. An undecorated SPIR-V operation lets the device both fuse it and
-/// regroup it with its neighbours (Vulkan assumes `AllowContract` and `AllowReassoc` for it;
-/// `NoContraction` forbids both). LLVM grants the two separately, `contract` and `reassoc`, so an
-/// operation that carries both stays undecorated, and the device's compiler groups and fuses it as
-/// it chooses; any other is `NoContraction`, which keeps it apart and in the AIR's order: an
-/// operation without `contract` is never fused, and one without `reassoc` (every operation of a
-/// precise module) never regrouped.
+/// nothing of Metal's choices. Any operation carrying LLVM's `contract` flag stays undecorated so
+/// the device compiler can fuse `fmul` + `fadd`/`fsub` into hardware FMA (e.g. RDNA4 `v_fma_f32` /
+/// `v_fma_f16`); any operation without `contract` (strict / `precise` ops, or `reassoc`-only ops)
+/// is decorated `NoContraction`, keeping it rounded on its own.
 fn contraction(fmf: FastMath) -> Contraction {
-    if fmf.contains(FastMath::CONTRACT.union(FastMath::REASSOC)) {
+    if fmf.contains(FastMath::CONTRACT) {
         Contraction::Allowed
     } else {
         Contraction::Forbidden

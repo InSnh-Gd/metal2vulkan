@@ -1,7 +1,7 @@
 //! Float arithmetic is emitted in the AIR's own order, each operation decorated by its own
-//! fast-math flags: an operation carrying both `contract` and `reassoc` is left undecorated, so the
-//! device's compiler groups and fuses it as those flags allow, and any other is `NoContraction`,
-//! which keeps it apart and in place (`lower::arith::contraction`).
+//! fast-math flags: an operation carrying `contract` is left undecorated so the device compiler
+//! can fuse `fmul` + `fadd`/`fsub` into hardware FMA, and any operation without `contract` is
+//! `NoContraction`, which keeps it apart and rounded on its own (`lower::arith::contraction`).
 //!
 //! One module holds the forms, each a kernel of one thread that reads its operands from a device
 //! buffer and stores its result:
@@ -91,6 +91,26 @@ define void @contract_mul_add(ptr addrspace(1) %in, ptr addrspace(1) %out) {
   ret void
 }
 
+define void @reassoc_mul_add(ptr addrspace(1) %in, ptr addrspace(1) %out) {
+  %a = load float, ptr addrspace(1) %in, align 4
+  %pc = getelementptr inbounds float, ptr addrspace(1) %in, i32 1
+  %c = load float, ptr addrspace(1) %pc, align 4
+  %p = fmul reassoc float %a, %a
+  %r = fadd reassoc float %p, %c
+  store float %r, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+define void @strict_mul_add(ptr addrspace(1) %in, ptr addrspace(1) %out) {
+  %a = load float, ptr addrspace(1) %in, align 4
+  %pc = getelementptr inbounds float, ptr addrspace(1) %in, i32 1
+  %c = load float, ptr addrspace(1) %pc, align 4
+  %p = fmul float %a, %a
+  %r = fadd float %p, %c
+  store float %r, ptr addrspace(1) %out, align 4
+  ret void
+}
+
 define void @fast_product(ptr addrspace(1) %in, ptr addrspace(1) %out) {
   %u = load float, ptr addrspace(1) %in, align 4
   %pv = getelementptr inbounds float, ptr addrspace(1) %in, i32 1
@@ -103,7 +123,7 @@ define void @fast_product(ptr addrspace(1) %in, ptr addrspace(1) %out) {
   ret void
 }
 
-!air.kernel = !{!20, !21, !22, !23, !24}
+!air.kernel = !{!20, !21, !22, !23, !24, !25, !26}
 !air.version = !{!1}
 !air.language_version = !{!2}
 
@@ -118,12 +138,14 @@ define void @fast_product(ptr addrspace(1) %in, ptr addrspace(1) %out) {
 !22 = !{ptr @fast_mul_add, !3, !9}
 !23 = !{ptr @contract_mul_add, !3, !9}
 !24 = !{ptr @fast_product, !3, !9}
+!25 = !{ptr @reassoc_mul_add, !3, !9}
+!26 = !{ptr @strict_mul_add, !3, !9}
 "#;
 
 /// The forms: entry, operands (bits), the first word the AIR's order stores, the word the other
 /// grouping or the fusion stores (which must differ), and whether every float operation carries
-/// both `contract` and `reassoc` (undecorated) or none of them does (`NoContraction`).
-const FORMS: [(&str, [u32; 4], u32, u32, bool); 5] = [
+/// `contract` (undecorated, unlocking hardware FMA) or not (`NoContraction`).
+const FORMS: [(&str, [u32; 4], u32, u32, bool); 7] = [
     // ((1 + 2^-24) + 2^-24) - 1 is 0; ((-1 + 2^-24) + 2^-24) + 1, the load order, is 2^-23.
     (
         "fast_sum",
@@ -149,6 +171,20 @@ const FORMS: [(&str, [u32; 4], u32, u32, bool); 5] = [
     ),
     (
         "contract_mul_add",
+        [0x3F80_0800, 0xBF80_1000, 0, 0],
+        0,
+        0x3380_0000,
+        true,
+    ),
+    (
+        "reassoc_mul_add",
+        [0x3F80_0800, 0xBF80_1000, 0, 0],
+        0,
+        0x3380_0000,
+        false,
+    ),
+    (
+        "strict_mul_add",
         [0x3F80_0800, 0xBF80_1000, 0, 0],
         0,
         0x3380_0000,
@@ -382,7 +418,7 @@ fn chained_fast_math_notes_fast_math_rewrites() {
             let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
             assert_eq!(
                 a.precision.contains(&PrecisionNote::FastMathRewrites),
-                entry != "precise_sum",
+                !matches!(entry, "precise_sum" | "strict_mul_add"),
                 "{stem} {entry}: {:?}",
                 a.precision
             );

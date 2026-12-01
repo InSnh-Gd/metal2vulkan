@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::device::Device;
 use metal2vulkan::library::{Function, FunctionConstantValues, FunctionStage, Library};
+use metal2vulkan::metal::format::{
+    bicubic_texels_word, integer_channels_word, BICUBIC_TEXELS_UNBOUND,
+};
 use metal2vulkan::metal::resource_word::TextureWord;
 use metal2vulkan::metal::sampler::SamplerWord;
 use metal2vulkan::metal::{
@@ -1101,6 +1104,54 @@ pub extern "C" fn garnetx_v4_texture_word(
 }
 
 #[no_mangle]
+pub extern "C" fn garnetx_v4_bicubic_texels(mtl_pixel_format: u32, swizzle_packed: u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if mtl_pixel_format == 0 {
+            return BICUBIC_TEXELS_UNBOUND;
+        }
+        let Some(&pf) = PixelFormat::ALL
+            .iter()
+            .find(|p| p.as_raw() == mtl_pixel_format)
+        else {
+            return 0;
+        };
+        let lookup_swz = |raw: u32| -> Option<TextureSwizzle> {
+            TextureSwizzle::ALL
+                .iter()
+                .copied()
+                .find(|s| s.as_raw() == raw)
+        };
+        let (Some(r), Some(g), Some(b), Some(a)) = (
+            lookup_swz(swizzle_packed & 0xFF),
+            lookup_swz((swizzle_packed >> 8) & 0xFF),
+            lookup_swz((swizzle_packed >> 16) & 0xFF),
+            lookup_swz((swizzle_packed >> 24) & 0xFF),
+        ) else {
+            return 0;
+        };
+        bicubic_texels_word(pf, TextureSwizzleChannels::new(r, g, b, a)).unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_int_channels(mtl_pixel_format: u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if mtl_pixel_format == 0 {
+            return 0;
+        }
+        let Some(&pf) = PixelFormat::ALL
+            .iter()
+            .find(|p| p.as_raw() == mtl_pixel_format)
+        else {
+            return 0;
+        };
+        integer_channels_word(pf)
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
 pub extern "C" fn garnetx_v4_sampler_word(
     min_filter: u32,
     mag_filter: u32,
@@ -1848,5 +1899,112 @@ exit:
         assert_eq!(mj_fp8["wmma"]["tile"], serde_json::json!([32, 32, 64]));
         garnetx_free(spv, spv_len);
         garnetx_free(meta, meta_len);
+    }
+
+    #[test]
+    fn format_word_ffi_exports_match_metal2vulkan_format_helpers() {
+        let pack_swz = |r: TextureSwizzle,
+                        g: TextureSwizzle,
+                        b: TextureSwizzle,
+                        a: TextureSwizzle|
+         -> u32 {
+            r.as_raw() | (g.as_raw() << 8) | (b.as_raw() << 16) | (a.as_raw() << 24)
+        };
+        let identity = pack_swz(
+            TextureSwizzle::Red,
+            TextureSwizzle::Green,
+            TextureSwizzle::Blue,
+            TextureSwizzle::Alpha,
+        );
+        assert_eq!(identity, 0x0504_0302);
+
+        // Unbound (0): neutral bicubic word, zero integer channels.
+        assert_eq!(garnetx_v4_bicubic_texels(0, identity), BICUBIC_TEXELS_UNBOUND);
+        assert_ne!(BICUBIC_TEXELS_UNBOUND, 0);
+        assert_eq!(garnetx_v4_bicubic_texels(0, 0), BICUBIC_TEXELS_UNBOUND);
+        assert_eq!(garnetx_v4_int_channels(0), 0);
+
+        // Unknown pixel format and invalid swizzle byte fail closed to 0.
+        assert_eq!(garnetx_v4_bicubic_texels(0xFFFF_FFFF, identity), 0);
+        assert_eq!(garnetx_v4_int_channels(0xFFFF_FFFF), 0);
+        assert_eq!(
+            garnetx_v4_bicubic_texels(PixelFormat::RGBA8Unorm.as_raw(), 0x0604_0302),
+            0
+        );
+
+        // Valid float/unorm formats: bicubic_texels != 0, int_channels == 0.
+        for pf in [
+            PixelFormat::RGBA8Unorm,
+            PixelFormat::BGRA8Unorm,
+            PixelFormat::RGBA16Float,
+            PixelFormat::RGBA32Float,
+        ] {
+            let expected = bicubic_texels_word(pf, TextureSwizzleChannels::DEFAULT).unwrap();
+            let got = garnetx_v4_bicubic_texels(pf.as_raw(), identity);
+            assert_eq!(got, expected, "{pf:?} identity");
+            assert_ne!(got, 0, "{pf:?} bicubic must be non-zero");
+            assert_eq!(garnetx_v4_int_channels(pf.as_raw()), 0, "{pf:?} int_channels");
+        }
+
+        // Non-identity swizzles alter border bits exactly as bicubic_texels_word does.
+        let swz_bgra_one = TextureSwizzleChannels::new(
+            TextureSwizzle::Blue,
+            TextureSwizzle::Green,
+            TextureSwizzle::Red,
+            TextureSwizzle::One,
+        );
+        let packed_bgra_one = pack_swz(
+            TextureSwizzle::Blue,
+            TextureSwizzle::Green,
+            TextureSwizzle::Red,
+            TextureSwizzle::One,
+        );
+        let swz_zero_all = TextureSwizzleChannels::new(
+            TextureSwizzle::Zero,
+            TextureSwizzle::Zero,
+            TextureSwizzle::Zero,
+            TextureSwizzle::Zero,
+        );
+        for (pf, swz, packed) in [
+            (PixelFormat::RGBA8Unorm, swz_bgra_one, packed_bgra_one),
+            (PixelFormat::BGRA8Unorm, swz_bgra_one, packed_bgra_one),
+            (PixelFormat::RGBA16Float, swz_zero_all, 0u32),
+            (PixelFormat::RGBA32Float, swz_bgra_one, packed_bgra_one),
+        ] {
+            let expected = bicubic_texels_word(pf, swz).unwrap();
+            let got = garnetx_v4_bicubic_texels(pf.as_raw(), packed);
+            assert_eq!(got, expected, "{pf:?} swz={packed:#010x}");
+            assert_ne!(got, 0);
+        }
+        assert_ne!(
+            garnetx_v4_bicubic_texels(PixelFormat::RGBA8Unorm.as_raw(), identity),
+            garnetx_v4_bicubic_texels(PixelFormat::RGBA8Unorm.as_raw(), packed_bgra_one)
+        );
+        assert_ne!(
+            garnetx_v4_bicubic_texels(PixelFormat::RGBA16Float.as_raw(), identity),
+            garnetx_v4_bicubic_texels(PixelFormat::RGBA16Float.as_raw(), 0u32)
+        );
+
+        // Integer formats: <32-bit have non-zero int_channels, 32-bit has 0; bicubic unsupported -> 0.
+        for pf in [
+            PixelFormat::R16Uint,
+            PixelFormat::RGBA16Uint,
+            PixelFormat::RGBA16Sint,
+            PixelFormat::RGBA8Uint,
+            PixelFormat::RGB10A2Uint,
+        ] {
+            let expected = integer_channels_word(pf);
+            let got = garnetx_v4_int_channels(pf.as_raw());
+            assert_eq!(got, expected, "{pf:?}");
+            assert_ne!(got, 0, "{pf:?} <32-bit int must be non-zero");
+            assert_eq!(garnetx_v4_bicubic_texels(pf.as_raw(), identity), 0, "{pf:?} bicubic");
+        }
+        assert_eq!(garnetx_v4_int_channels(PixelFormat::RGBA32Uint.as_raw()), 0);
+        assert_eq!(garnetx_v4_int_channels(PixelFormat::RGBA32Sint.as_raw()), 0);
+        // sRGB formats have bicubic_texels_word == None -> 0.
+        assert_eq!(
+            garnetx_v4_bicubic_texels(PixelFormat::RGBA8UnormSRGB.as_raw(), identity),
+            0
+        );
     }
 }

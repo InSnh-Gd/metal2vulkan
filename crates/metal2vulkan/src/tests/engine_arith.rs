@@ -2534,9 +2534,12 @@ fn float_ops_without_contract_and_reassoc_are_no_contraction() {
             let fmas = glsl_fma_results(&words);
             let (khr, _) = results_and_no_contraction(&words, crate::spv::Op::FmaKHR);
             assert!(khr.is_empty(), "{what}: fused {khr:?}");
-            let mul_rewritable = matches!(kk.name, "mul_add_reassoc_contract" | "mul_add_fast");
+            let mul_rewritable = matches!(
+                kk.name,
+                "mul_add_contract" | "mul_add_reassoc_contract" | "mul_add_fast"
+            );
             let add_rewritable = mul_rewritable || kk.name == "mul_strict_add_fast";
-            // A multiply carrying both flags is the device's `OpFMul`, undecorated; any other is
+            // A multiply carrying `contract` is the device's `OpFMul`, undecorated; any other is
             // an `OpFMul` with `NoContraction`.
             let mul = match (muls.as_slice(), fmas.as_slice()) {
                 ([m], []) => *m,

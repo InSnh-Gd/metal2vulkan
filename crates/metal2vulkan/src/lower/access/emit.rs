@@ -424,7 +424,7 @@ fn prepare_access(
 }
 
 /// Load `leaf` from `p`, contained: the value, or 0 out of bounds.
-fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -> BResult<SValue> {
+pub(super) fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -> BResult<SValue> {
     let mut mem = p.mem;
     let v = leaf::load(fb, &mut mem, leaf, p.off)?;
     match p.inb {
@@ -436,7 +436,7 @@ fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -> BResult<S
 
 /// Store `v` as `leaf` at `p`, contained. Returns whether the store merges a partial word
 /// ([`leaf::store`]).
-fn store_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared, v: SValue) -> BResult<bool> {
+pub(super) fn store_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared, v: SValue) -> BResult<bool> {
     let mut mem = p.mem;
     match (p.inb, p.guard_store) {
         (Some(inb), true) => {

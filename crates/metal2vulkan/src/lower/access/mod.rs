@@ -91,6 +91,7 @@ pub mod atomic;
 pub mod blob;
 pub mod buffer_table;
 pub mod cell;
+pub(crate) mod coalesce;
 pub mod copy;
 pub mod dynamic;
 mod emit;

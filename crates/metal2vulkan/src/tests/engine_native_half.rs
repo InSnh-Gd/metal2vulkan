@@ -1073,7 +1073,7 @@ fn a_half_read_from_memory_is_the_devices_widening_on_every_profile() {
 /// Kernels of one `half` `+ - *` each on the two `float`s narrowed: under fast math (`contract` and
 /// `reassoc`, left to the device's compiler), under `contract` alone and with no flag (kept
 /// apart).
-const CONTRACTION: [(&str, &str); 5] = [
+const CONTRACTION: [(&str, &str); 6] = [
     (
         "fast_sum",
         "  %ha = fptrunc float %a to half\n  %hb = fptrunc float %b to half\n  %hs = fadd fast half %ha, %hb\n  %r = fpext half %hs to float\n",
@@ -1089,6 +1089,10 @@ const CONTRACTION: [(&str, &str); 5] = [
     (
         "contract_sum",
         "  %ha = fptrunc float %a to half\n  %hb = fptrunc float %b to half\n  %hs = fadd contract half %ha, %hb\n  %r = fpext half %hs to float\n",
+    ),
+    (
+        "kept_sum",
+        "  %ha = fptrunc float %a to half\n  %hb = fptrunc float %b to half\n  %hs = fadd half %ha, %hb\n  %r = fpext half %hs to float\n",
     ),
     (
         "kept_product",
@@ -1161,7 +1165,7 @@ fn half_arithmetic_on_the_device_takes_the_airs_contraction() {
         controlled_seen += 1;
         for (name, _) in &CONTRACTION {
             let what = format!("{name} on {stem}");
-            let allowed = name.starts_with("fast_");
+            let allowed = name.starts_with("fast_") || name.starts_with("contract_");
             let a = compile(&bc, name, p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
             let want = match (name.ends_with("product"), allowed) {
