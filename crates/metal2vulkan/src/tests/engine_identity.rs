@@ -4408,3 +4408,229 @@ fn a_storage_choice_the_identity_arrays_hold_no_element_of_is_refused_naming_the
         "compiled {compiled}, swizzled {swizzled}, declared {declared}: a case of each"
     );
 }
+
+/// Under the identity domains (and for `Pixel::Heap` argument-buffer samplers), runtime
+/// pixel-coordinate scaling (`OpImageQuerySizeLod` + `Floor`/`FAdd`/`OpSelect` for `NEAREST` vs
+/// `LINEAR` + `OpFDiv`) is guarded behind a structured `OpSelectionMerge`/`OpBranchConditional`
+/// testing `SamplerWord::PIXEL_COORDINATES`. Normalized-coordinate sampling takes the empty false
+/// arm with zero size queries or divisions, pixel-coordinate sampling scales coordinates (and
+/// explicit gradients) in the true arm, and `OpSampledImage` + `OpImageSample*` stay in the merge
+/// block in uniform control flow. Resident-table `OpSpecConstant` samplers stay branchless.
+#[test]
+fn runtime_pixel_coordinate_scaling_branches_under_identity_domains() {
+    use crate::spirv_binary::{parse_bytes, Instruction, Operand};
+    use crate::spv::Op;
+    use std::collections::HashMap;
+
+    const ARRAY_RUNTIME_KERNEL: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @sample_array_runtime(ptr addrspace(1) %t, ptr addrspace(2) %s, ptr addrspace(1) %c, ptr addrspace(1) %out, i32 %tid) {
+  %i = zext i32 %tid to i64
+  %p = getelementptr inbounds <2 x float>, ptr addrspace(1) %c, i64 %i
+  %uv = load <2 x float>, ptr addrspace(1) %p, align 8
+  %r = call { <4 x float>, i8 } @air.sample_texture_2d_array.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv, i32 2, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %r, 0
+  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
+  store <4 x float> %v, ptr addrspace(1) %q, align 16
+  ret void
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @sample_array_runtime, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"t"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"float2", !"air.arg_name", !"c"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!7 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+
+    let (Some(sampling), Some(arg_samplers), Some(array_bc)) = (
+        assemble("sampling"),
+        assemble("tail_argument_samplers"),
+        assemble_text("sample_array_runtime", ARRAY_RUNTIME_KERNEL),
+    ) else {
+        return;
+    };
+
+    let id_of = |op: &Operand| match op {
+        Operand::IdRef(id) => Some(*id),
+        _ => None,
+    };
+
+    let extract_blocks = |words: &[u32]| -> (Vec<u32>, HashMap<u32, Vec<Instruction>>) {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let parsed = parse_bytes(&bytes).expect("parse SPIR-V");
+        let mut order = Vec::new();
+        let mut blocks: HashMap<u32, Vec<Instruction>> = HashMap::new();
+        let mut cur: Option<u32> = None;
+        for inst in parsed.instructions {
+            match inst.opcode {
+                Op::Label => {
+                    let id = inst.result_id.expect("OpLabel result_id");
+                    order.push(id);
+                    blocks.insert(id, Vec::new());
+                    cur = Some(id);
+                }
+                Op::FunctionEnd => cur = None,
+                _ => {
+                    if let Some(id) = cur {
+                        blocks.get_mut(&id).unwrap().push(inst);
+                    }
+                }
+            }
+        }
+        (order, blocks)
+    };
+
+    let op_count = |insts: &[Instruction], op: Op| -> usize {
+        insts.iter().filter(|i| i.opcode == op).count()
+    };
+
+    // Validate linked SPIR-V directly with spirv-val against both vulkan1.3 and vulkan1.4 when installed.
+    let validate_envs = |words: &[u32], what: &str| {
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for env in ["vulkan1.3", "vulkan1.4"] {
+            let mut child = std::process::Command::new("spirv-val")
+                .args(["--target-env", env, "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn spirv-val");
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{what}: spirv-val --target-env {env} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+
+    let cases: [(&[u8], &str, Op, usize, bool); 5] = [
+        (&sampling, "sample_min_lod", Op::ImageSampleImplicitLod, 1, false),
+        (&sampling, "sample_level", Op::ImageSampleExplicitLod, 1, false),
+        (&sampling, "sample_grad", Op::ImageSampleExplicitLod, 3, false),
+        (&array_bc, "sample_array_runtime", Op::ImageSampleExplicitLod, 1, true),
+        (&arg_samplers, "argument_sampler_sample", Op::ImageSampleExplicitLod, 1, false),
+    ];
+
+    for stem in PROFILES {
+        let p = profile(stem, identity()).unwrap_or_else(|e| panic!("{e}"));
+        for (bc, entry, sample_op, expected_scaled_vals, is_array) in cases {
+            let what = format!("{stem}: {entry}");
+            let (a, _, _) =
+                compile_kept(bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            if stem == PROFILES[0] {
+                validate_envs(&a.module.words, &what);
+            }
+
+            let (order, blocks) = extract_blocks(&a.module.words);
+            let mut found = None;
+            for &blk_id in &order {
+                let insts = &blocks[&blk_id];
+                let Some(merge_inst) = insts.iter().find(|i| i.opcode == Op::SelectionMerge) else {
+                    continue;
+                };
+                let Some(br_inst) = insts.iter().find(|i| i.opcode == Op::BranchConditional) else {
+                    continue;
+                };
+                let merge_id = id_of(&merge_inst.operands[0]).expect("merge label");
+                let true_id = id_of(&br_inst.operands[1]).expect("true label");
+                let false_id = id_of(&br_inst.operands[2]).expect("false label");
+                if op_count(&blocks[&true_id], Op::ImageQuerySizeLod) >= 1 {
+                    found = Some((blk_id, true_id, false_id, merge_id));
+                    break;
+                }
+            }
+            let (hdr_id, true_id, false_id, merge_id) = found.unwrap_or_else(|| {
+                panic!("{what}: expected OpSelectionMerge/OpBranchConditional guarding OpImageQuerySizeLod")
+            });
+
+            // Normalized-coordinate hot path (header + false arm) runs zero size queries,
+            // zero float divisions, and zero Floor texel-centre adjustments.
+            let hdr = &blocks[&hdr_id];
+            let false_blk = &blocks[&false_id];
+            let true_blk = &blocks[&true_id];
+            let merge_blk = &blocks[&merge_id];
+            assert_eq!(op_count(hdr, Op::ImageQuerySizeLod), 0, "{what}: header SizeLod");
+            assert_eq!(op_count(hdr, Op::FDiv), 0, "{what}: header FDiv");
+            assert_eq!(op_count(false_blk, Op::ImageQuerySizeLod), 0, "{what}: false arm SizeLod");
+            assert_eq!(op_count(false_blk, Op::FDiv), 0, "{what}: false arm FDiv");
+            assert_eq!(op_count(false_blk, Op::ExtInst), 0, "{what}: false arm Floor");
+            assert_eq!(op_count(false_blk, Op::SampledImage), 0, "{what}: false arm SampledImage");
+            assert_eq!(op_count(false_blk, sample_op), 0, "{what}: false arm sample");
+
+            // Pixel-coordinate arm (PIXEL_COORDINATES == 1) computes level-0 size, NEAREST/LINEAR
+            // centre selection (Floor + FAdd + Select), and divides coord (+ dx/dy for grad) by size.
+            assert_eq!(op_count(true_blk, Op::ImageQuerySizeLod), 1, "{what}: true arm SizeLod");
+            assert_eq!(op_count(true_blk, Op::FDiv), expected_scaled_vals, "{what}: true arm FDivs");
+            assert!(op_count(true_blk, Op::ExtInst) >= 1, "{what}: true arm Floor");
+            assert!(op_count(true_blk, Op::FAdd) >= 1, "{what}: true arm +0.5");
+            assert!(op_count(true_blk, Op::Select) >= 1, "{what}: true arm NEAREST/LINEAR select");
+            assert_eq!(op_count(true_blk, Op::SampledImage), 0, "{what}: true arm SampledImage");
+            assert_eq!(op_count(true_blk, sample_op), 0, "{what}: true arm sample");
+
+            // Merge block reconverges coord (+ grads) via OpPhi, constructs OpSampledImage once,
+            // and runs OpImageSample* in uniform control flow.
+            assert_eq!(op_count(merge_blk, Op::Phi), expected_scaled_vals, "{what}: merge Phis");
+            assert_eq!(op_count(merge_blk, Op::SampledImage), 1, "{what}: merge SampledImage");
+            assert_eq!(op_count(merge_blk, sample_op), 1, "{what}: merge sample op");
+            if is_array {
+                assert!(
+                    op_count(merge_blk, Op::CompositeConstruct) >= 1,
+                    "{what}: array layer must be appended after pixel-coordinate merge"
+                );
+            }
+        }
+
+        // Resident-table OpSpecConstant path stays branchless (OpImageQuerySizeLod and
+        // OpImageSampleExplicitLod share one block with OpSelect so drivers constant-fold it).
+        let resident =
+            profile(stem, DevicePolicy::RESIDENT_TABLES).unwrap_or_else(|e| panic!("{e}"));
+        for entry in ["sample_level", "sample_grad"] {
+            let what = format!("{stem} resident: {entry}");
+            let (a, _, _) =
+                compile_kept(&sampling, entry, &resident).unwrap_or_else(|e| panic!("{what}: {e}"));
+            link_and_validate(&a, &resident).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            let (order, blocks) = extract_blocks(&a.module.words);
+            let branched_size = order.iter().any(|id| {
+                let insts = &blocks[id];
+                let Some(br) = insts.iter().find(|i| i.opcode == Op::BranchConditional) else {
+                    return false;
+                };
+                let t = id_of(&br.operands[1]).expect("true label");
+                op_count(&blocks[&t], Op::ImageQuerySizeLod) > 0
+                    && op_count(&blocks[&t], Op::ImageSampleExplicitLod) == 0
+            });
+            assert!(
+                !branched_size,
+                "{what}: SpecConstant pixel-coordinate path must remain branchless"
+            );
+            let same_block = order.iter().any(|id| {
+                let b = &blocks[id];
+                op_count(b, Op::ImageQuerySizeLod) == 1
+                    && op_count(b, Op::ImageSampleExplicitLod) == 1
+                    && op_count(b, Op::Select) >= 1
+            });
+            assert!(
+                same_block,
+                "{what}: SpecConstant SizeLod + OpSelect + sample should stay in one block"
+            );
+        }
+    }
+}

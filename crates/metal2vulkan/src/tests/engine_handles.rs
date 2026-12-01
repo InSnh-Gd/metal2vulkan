@@ -4420,10 +4420,10 @@ fn argument_buffer_samplers_are_heap_lookups() {
                 "{stem} {entry}"
             );
             assert_eq!(count(&a, OP_SWITCH), 0, "{stem} {entry}");
-            // Non-uniform: the image's element and the sampler's (chain and load each), their
-            // sampled image, and the image the pixel-coordinate scaling queries.
+            // Non-uniform: the image's element and the sampler's (chain and load each) and their
+            // sampled image (pixel-coordinate scaling queries the loaded image directly).
             assert_eq!(count(&a, OP_IMAGE_FETCH), 0, "{stem} {entry}");
-            assert_eq!(non_uniform(&a), 6, "{stem} {entry}");
+            assert_eq!(non_uniform(&a), 5, "{stem} {entry}");
             assert!(
                 a.precision
                     .contains(&PrecisionNote::ArgumentPixelSamplerScaling),

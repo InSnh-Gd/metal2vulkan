@@ -1082,6 +1082,7 @@ impl Sampling {
             + match (self.pixel, self.position) {
                 (Pixel::None, _) => 0,
                 (_, p) if p.unnormalized() => 0,
+                (Pixel::Spec(_) | Pixel::Heap(_), _) => 48 + 64,
                 _ => 48,
             }
             + self.heap_raw.as_ref().map_or(0, heap_raw::HeapRaw::words)

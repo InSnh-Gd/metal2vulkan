@@ -621,24 +621,53 @@ pub(super) fn by_anisotropy(
     ))
 }
 
-/// The sampled image of `source`, its image facts, and for a heap element whether its handle is
-/// live (not the null element): a combined binding's, or a heap element's image (`NonUniform`) with
-/// its heap sampler.
-pub(super) fn sampled_image(
+/// Loaded image (and sampler, where separate) of a sampling source. Keeping `(image, sampler)`
+/// separate lets a dynamic pixel-coordinate branch query `image` inside its `then` arm and emit
+/// `OpSampledImage(image, sampler)` once in the merge block.
+#[derive(Clone, Copy)]
+enum LoadedSource {
+    Sampled(SValue),
+    Separate { image: SValue, sampler: SValue },
+}
+
+impl LoadedSource {
+    fn sampled_image(self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+        match self {
+            LoadedSource::Sampled(si) => Ok(si),
+            LoadedSource::Separate { image, sampler } => fb.sampled_image(image, sampler),
+        }
+    }
+
+    fn image(self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+        match self {
+            LoadedSource::Sampled(si) => fb.image(si),
+            LoadedSource::Separate { image, .. } => Ok(image),
+        }
+    }
+}
+
+/// The loaded source of `source`, its image facts, and for a heap element whether its handle is
+/// live (not the null element).
+fn load_source(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     source: Source,
-) -> BResult<(SValue, CombinedImage, Option<SValue>)> {
+) -> BResult<(LoadedSource, CombinedImage, Option<SValue>)> {
     match source {
         Source::Combined(key) if cx.plan.families.access.identity => {
-            let (si, image) = identity_sampled_image(cx, fb, key)?;
-            Ok((si, image, None))
+            let (image, i) = identity_image(cx, fb, key)?;
+            let sampler = identity_sampler(cx, fb, key.sampler, i.use_)?;
+            Ok((
+                LoadedSource::Separate { image, sampler },
+                i.combined(),
+                None,
+            ))
         }
         Source::Combined(key) => {
             let Some(&(binding, image)) = cx.decl.families.sampler.combined.get(&key) else {
                 return Err(cx.fail(format!("combined binding {key:?} is not declared")));
             };
-            Ok((binding.sampled_image(fb)?, image, None))
+            Ok((LoadedSource::Sampled(binding.sampled_image(fb)?), image, None))
         }
         // Under the identity domains the heap element through the slot's or constexpr sampler's
         // element of the set-1 sampler array of the use, as a texture slot's sampling reads it.
@@ -648,13 +677,19 @@ pub(super) fn sampled_image(
             };
             let element = heap_element(cx, fb, key.group, handle)?;
             let sampler = identity_sampler(cx, fb, key.sampler, use_)?;
-            let si = fb.sampled_image(element.img, sampler)?;
             let image = CombinedImage {
                 plane: super::plane_of(element.decl.dim),
                 arrayed: element.decl.arrayed,
                 texel: element.decl.texel,
             };
-            Ok((si, image, element.live))
+            Ok((
+                LoadedSource::Separate {
+                    image: element.img,
+                    sampler,
+                },
+                image,
+                element.live,
+            ))
         }
         Source::Heap { handle, key } => {
             let Some(g) = cx.decl.families.sampler.heap.get(&key).copied() else {
@@ -663,13 +698,19 @@ pub(super) fn sampled_image(
             let element = heap_element(cx, fb, key.group, handle)?;
             let ptr = fb.module().global_value(g)?;
             let sampler = fb.load(ptr, MemAccess::default())?;
-            let si = fb.sampled_image(element.img, sampler)?;
             let image = CombinedImage {
                 plane: super::plane_of(element.decl.dim),
                 arrayed: element.decl.arrayed,
                 texel: element.decl.texel,
             };
-            Ok((si, image, element.live))
+            Ok((
+                LoadedSource::Separate {
+                    image: element.img,
+                    sampler,
+                },
+                image,
+                element.live,
+            ))
         }
         Source::HeapSampler {
             handle,
@@ -686,13 +727,19 @@ pub(super) fn sampled_image(
             let base = fb.module().global_value(g)?;
             let p = fb.access_chain_non_uniform(base, index)?;
             let sampler = fb.load(p, MemAccess::default())?;
-            let si = fb.sampled_image(element.img, sampler)?;
             let image = CombinedImage {
                 plane: super::plane_of(element.decl.dim),
                 arrayed: element.decl.arrayed,
                 texel: element.decl.texel,
             };
-            Ok((si, image, element.live))
+            Ok((
+                LoadedSource::Separate {
+                    image: element.img,
+                    sampler,
+                },
+                image,
+                element.live,
+            ))
         }
         // Under the identity domains the heap element through the set-1 sampler array's element
         // at the pushed index of the candidate the handle names.
@@ -718,13 +765,19 @@ pub(super) fn sampled_image(
             let base = fb.module().global_value(g)?;
             let p = fb.access_chain_non_uniform(base, index)?;
             let sampler = fb.load(p, MemAccess::default())?;
-            let si = fb.sampled_image(element.img, sampler)?;
             let image = CombinedImage {
                 plane: super::plane_of(element.decl.dim),
                 arrayed: element.decl.arrayed,
                 texel: element.decl.texel,
             };
-            Ok((si, image, element.live))
+            Ok((
+                LoadedSource::Separate {
+                    image: element.img,
+                    sampler,
+                },
+                image,
+                element.live,
+            ))
         }
         Source::HeapArray {
             handle,
@@ -742,15 +795,33 @@ pub(super) fn sampled_image(
             let base = fb.module().global_value(g)?;
             let p = fb.access_chain_non_uniform(base, index)?;
             let sampler = fb.load(p, MemAccess::default())?;
-            let si = fb.sampled_image(element.img, sampler)?;
             let image = CombinedImage {
                 plane: super::plane_of(element.decl.dim),
                 arrayed: element.decl.arrayed,
                 texel: element.decl.texel,
             };
-            Ok((si, image, element.live))
+            Ok((
+                LoadedSource::Separate {
+                    image: element.img,
+                    sampler,
+                },
+                image,
+                element.live,
+            ))
         }
     }
+}
+
+/// The sampled image of `source`, its image facts, and for a heap element whether its handle is
+/// live (not the null element): a combined binding's, or a heap element's image (`NonUniform`) with
+/// its heap sampler.
+pub(super) fn sampled_image(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    source: Source,
+) -> BResult<(SValue, CombinedImage, Option<SValue>)> {
+    let (loaded, image, live) = load_source(cx, fb, source)?;
+    Ok((loaded.sampled_image(fb)?, image, live))
 }
 
 /// The element of constexpr sampler array `key` that sampler handle `sampler` names (its distance
@@ -1105,8 +1176,9 @@ pub(super) fn sampled_value(
     if let Some(a) = s.anisotropic.as_ref() {
         return super::anisotropic::sample(cx, fb, s, a, grads);
     }
-    let (si, image, live) = sampled_image(cx, fb, s.source)?;
+    let (loaded, image, live) = load_source(cx, fb, s.source)?;
     if let SampleOp::QueryLevel { min } = &s.op {
+        let si = loaded.sampled_image(fb)?;
         let x = query_level(cx, fb, si, *min)?;
         return live_or_zero(fb, live, x);
     }
@@ -1134,6 +1206,7 @@ pub(super) fn sampled_value(
     };
     let arm = if exact.is_some() { None } else { arm };
     if let SampleOp::PixelFetch { offset } = &s.op {
+        let si = loaded.sampled_image(fb)?;
         let (x, word) = pixel_fetch(cx, fb, s, si, image, offset.as_ref(), arm)?;
         let x = unmapped_value(cx, fb, s, x, word)?;
         let x = live_or_zero(fb, live, x)?;
@@ -1142,11 +1215,13 @@ pub(super) fn sampled_value(
     if let SampleOp::Bicubic(b) = &s.op {
         // No sparse form: the slot takes no sparse arm, and the word is 0. The routines return the
         // held texel, a `half` result already rounded.
+        let si = loaded.sampled_image(fb)?;
         let x = super::bicubic::emit(cx, fb, s, si, image, b)?;
         let x = live_or_zero(fb, live, x)?;
         return with_word(cx, fb, &s.result, x, None);
     }
     let (mut coord, mut grad) = plane_and_gradients(cx, fb, s, grads)?;
+    let mut branched = false;
     // Pixel coordinates: the plane coordinate (or its texel's centre) moved by its offset to the
     // device's unnormalized sampler; or the plane coordinate (or its texel's centre) and any
     // gradient over the level-0 size, always or behind the runtime sampler's word.
@@ -1156,26 +1231,87 @@ pub(super) fn sampled_value(
     } else if s.position == PixelPosition::Unnormalized {
         coord = offset_texels(cx, fb, s, coord)?;
     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
-        let img = fb.image(si)?;
-        let zero = fb.u32_const(0)?;
-        let zero = fb.module().const_value(zero)?;
-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
         let size_lanes = image.plane + u8::from(image.arrayed);
-        let position = centre(cx, fb, s, image)?;
-        (coord, grad) = scaled(
-            fb,
-            s.lanes,
-            (size, size_lanes),
-            spec,
-            position,
-            (coord, grad),
-        )?;
+        let dynamic = spec.is_some()
+            && (cx.plan.families.access.identity || matches!(s.pixel, Pixel::Heap(_)));
+        if let (true, Some(cond)) = (dynamic, spec) {
+            // Runtime pixel-coordinate flag (identity domains / argument-buffer samplers): branch
+            // around OpImageQuerySizeLod + IEEE OpFDiv so normalized samplers skip scaling while
+            // keeping OpImageSample* after the merge block in uniform control flow.
+            let orig_coord = coord;
+            let orig_grad = grad;
+            let scale_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
+                let img = match loaded {
+                    LoadedSource::Separate { image, .. } => image,
+                    LoadedSource::Sampled(_) => {
+                        let (arm_si, _, _) = sampled_image(cx, fb, s.source)?;
+                        fb.image(arm_si)?
+                    }
+                };
+                let zero = fb.u32_const(0)?;
+                let zero = fb.module().const_value(zero)?;
+                let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+                let position = centre(cx, fb, s, image)?;
+                let (sc_coord, sc_grad) = scaled(
+                    fb,
+                    s.lanes,
+                    (size, size_lanes),
+                    None,
+                    position,
+                    (orig_coord, orig_grad),
+                )?;
+                let mut vals = vec![sc_coord];
+                if let Some((dx, dy)) = sc_grad {
+                    vals.push(dx);
+                    vals.push(dy);
+                }
+                Ok(ArmEnd::FallThrough(vals))
+            });
+            let keep_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| {
+                let mut vals = vec![orig_coord];
+                if let Some((dx, dy)) = orig_grad {
+                    vals.push(dx);
+                    vals.push(dy);
+                }
+                Ok(ArmEnd::FallThrough(vals))
+            });
+            let Merged(merged) = fb.if_(cx, cond, scale_arm, Some(keep_arm))?;
+            match (orig_grad.is_some(), &merged[..]) {
+                (false, [c]) => coord = *c,
+                (true, [c, dx, dy]) => {
+                    coord = *c;
+                    grad = Some((*dx, *dy));
+                }
+                _ => return Err(cx.fail("pixel-coordinate branch without merged coordinates")),
+            }
+            branched = true;
+        } else {
+            let img = loaded.image(fb)?;
+            let zero = fb.u32_const(0)?;
+            let zero = fb.module().const_value(zero)?;
+            let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+            let position = centre(cx, fb, s, image)?;
+            (coord, grad) = scaled(
+                fb,
+                s.lanes,
+                (size, size_lanes),
+                spec,
+                position,
+                (coord, grad),
+            )?;
+        }
     }
     // The plane coordinate as the sample reads it (pixel coordinates scaled), whose derivatives a
     // bias past the device's limit scales, and from which Metal's footprint of an observed access
     // follows.
     let plane = coord;
     let (coord, layer) = layered(cx, fb, s, coord)?;
+    // A sampled image must be consumed in the block that makes it.
+    let si = match loaded {
+        LoadedSource::Sampled(si) if !branched => si,
+        LoadedSource::Sampled(_) => sampled_image(cx, fb, s.source)?.0,
+        LoadedSource::Separate { image, sampler } => fb.sampled_image(image, sampler)?,
+    };
     // The access, from the sampled image `si`; under a sparse arm each arm loads its own.
     // The access, from the sampled image `si` (loaded in the open block); under a sparse arm each
     // arm loads its own.
@@ -1436,19 +1572,6 @@ pub(super) fn identity_image(
     let p = fb.access_chain(base, &[element])?;
     let img = fb.load(p, MemAccess::default())?;
     Ok((img, i))
-}
-
-/// Under the identity domains, the sampled image of combined binding `key`: its image
-/// ([`identity_image`]) and its sampler ([`identity_sampler`]), joined by `OpSampledImage`.
-fn identity_sampled_image(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    key: super::BindingKey,
-) -> BResult<(SValue, CombinedImage)> {
-    let (img, i) = identity_image(cx, fb, key)?;
-    let sampler = identity_sampler(cx, fb, key.sampler, i.use_)?;
-    let si = fb.sampled_image(img, sampler)?;
-    Ok((si, i.combined()))
 }
 
 /// Under the identity domains, sampler `sampler` in use `use_`: the element of the set-1 sampler
