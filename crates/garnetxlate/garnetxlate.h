@@ -216,6 +216,30 @@ int garnetx_v4_translate_render(
     char *err,
     size_t err_len);
 
+int garnetx_v4_translate_render_linked(
+    const uint8_t *vert_air,
+    size_t vert_air_len,
+    const uint8_t *vert_name,
+    size_t vert_name_len,
+    const GarnetxV4LinkedModule *vert_linked,
+    size_t nvert_linked,
+    const uint8_t *frag_air,
+    size_t frag_air_len,
+    const uint8_t *frag_name,
+    size_t frag_name_len,
+    const GarnetxV4LinkedModule *frag_linked,
+    size_t nfrag_linked,
+    const GarnetxV4DeviceProfile *profile,
+    const GarnetxV4CompileOptions *opts,
+    uint8_t **out_vert_spv,
+    size_t *out_vert_spv_len,
+    uint8_t **out_frag_spv,
+    size_t *out_frag_spv_len,
+    uint8_t **out_meta,
+    size_t *out_meta_len,
+    char *err,
+    size_t err_len);
+
 int garnetx_v4_specialize_spirv(
     const uint8_t *spv,
     size_t spv_len,

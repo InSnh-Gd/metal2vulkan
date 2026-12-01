@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::device::Device;
-use metal2vulkan::library::{Function, FunctionConstantValues, FunctionStage, Library};
+use metal2vulkan::library::{
+    DynamicLibrary, Function, FunctionConstantValues, FunctionStage, Library,
+};
 use metal2vulkan::metal::format::{
     bicubic_texels_word, integer_channels_word, BICUBIC_TEXELS_UNBOUND,
 };
@@ -27,8 +29,8 @@ use metal2vulkan::metal::{
     VertexStepFunction,
 };
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, EntryDescriptor, EntryRef,
-    FunctionDescriptor, LinkedFunction, LinkedFunctions, LinkedSource, LoweringInputs,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, EntryDescriptor,
+    EntryRef, FunctionDescriptor, LinkedFunction, LinkedFunctions, LinkedSource, LoweringInputs,
     RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
@@ -877,6 +879,225 @@ pub unsafe extern "C" fn garnetx_v4_translate_matmul2d(
     })
 }
 
+fn build_render_stage_source(
+    air_bytes: &[u8],
+    func: Function,
+    linked_slice: &[GarnetxV4LinkedModule],
+    device: &Device,
+    budget: &Budget,
+) -> Result<StageSource, (i32, String)> {
+    if linked_slice.is_empty() {
+        return Ok(StageSource::Function(FunctionDescriptor::new(func)));
+    }
+    let mut lf = LinkedFunctions::new();
+    let mut dlibs = DynamicLibraries::new();
+    let mut all_in_library = true;
+    for (i, lm) in linked_slice.iter().enumerate() {
+        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
+            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
+        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
+        match Library::parse(lbytes) {
+            Ok(llib) => {
+                if let Ok(lfn) = llib.function(sym) {
+                    lf.functions.push(LinkedFunction::new(lfn));
+                } else if let Ok(d) = DynamicLibrary::loaded(llib) {
+                    dlibs.preloaded.push(d);
+                } else {
+                    all_in_library = false;
+                    break;
+                }
+            }
+            Err(_) => {
+                all_in_library = false;
+                break;
+            }
+        }
+    }
+    if all_in_library {
+        let mut fdesc = FunctionDescriptor::new(func);
+        fdesc.linked = lf;
+        fdesc.libraries = dlibs;
+        return Ok(StageSource::Function(fdesc));
+    }
+    let func_name = func.info().name.to_owned();
+    let constants = FunctionConstantValues::defaults();
+    let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
+    let mut linked_bufs: Vec<(&str, &[u8])> = Vec::with_capacity(linked_slice.len());
+    for (i, lm) in linked_slice.iter().enumerate() {
+        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
+            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
+        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
+        linked_bufs.push((sym, lbytes));
+    }
+    for &(sym, lbytes) in &linked_bufs {
+        entry_desc
+            .linked
+            .push(LinkedSource::new(sym, lbytes, &constants));
+    }
+    let inputs = LoweringInputs::new();
+    let (compiled_res, _) = device.profile().compile_entry(&entry_desc, &inputs, budget);
+    let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    Ok(StageSource::Compiled(compiled))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_render_impl(
+    vert_air: *const u8,
+    vert_air_len: usize,
+    vert_name: *const u8,
+    vert_name_len: usize,
+    vert_linked: *const GarnetxV4LinkedModule,
+    nvert_linked: usize,
+    frag_air: *const u8,
+    frag_air_len: usize,
+    frag_name: *const u8,
+    frag_name_len: usize,
+    frag_linked: *const GarnetxV4LinkedModule,
+    nfrag_linked: usize,
+    profile: *const GarnetxV4DeviceProfile,
+    opts: *const GarnetxV4CompileOptions,
+    out_vert_spv: *mut *mut u8,
+    out_vert_spv_len: *mut usize,
+    out_frag_spv: *mut *mut u8,
+    out_frag_spv_len: *mut usize,
+    out_meta: *mut *mut u8,
+    out_meta_len: *mut usize,
+) -> Result<(), (i32, String)> {
+    if out_vert_spv.is_null()
+        || out_vert_spv_len.is_null()
+        || out_meta.is_null()
+        || out_meta_len.is_null()
+    {
+        return Err((GARNETX_RC_BAD_ARGS, "null output pointer".to_owned()));
+    }
+    if nvert_linked > MAX_LINKED_MODULES || (nvert_linked > 0 && vert_linked.is_null()) {
+        return Err((
+            GARNETX_RC_BAD_ARGS,
+            format!("invalid vertex linked module list (count={nvert_linked})"),
+        ));
+    }
+    if nfrag_linked > MAX_LINKED_MODULES || (nfrag_linked > 0 && frag_linked.is_null()) {
+        return Err((
+            GARNETX_RC_BAD_ARGS,
+            format!("invalid fragment linked module list (count={nfrag_linked})"),
+        ));
+    }
+    unsafe {
+        *out_vert_spv = ptr::null_mut();
+        *out_vert_spv_len = 0;
+        if !out_frag_spv.is_null() {
+            *out_frag_spv = ptr::null_mut();
+        }
+        if !out_frag_spv_len.is_null() {
+            *out_frag_spv_len = 0;
+        }
+        *out_meta = ptr::null_mut();
+        *out_meta_len = 0;
+    }
+    let vbytes = read_bytes(vert_air, vert_air_len, "vert_air")?;
+    let vname = read_opt_utf8(vert_name, vert_name_len, "vert_name")?;
+    let vlinked_slice = if nvert_linked > 0 {
+        unsafe { slice::from_raw_parts(vert_linked, nvert_linked) }
+    } else {
+        &[]
+    };
+    let (device, device_ml_rt, raw_profile) = read_profile(profile)?;
+    let options = read_options(opts)?;
+    let vertex_desc = read_vertex_descriptor(options.vertex_descriptor)?;
+    let budget = options.budget();
+
+    let mut caps = air_inspect::inspect_air_bytes(vbytes)
+        .map_err(|e| (GARNETX_RC_REFUSED, e))?
+        .capabilities;
+    let vlib = Library::parse(vbytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    let vfn = select_function(&vlib, vname)?;
+    let vsrc = build_render_stage_source(vbytes, vfn, vlinked_slice, &device, &budget)?;
+    let mut desc = RenderPipelineDescriptor::new(vsrc);
+    if let Some(vd) = vertex_desc {
+        desc.vertex_descriptor = Some(vd);
+    }
+
+    let has_frag = !frag_air.is_null() && frag_air_len > 0;
+    if has_frag {
+        if out_frag_spv.is_null() || out_frag_spv_len.is_null() {
+            return Err((
+                GARNETX_RC_BAD_ARGS,
+                "frag_air provided without out_frag_spv outputs".to_owned(),
+            ));
+        }
+        let fbytes = read_bytes(frag_air, frag_air_len, "frag_air")?;
+        let fname = read_opt_utf8(frag_name, frag_name_len, "frag_name")?;
+        let flinked_slice = if nfrag_linked > 0 {
+            unsafe { slice::from_raw_parts(frag_linked, nfrag_linked) }
+        } else {
+            &[]
+        };
+        let fcaps = air_inspect::inspect_air_bytes(fbytes)
+            .map_err(|e| (GARNETX_RC_REFUSED, e))?
+            .capabilities;
+        caps.uses_ray_query |= fcaps.uses_ray_query;
+        caps.uses_multi_level_rt |= fcaps.uses_multi_level_rt;
+        caps.max_rt_levels = caps.max_rt_levels.max(fcaps.max_rt_levels);
+        caps.uses_curves |= fcaps.uses_curves;
+        caps.uses_motion |= fcaps.uses_motion;
+        let flib = Library::parse(fbytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+        let ffn = select_function(&flib, fname)?;
+        let fsrc = build_render_stage_source(fbytes, ffn, flinked_slice, &device, &budget)?;
+        desc.fragment = Some(fsrc);
+    } else {
+        desc.rasterization_enabled = false;
+    }
+
+    for idx in 0..options.color_format_count as usize {
+        let raw = options.color_formats[idx];
+        if raw != 0 {
+            let pf = pixel_format_from_raw(raw)?;
+            desc.color_attachments[idx] = Some(ColorAttachmentDescriptor::new(pf));
+        }
+    }
+    if options.depth_format != 0 {
+        desc.depth_format = Some(pixel_format_from_raw(options.depth_format)?);
+    }
+    if options.stencil_format != 0 {
+        desc.stencil_format = Some(pixel_format_from_raw(options.stencil_format)?);
+    }
+    if options.raster_samples != 0 {
+        desc.raster_sample_count = options.raster_samples;
+    }
+
+    let pipeline = device
+        .compile_render_pipeline(&desc, &budget)
+        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+
+    let vert_stage = pipeline
+        .stages
+        .iter()
+        .find(|s| s.stage == vk::ShaderStage::VERTEX)
+        .ok_or_else(|| {
+            (
+                GARNETX_RC_REFUSED,
+                "render pipeline produced no vertex stage".to_owned(),
+            )
+        })?;
+    let frag_stage = pipeline
+        .stages
+        .iter()
+        .find(|s| s.stage == vk::ShaderStage::FRAGMENT);
+
+    let meta =
+        metadata::serialize_render_meta(&device, &raw_profile, &pipeline, &caps, device_ml_rt)
+            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+
+    alloc_out_buffer(vert_stage.spirv_bytes(), out_vert_spv, out_vert_spv_len);
+    if let Some(fs) = frag_stage {
+        if !out_frag_spv.is_null() && !out_frag_spv_len.is_null() {
+            alloc_out_buffer(fs.spirv_bytes(), out_frag_spv, out_frag_spv_len);
+        }
+    }
+    alloc_out_buffer(meta, out_meta, out_meta_len);
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn garnetx_v4_translate_render(
     vert_air: *const u8,
@@ -899,117 +1120,79 @@ pub extern "C" fn garnetx_v4_translate_render(
     err_len: usize,
 ) -> i32 {
     ffi_guard(err, err_len, || {
-        if out_vert_spv.is_null()
-            || out_vert_spv_len.is_null()
-            || out_meta.is_null()
-            || out_meta_len.is_null()
-        {
-            return Err((GARNETX_RC_BAD_ARGS, "null output pointer".to_owned()));
-        }
-        unsafe {
-            *out_vert_spv = ptr::null_mut();
-            *out_vert_spv_len = 0;
-            if !out_frag_spv.is_null() {
-                *out_frag_spv = ptr::null_mut();
-            }
-            if !out_frag_spv_len.is_null() {
-                *out_frag_spv_len = 0;
-            }
-            *out_meta = ptr::null_mut();
-            *out_meta_len = 0;
-        }
-        let vbytes = read_bytes(vert_air, vert_air_len, "vert_air")?;
-        let vname = read_opt_utf8(vert_name, vert_name_len, "vert_name")?;
-        let (device, device_ml_rt, raw_profile) = read_profile(profile)?;
-        let options = read_options(opts)?;
-        let vertex_desc = read_vertex_descriptor(options.vertex_descriptor)?;
-        let budget = options.budget();
+        translate_render_impl(
+            vert_air,
+            vert_air_len,
+            vert_name,
+            vert_name_len,
+            ptr::null(),
+            0,
+            frag_air,
+            frag_air_len,
+            frag_name,
+            frag_name_len,
+            ptr::null(),
+            0,
+            profile,
+            opts,
+            out_vert_spv,
+            out_vert_spv_len,
+            out_frag_spv,
+            out_frag_spv_len,
+            out_meta,
+            out_meta_len,
+        )
+    })
+}
 
-        let mut caps = air_inspect::inspect_air_bytes(vbytes)
-            .map_err(|e| (GARNETX_RC_REFUSED, e))?
-            .capabilities;
-        let vlib = Library::parse(vbytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-        let vfn = select_function(&vlib, vname)?;
-        let mut desc = RenderPipelineDescriptor::new(StageSource::Function(
-            FunctionDescriptor::new(vfn),
-        ));
-        if let Some(vd) = vertex_desc {
-            desc.vertex_descriptor = Some(vd);
-        }
-
-        let has_frag = !frag_air.is_null() && frag_air_len > 0;
-        if has_frag {
-            if out_frag_spv.is_null() || out_frag_spv_len.is_null() {
-                return Err((
-                    GARNETX_RC_BAD_ARGS,
-                    "frag_air provided without out_frag_spv outputs".to_owned(),
-                ));
-            }
-            let fbytes = read_bytes(frag_air, frag_air_len, "frag_air")?;
-            let fname = read_opt_utf8(frag_name, frag_name_len, "frag_name")?;
-            let fcaps = air_inspect::inspect_air_bytes(fbytes)
-                .map_err(|e| (GARNETX_RC_REFUSED, e))?
-                .capabilities;
-            caps.uses_ray_query |= fcaps.uses_ray_query;
-            caps.uses_multi_level_rt |= fcaps.uses_multi_level_rt;
-            caps.max_rt_levels = caps.max_rt_levels.max(fcaps.max_rt_levels);
-            caps.uses_curves |= fcaps.uses_curves;
-            caps.uses_motion |= fcaps.uses_motion;
-            let flib = Library::parse(fbytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-            let ffn = select_function(&flib, fname)?;
-            desc.fragment = Some(StageSource::Function(FunctionDescriptor::new(ffn)));
-        } else {
-            desc.rasterization_enabled = false;
-        }
-
-        for idx in 0..options.color_format_count as usize {
-            let raw = options.color_formats[idx];
-            if raw != 0 {
-                let pf = pixel_format_from_raw(raw)?;
-                desc.color_attachments[idx] = Some(ColorAttachmentDescriptor::new(pf));
-            }
-        }
-        if options.depth_format != 0 {
-            desc.depth_format = Some(pixel_format_from_raw(options.depth_format)?);
-        }
-        if options.stencil_format != 0 {
-            desc.stencil_format = Some(pixel_format_from_raw(options.stencil_format)?);
-        }
-        if options.raster_samples != 0 {
-            desc.raster_sample_count = options.raster_samples;
-        }
-
-        let pipeline = device
-            .compile_render_pipeline(&desc, &budget)
-            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-
-        let vert_stage = pipeline
-            .stages
-            .iter()
-            .find(|s| s.stage == vk::ShaderStage::VERTEX)
-            .ok_or_else(|| {
-                (
-                    GARNETX_RC_REFUSED,
-                    "render pipeline produced no vertex stage".to_owned(),
-                )
-            })?;
-        let frag_stage = pipeline
-            .stages
-            .iter()
-            .find(|s| s.stage == vk::ShaderStage::FRAGMENT);
-
-        let meta =
-            metadata::serialize_render_meta(&device, &raw_profile, &pipeline, &caps, device_ml_rt)
-                .map_err(|e| (GARNETX_RC_REFUSED, e))?;
-
-        alloc_out_buffer(vert_stage.spirv_bytes(), out_vert_spv, out_vert_spv_len);
-        if let Some(fs) = frag_stage {
-            if !out_frag_spv.is_null() && !out_frag_spv_len.is_null() {
-                alloc_out_buffer(fs.spirv_bytes(), out_frag_spv, out_frag_spv_len);
-            }
-        }
-        alloc_out_buffer(meta, out_meta, out_meta_len);
-        Ok(())
+#[no_mangle]
+pub extern "C" fn garnetx_v4_translate_render_linked(
+    vert_air: *const u8,
+    vert_air_len: usize,
+    vert_name: *const u8,
+    vert_name_len: usize,
+    vert_linked: *const GarnetxV4LinkedModule,
+    nvert_linked: usize,
+    frag_air: *const u8,
+    frag_air_len: usize,
+    frag_name: *const u8,
+    frag_name_len: usize,
+    frag_linked: *const GarnetxV4LinkedModule,
+    nfrag_linked: usize,
+    profile: *const GarnetxV4DeviceProfile,
+    opts: *const GarnetxV4CompileOptions,
+    out_vert_spv: *mut *mut u8,
+    out_vert_spv_len: *mut usize,
+    out_frag_spv: *mut *mut u8,
+    out_frag_spv_len: *mut usize,
+    out_meta: *mut *mut u8,
+    out_meta_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    ffi_guard(err, err_len, || {
+        translate_render_impl(
+            vert_air,
+            vert_air_len,
+            vert_name,
+            vert_name_len,
+            vert_linked,
+            nvert_linked,
+            frag_air,
+            frag_air_len,
+            frag_name,
+            frag_name_len,
+            frag_linked,
+            nfrag_linked,
+            profile,
+            opts,
+            out_vert_spv,
+            out_vert_spv_len,
+            out_frag_spv,
+            out_frag_spv_len,
+            out_meta,
+            out_meta_len,
+        )
     })
 }
 
