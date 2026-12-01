@@ -97,12 +97,13 @@
 //! constants, or where Metal's order of the objects is not known) is
 //! `Unsupported{DereferenceLoadedPointer, NotRepresentable}`: Metal's answer there is not measured.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{ParamBinding, ParamRole};
+use crate::air::intrinsics::{AirIntrinsic, LlvmIntrinsic, SimdMatrix, Sync, ThreadScope};
 use crate::air::ir::{
-    AddrSpace, CastOp, Const, ConstExpr, ConstId, GlobalId as AirGlobalId, Inst, InstId, InstKind,
-    IntPredicate, Type, TypeId, Value, ValueId,
+    AddrSpace, BlockId, Callee, CastOp, Const, ConstExpr, ConstId, GlobalId as AirGlobalId, Idx,
+    Inst, InstId, InstKind, IntPredicate, Type, TypeId, Value, ValueId,
 };
 use crate::budget::{tree_bytes, Meter, PRIVATE_ARENA_BYTES};
 use crate::device::requirements::VkFeature;
@@ -581,7 +582,9 @@ fn use_home(cx: &mut SelectCx<'_>, home: Home, m: &mut Meter) -> Result<(), Erro
         return Ok(());
     }
     if let Home::Shared(_) = home {
-        zero_threadgroup(cx)?;
+        if threadgroup_needs_zero_init(cx, home) {
+            zero_threadgroup(cx)?;
+        }
     }
     let (ty, count) = object(cx, home)?;
     let tt = alloca::typed_ty(cx.entry, cx.profile, ty, fragments(cx, home), m)??;
@@ -638,6 +641,213 @@ fn count_and_init(
         _ => None,
     };
     Ok((count, init))
+}
+
+/// Conservative `(reads_tg, writes_tg)` effect of a call instruction on the targeted threadgroup
+/// home. Non-inlined / indirect / unknown / unbound callees may touch any module-scope
+/// `AddrSpace::Threadgroup` global directly without receiving a pointer argument, so they are
+/// conservatively treated as reading threadgroup memory.
+fn callee_tg_effect(
+    callee: &Callee,
+    args: &[Value],
+    targets: impl Fn(Value) -> bool,
+) -> (bool, bool) {
+    match callee {
+        Callee::Llvm {
+            op: LlvmIntrinsic::Memcpy { .. } | LlvmIntrinsic::Memmove { .. },
+            ..
+        } => (
+            args.get(1).is_some_and(|&v| targets(v)),
+            args.first().is_some_and(|&v| targets(v)),
+        ),
+        Callee::Llvm {
+            op: LlvmIntrinsic::Memset { .. },
+            ..
+        } => (false, args.first().is_some_and(|&v| targets(v))),
+        Callee::Air {
+            op: AirIntrinsic::Sync(_),
+            ..
+        } => (false, false),
+        Callee::Air {
+            op:
+                AirIntrinsic::SimdMatrix(
+                    SimdMatrix::Load8x8 { .. } | SimdMatrix::Load8x8Legacy { .. },
+                ),
+            ..
+        } => (args.iter().any(|&v| targets(v)), false),
+        Callee::Air {
+            op:
+                AirIntrinsic::SimdMatrix(
+                    SimdMatrix::Store8x8 { .. } | SimdMatrix::Store8x8Legacy { .. },
+                ),
+            ..
+        } => (false, args.iter().any(|&v| targets(v))),
+        Callee::Direct(_)
+        | Callee::Indirect { .. }
+        | Callee::UnknownIntrinsic(_)
+        | Callee::Unbound { .. } => (true, false),
+        _ => (args.iter().any(|&v| targets(v)), false),
+    }
+}
+
+/// Whether threadgroup memory `target` may be read before being initialized by the workgroup.
+///
+/// Per MSL §4.4, `threadgroup` memory has undefined initial contents, while Apple Silicon hardware
+/// zeroes it on dispatch (which conformance tests verify for kernels that read unwritten memory).
+/// A kernel whose every read of `target` lies strictly after a `Workgroup` barrier (`mem_threadgroup`)
+/// preceded by a write to `target` (or that never reads `target` at all, and carries no explicit
+/// non-`undef` global initializer) does not observe initial contents, so omitting `OpConstantNull`
+/// removes RADV's per-workgroup LDS zeroing prologue and entry barrier without changing semantics.
+fn threadgroup_needs_zero_init(cx: &SelectCx<'_>, target: Home) -> bool {
+    if cx.stage != Stage::Kernel || super::tile::is_tile(cx) {
+        return true;
+    }
+    let consts = cx.entry.module.consts();
+    let has_explicit_init = |init: Option<ConstId>| -> bool {
+        init.is_some_and(|c| {
+            !matches!(
+                consts.get(c).map(|k| &k.value),
+                Some(Const::Undef | Const::Poison)
+            )
+        })
+    };
+    match target {
+        Home::Shared(i) => {
+            let Ok(g) = shared_global(cx, i) else {
+                return true;
+            };
+            if has_explicit_init(g.init) {
+                return true;
+            }
+        }
+        Home::Arena(Arena::Threadgroup) => {
+            for (_, g) in cx.entry.module.parts().globals.iter() {
+                if g.space == AddrSpace::Threadgroup && has_explicit_init(g.init) {
+                    return true;
+                }
+            }
+        }
+        _ => return true,
+    }
+    let Some(body) = cx
+        .entry
+        .module
+        .func(cx.entry.func)
+        .and_then(|f| f.body.as_ref())
+    else {
+        return true;
+    };
+    let types = cx.entry.module.types();
+    let params = match cx
+        .entry
+        .module
+        .func(cx.entry.func)
+        .and_then(|f| types.get(f.ty))
+    {
+        Some(Type::Function { params, .. }) => params.as_ref(),
+        _ => &[],
+    };
+    let val_is_tg_ptr = |v: Value| -> bool {
+        let ty = match v {
+            Value::Inst(i) => body.insts.get(i).map(|n| n.ty),
+            Value::Arg(n) => params.get(n.index()).copied(),
+            Value::Const(c) => consts.ty(c),
+        };
+        matches!(
+            ty.and_then(|t| types.get(t)),
+            Some(Type::Ptr {
+                space: AddrSpace::Threadgroup | AddrSpace::Generic
+            })
+        )
+    };
+    let targets = |v: Value| -> bool {
+        match cx.memory.repr(v) {
+            Some(Repr::TgPtr) => target == Home::Arena(Arena::Threadgroup),
+            Some(Repr::TgTyped(i)) => target == Home::Shared(i),
+            Some(_) => false,
+            None => val_is_tg_ptr(v),
+        }
+    };
+    let is_tg_barrier = |inst: &Inst| -> bool {
+        matches!(
+            &inst.kind,
+            InstKind::Call(c)
+                if matches!(
+                    &c.callee,
+                    Callee::Air {
+                        op: AirIntrinsic::Sync(Sync::Barrier {
+                            flags,
+                            scope: ThreadScope::Threadgroup,
+                            ..
+                        }),
+                        ..
+                    } if flags.threadgroup
+                )
+        )
+    };
+    let inst_effect = |inst: &Inst| -> (bool, bool) {
+        match &inst.kind {
+            InstKind::Load { ptr, .. } => (targets(*ptr), false),
+            InstKind::Store { ptr, .. } => (false, targets(*ptr)),
+            InstKind::AtomicRmw { ptr, .. } | InstKind::CmpXchg { ptr, .. } => {
+                let t = targets(*ptr);
+                (t, t)
+            }
+            InstKind::Call(c) => callee_tg_effect(&c.callee, &c.args, targets),
+            _ => (false, false),
+        }
+    };
+
+    // Two-state forward reachability from entry stopping at each workgroup `mem_threadgroup`
+    // barrier: `(block, saw_write_on_path)`.
+    let nblocks = body.blocks.len();
+    if nblocks == 0 {
+        return false;
+    }
+    let mut visited = vec![[false; 2]; nblocks];
+    let mut work: Vec<(BlockId, bool)> = Vec::with_capacity(nblocks);
+    visited[0][0] = true;
+    work.push((BlockId::new(0), false));
+    let mut barrier_reached: BTreeSet<InstId> = BTreeSet::new();
+    let mut barrier_written: BTreeSet<InstId> = BTreeSet::new();
+    while let Some((b, mut written)) = work.pop() {
+        let mut hit_barrier = false;
+        for (i, inst) in body.block_insts(b) {
+            if is_tg_barrier(inst) {
+                barrier_reached.insert(i);
+                if written {
+                    barrier_written.insert(i);
+                }
+                hit_barrier = true;
+                break;
+            }
+            let (reads, writes) = inst_effect(inst);
+            if reads {
+                return true;
+            }
+            if writes {
+                written = true;
+            }
+        }
+        if !hit_barrier {
+            let state = usize::from(written);
+            for succ in body.successors(b) {
+                if let Some(slot) = visited.get_mut(succ.index()) {
+                    if !slot[state] {
+                        slot[state] = true;
+                        work.push((succ, written));
+                    }
+                }
+            }
+        }
+    }
+    // Write-only threadgroup memory never observes initial contents.
+    let any_read = body.insts.iter().any(|(_, inst)| inst_effect(inst).0);
+    if !any_read {
+        return false;
+    }
+    // Every pre-barrier frontier barrier must be reachable from at least one pre-barrier write.
+    barrier_reached.is_empty() || !barrier_reached.is_subset(&barrier_written)
 }
 
 /// Record that the function's threadgroup memory, a `Workgroup` variable, is declared with a null
@@ -707,7 +917,7 @@ pub(super) fn use_arena(cx: &mut SelectCx<'_>, arena: Arena) -> Result<(), Error
             let mut shape = TgShape::of(&cx.memory.tg_arena);
             // A fragment function's arena is its tile's memory in the pass's buffer, no
             // `Workgroup` variable.
-            if !fragment {
+            if !fragment && threadgroup_needs_zero_init(cx, Home::Arena(Arena::Threadgroup)) {
                 zero_threadgroup(cx)?;
             }
             if fragment {
@@ -2592,4 +2802,30 @@ pub fn emit(
     };
     cx.define(vid, r);
     Ok(())
+}
+
+#[cfg(test)]
+mod tg_zero_init_tests {
+    use super::*;
+    use metal2vulkan_air::ir::{ArgIdx, FuncId, TypeId};
+
+    #[test]
+    fn non_inlined_and_opaque_callees_conservatively_read_threadgroup_without_pointer_arg() {
+        let never_targets = |_: Value| false;
+        let opaque = [
+            Callee::Direct(FuncId::new(0)),
+            Callee::Indirect {
+                callee: Value::Arg(ArgIdx::new(0)),
+                fn_ty: TypeId::new(0),
+            },
+            Callee::UnknownIntrinsic(FuncId::new(0)),
+        ];
+        for callee in &opaque {
+            assert_eq!(
+                callee_tg_effect(callee, &[], never_targets),
+                (true, false),
+                "{callee:?} must conservatively assume a threadgroup read"
+            );
+        }
+    }
 }

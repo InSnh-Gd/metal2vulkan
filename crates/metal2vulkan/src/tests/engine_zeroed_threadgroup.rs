@@ -341,3 +341,265 @@ fn a_profile_without_zeroed_workgroup_memory_refuses_threadgroup_memory_through_
         other => panic!("{other:?}"),
     }
 }
+
+/// `tg_written_arena`: each thread writes word `t` of both `@g` and `%a`, synchronizes via a
+/// threadgroup barrier, and then reads the neighbor word `(t ^ 1)` into `out`.
+const WRITTEN_ARENA: &str = r#"@g = internal unnamed_addr addrspace(3) global [64 x i32] undef, align 4
+
+define void @tg_written_arena(ptr addrspace(3) noundef %a, ptr addrspace(1) noundef %out, i32 noundef %t) {
+entry:
+  %tz = zext i32 %t to i64
+  %pg = getelementptr inbounds [64 x i32], ptr addrspace(3) @g, i64 0, i64 %tz
+  %pa = getelementptr inbounds i32, ptr addrspace(3) %a, i64 %tz
+  %v1 = add i32 %t, 10
+  %v2 = add i32 %t, 100
+  store i32 %v1, ptr addrspace(3) %pg, align 4
+  store i32 %v2, ptr addrspace(3) %pa, align 4
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %peer = xor i32 %t, 1
+  %pz = zext i32 %peer to i64
+  %pg2 = getelementptr inbounds [64 x i32], ptr addrspace(3) @g, i64 0, i64 %pz
+  %pa2 = getelementptr inbounds i32, ptr addrspace(3) %a, i64 %pz
+  %x = load i32, ptr addrspace(3) %pg2, align 4
+  %y = load i32, ptr addrspace(3) %pa2, align 4
+  %po = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %tz
+  store i32 %x, ptr addrspace(1) %po, align 4
+  %t64 = add i64 %tz, 64
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %t64
+  store i32 %y, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32) #0
+
+attributes #0 = { convergent mustprogress nounwind willreturn }
+
+!air.kernel = !{!0}
+!air.version = !{!6}
+!air.language_version = !{!7}
+!0 = !{ptr @tg_written_arena, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
+!6 = !{i32 2, i32 8, i32 0}
+!7 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+/// `tg_written_typed`: typed `[64 x half]` global written before a barrier, then read from peer.
+const WRITTEN_TYPED: &str = r#"@h = internal unnamed_addr addrspace(3) global [64 x half] undef, align 2
+
+define void @tg_written_typed(ptr addrspace(1) noundef %out, i32 noundef %t) {
+entry:
+  %tz = zext i32 %t to i64
+  %ph = getelementptr inbounds [64 x half], ptr addrspace(3) @h, i64 0, i64 %tz
+  %v = trunc i32 %t to i16
+  %hval = bitcast i16 %v to half
+  store half %hval, ptr addrspace(3) %ph, align 2
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %peer = xor i32 %t, 1
+  %pz = zext i32 %peer to i64
+  %ph2 = getelementptr inbounds [64 x half], ptr addrspace(3) @h, i64 0, i64 %pz
+  %x = load half, ptr addrspace(3) %ph2, align 2
+  %b = bitcast half %x to i16
+  %w = zext i16 %b to i32
+  %po = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %tz
+  store i32 %w, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32) #0
+
+attributes #0 = { convergent mustprogress nounwind willreturn }
+
+!air.kernel = !{!0}
+!air.version = !{!5}
+!air.language_version = !{!6}
+!0 = !{ptr @tg_written_typed, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
+!5 = !{i32 2, i32 8, i32 0}
+!6 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+/// `tg_partial_branch`: one branch reaches the barrier without any prior write, so zero-init must
+/// be retained conservatively.
+const PARTIAL_BRANCH: &str = r#"@h = internal unnamed_addr addrspace(3) global [64 x i32] undef, align 4
+
+define void @tg_partial_branch(ptr addrspace(1) noundef %out, i32 noundef %t) {
+entry:
+  %tz = zext i32 %t to i64
+  %c = icmp eq i32 %t, 999
+  br i1 %c, label %do_write, label %skip_write
+
+do_write:
+  %ph0 = getelementptr inbounds [64 x i32], ptr addrspace(3) @h, i64 0, i64 %tz
+  store i32 %t, ptr addrspace(3) %ph0, align 4
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  br label %done
+
+skip_write:
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  br label %done
+
+done:
+  %ph1 = getelementptr inbounds [64 x i32], ptr addrspace(3) @h, i64 0, i64 %tz
+  %x = load i32, ptr addrspace(3) %ph1, align 4
+  %po = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %tz
+  store i32 %x, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32) #0
+
+attributes #0 = { convergent mustprogress nounwind willreturn }
+
+!air.kernel = !{!0}
+!air.version = !{!5}
+!air.language_version = !{!6}
+!0 = !{ptr @tg_partial_branch, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
+!5 = !{i32 2, i32 8, i32 0}
+!6 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+/// Kernels that write threadgroup memory before a workgroup barrier and never read it pre-barrier
+/// omit the `OpConstantNull` `Workgroup` initializer (avoiding redundant LDS zero-init prologues),
+/// while kernels with an unwritten path to a barrier conservatively keep zero-initialization.
+#[test]
+fn written_before_barrier_omits_workgroup_null_initializer() {
+    let Some(arena) = assemble("tg_written_arena", WRITTEN_ARENA) else {
+        return;
+    };
+    let Some(typed) = assemble("tg_written_typed", WRITTEN_TYPED) else {
+        return;
+    };
+    let Some(partial) = assemble("tg_partial_branch", PARTIAL_BRANCH) else {
+        return;
+    };
+
+    let prof = queried("amd-780m-radv");
+    for (bc, entry, words, spec) in [
+        (&arena, "tg_written_arena", 128usize, &REGION[..]),
+        (&typed, "tg_written_typed", 64usize, &[][..]),
+    ] {
+        let a = compile(bc, entry, &prof).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        link_and_validate(&a, &prof).unwrap_or_else(|e| panic!("{entry}: L3: {e}"));
+        let (plan, m) = typed_module(bc, entry, &prof).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        assert!(
+            !plan.families.access.local.zeroed,
+            "{entry} should omit workgroup zero-init"
+        );
+        assert_eq!(workgroup_inits(&m), vec![(false, false)], "{entry}");
+
+        let res = resources(&plan, words, spec);
+        let mut expected = Vec::with_capacity(words);
+        for t in 0..THREADS {
+            let peer = t ^ 1;
+            if entry == "tg_written_arena" {
+                expected.push(peer + 10);
+            } else {
+                expected.push(peer);
+            }
+        }
+        if entry == "tg_written_arena" {
+            for t in 0..THREADS {
+                expected.push((t ^ 1) + 100);
+            }
+        }
+        for order in [Order::Forward, Order::Reverse] {
+            let out = run_in(&m, &res, order).unwrap_or_else(|e| panic!("{entry}: {e:?}"));
+            assert_eq!(out, expected, "{entry}, {order:?}");
+        }
+    }
+
+    // Without ShaderZeroInitializeWorkgroupMemory, a write-before-barrier kernel still compiles.
+    let mut desc = description("runtime-floor").expect("description");
+    desc.features
+        .remove(&VkFeature::ShaderZeroInitializeWorkgroupMemory);
+    let no_zero = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+        .expect("device")
+        .profile()
+        .clone();
+    compile(&typed, "tg_written_typed", &no_zero)
+        .expect("write-before-barrier typed TG should not need zero-init feature");
+
+    // An unwritten branch reaching a barrier before the read must retain zero-initialization.
+    let (plan, m) =
+        typed_module(&partial, "tg_partial_branch", &prof).expect("tg_partial_branch");
+    assert!(
+        plan.families.access.local.zeroed,
+        "unwritten barrier path must keep zero-init"
+    );
+    assert_eq!(workgroup_inits(&m), vec![(true, true)]);
+}
+
+/// A kernel calling a `noinline` helper that reads a module-scope `addrspace(3)` global directly
+/// (with no threadgroup pointer argument) must retain `OpConstantNull` zero-initialization and
+/// observe zero before any store runs.
+const HELPER_GLOBAL_READ: &str = r#"@h = internal unnamed_addr addrspace(3) global [64 x i32] undef, align 4
+
+define internal i32 @read_tg_global(i32 noundef %t) #1 {
+entry:
+  %tz = zext i32 %t to i64
+  %ph = getelementptr inbounds [64 x i32], ptr addrspace(3) @h, i64 0, i64 %tz
+  %x = load i32, ptr addrspace(3) %ph, align 4
+  ret i32 %x
+}
+
+define void @tg_helper_read(ptr addrspace(1) noundef %out, i32 noundef %t) {
+entry:
+  %x = call i32 @read_tg_global(i32 %t)
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %tz = zext i32 %t to i64
+  %ph = getelementptr inbounds [64 x i32], ptr addrspace(3) @h, i64 0, i64 %tz
+  %v = add i32 %t, 1
+  store i32 %v, ptr addrspace(3) %ph, align 4
+  %po = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %tz
+  store i32 %x, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32) #0
+
+attributes #0 = { convergent mustprogress nounwind willreturn }
+attributes #1 = { noinline nounwind }
+
+!air.kernel = !{!0}
+!air.version = !{!5}
+!air.language_version = !{!6}
+!0 = !{ptr @tg_helper_read, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
+!5 = !{i32 2, i32 8, i32 0}
+!6 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+#[test]
+fn callee_reading_module_threadgroup_global_keeps_zero_init() {
+    let Some(bc) = assemble("tg_helper_read", HELPER_GLOBAL_READ) else {
+        return;
+    };
+    let prof = queried("amd-780m-radv");
+    let a = compile(&bc, "tg_helper_read", &prof).expect("compile");
+    link_and_validate(&a, &prof).expect("L3");
+    let (plan, m) = typed_module(&bc, "tg_helper_read", &prof).expect("module");
+    assert!(
+        plan.families.access.local.zeroed,
+        "callee reading module-scope threadgroup global must keep zero-init"
+    );
+    assert_eq!(workgroup_inits(&m), vec![(true, true)]);
+    let res = resources(&plan, 64, &[]);
+    for order in [Order::Forward, Order::Reverse] {
+        let out = run_in(&m, &res, order).expect("run");
+        assert_eq!(out, vec![0; 64], "{order:?}");
+    }
+}

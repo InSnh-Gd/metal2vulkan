@@ -42,6 +42,7 @@ enum Named {
     WorkingDirectory,
     RecordedSources,
     DebugCompileUnits,
+    GldPluginInfo,
 }
 
 const NAMED: &[(&str, Named)] = &[
@@ -70,6 +71,7 @@ const NAMED: &[(&str, Named)] = &[
     ("llvm_utils.workingdir", Named::WorkingDirectory),
     ("llvm_utils.sources", Named::RecordedSources),
     ("llvm.dbg.cu", Named::DebugCompileUnits),
+    ("gld.plugin_info", Named::GldPluginInfo),
 ];
 
 /// Decode every named list of `m`. Entries are decoded kernel, vertex, fragment, object, mesh,
@@ -126,7 +128,8 @@ pub(super) fn decode(
             Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
             Named::LanguageVersion => {
                 let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
-                if n.string(Some("air.language_version"))? != b"Metal" {
+                let lang = n.string(Some("air.language_version"))?;
+                if !matches!(lang, b"Metal" | b"OpenGL GLSL" | b"OpenGL ES GLSL") {
                     return Err(site.err(AbiError::BadValue, Some("air.language_version")));
                 }
                 abi.language = Some(LanguageVersion(Version {
@@ -182,6 +185,13 @@ pub(super) fn decode(
                     if !matches!(m.md(id), Some(Md::Debug)) {
                         return Err(site.err(AbiError::BadValue, Some("llvm.dbg.cu")));
                     }
+                }
+            }
+            // OpenGL-to-AIR bridge (`AppleMetalOpenGLRenderer` / `libGLDPlugin`) attaches
+            // `!gld.plugin_info` to record driver plugin metadata; it carries no shader semantics.
+            Named::GldPluginInfo => {
+                for _ in ops {
+                    cx.meter.tick(1)?;
                 }
             }
             Named::Kernel | Named::Vertex | Named::Fragment | Named::Object | Named::Mesh => {}
@@ -342,6 +352,7 @@ fn compile_options(
                 c.denorms_disable = true;
                 continue;
             }
+            b"air.compile.native_double_disable" => continue,
             _ => return Err(site.unknown(key, saw_str(option))),
         };
         if slot.is_some_and(|stated| stated != value) {

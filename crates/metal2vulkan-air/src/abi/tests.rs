@@ -3122,7 +3122,7 @@ fn closed_module_level_sets() {
         }),
         AbiError::UnknownKey,
     );
-    // A language other than Metal.
+    // A language other than Metal / OpenGL GLSL.
     expect_abi(
         module_with(|b| {
             let n = node(b, &[S("OpenCL"), I(1), I(2), I(0)]);
@@ -3130,6 +3130,37 @@ fn closed_module_level_sets() {
         }),
         AbiError::BadValue,
     );
+}
+
+/// OpenGL-to-AIR modules from `AppleMetalOpenGLRenderer` carry `"OpenGL GLSL"` / `"OpenGL ES GLSL"`
+/// in `!air.language_version`, `!air.compile.native_double_disable`, and `!gld.plugin_info`; all
+/// decode cleanly without weakening rejection of unknown functional keys.
+#[test]
+fn opengl_glsl_air_metadata_decodes() {
+    for lang in ["OpenGL GLSL", "OpenGL ES GLSL"] {
+        let a = module_with(|b| {
+            let lv = node(b, &[S(lang), I(1), I(0), I(0)]);
+            b.named_md("air.language_version", &[lv]);
+            let o1 = node(b, &[S("air.compile.fast_math_enable")]);
+            let o2 = node(b, &[S("air.compile.denorms_disable")]);
+            let o3 = node(b, &[S("air.compile.native_double_disable")]);
+            let o4 = node(b, &[S("air.compile.framebuffer_fetch_disable")]);
+            b.named_md("air.compile_options", &[o1, o2, o3, o4]);
+            b.named_md("gld.plugin_info", &[]);
+        })
+        .unwrap();
+        assert_eq!(
+            a.language,
+            Some(LanguageVersion(Version {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            }))
+        );
+        assert_eq!(a.compile.fast_math, Some(true));
+        assert!(a.compile.denorms_disable);
+        assert_eq!(a.compile.framebuffer_fetch, Some(false));
+    }
 }
 
 /// What `-gline-tables-only` and `-frecord-sources` add to a module (Xcode's

@@ -46,11 +46,11 @@
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::graph::{Cfg, LoopForest, LoopId};
-use crate::intrinsics::{AirIntrinsic, TexRole};
+use crate::intrinsics::{AirIntrinsic, Sync, TexRole};
 use crate::ir::{Arena, Block, BlockId, Body, CastOp, Const, ConstId, Constant, Global};
 use crate::ir::{
     BinOp, Callee, FastMath, GlobalId, Idx, Inst, InstId, InstKind, IntFlags, IntPredicate,
-    ModuleParts, Type, Unroll, Value,
+    LoopHints, ModuleParts, Type, Unroll, Value,
 };
 
 use super::const_loads;
@@ -71,6 +71,11 @@ pub(super) const SLICE: u32 = 256;
 /// The most times a loop unrolled for its texel offsets runs with the loops nested in it.
 pub(super) const OFFSET_TRIPS: u64 = 25;
 
+/// Ceilings for unrolling small constant-trip loops that dynamically index a local byte/struct
+/// `alloca` (eliminating dynamic Private-arena indexing and enabling byte-level forwarding).
+const ALLOCA_TRIPS: u32 = 8;
+const ALLOCA_UNROLLED: u64 = 2048;
+
 /// What a round's loops are unrolled for (the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decides {
@@ -78,6 +83,8 @@ pub(super) enum Decides {
     Branch,
     /// A texel offset of the body.
     Offset,
+    /// A dynamic GEP index into a local byte/struct `alloca` of the body.
+    Alloca,
 }
 
 /// No entry in a dense table.
@@ -586,7 +593,12 @@ fn plan(
         return Ok(None);
     }
     // The iterations, until one leaves.
-    let Some((trips, exit)) = runs(cx, l, &s, (folder, globals), TRIPS, m, |_, _| {})? else {
+    let trip_cap = if decides == Decides::Alloca {
+        ALLOCA_TRIPS
+    } else {
+        TRIPS
+    };
+    let Some((trips, exit)) = runs(cx, l, &s, (folder, globals), trip_cap, m, |_, _| {})? else {
         s.release(m);
         return Ok(None);
     };
@@ -643,7 +655,12 @@ fn plan(
         copy_insts
     };
     let unrolled = u64::from(trips - 1) * u64::from(copy_insts) + u64::from(last_insts);
-    if unrolled > UNROLLED || grown.saturating_add(unrolled.saturating_sub(size)) > GROWTH {
+    let unrolled_cap = if decides == Decides::Alloca {
+        ALLOCA_UNROLLED
+    } else {
+        UNROLLED
+    };
+    if unrolled > unrolled_cap || grown.saturating_add(unrolled.saturating_sub(size)) > GROWTH {
         return Ok(None);
     }
     m.charge(plan.order.capacity() * std::mem::size_of::<BlockId>())?;
@@ -734,32 +751,54 @@ fn profitable(
         }
     }
     let mut decided = false;
-    let offsets = decides == Decides::Offset;
-    if !changed && offsets {
-        let mut ops = forest.blocks(l).flat_map(|b| body.block_insts(b));
-        decided = ops.any(|(_, inst)| {
-            texel_offset(inst).is_some_and(|o| matches!(o, Value::Inst(_)) && known(inside, o))
-        });
-    }
-    if !changed && !offsets {
-        for b in forest.blocks(l) {
-            let Some(term) = body.terminator(b) else {
-                continue;
-            };
-            let c = match term.kind {
-                InstKind::CondBr { c, .. } => c,
-                InstKind::Switch { v, .. } => v,
-                _ => continue,
-            };
-            // A loop's own exit: the innermost loop of the block is left by it.
-            let own = forest
-                .innermost(b)
-                .is_some_and(|inner| body.successors(b).any(|s| !forest.contains(inner, s)));
-            if !own && matches!(c, Value::Inst(_)) && known(inside, c) {
-                decided = true;
-                break;
+    match decides {
+        Decides::Offset if !changed => {
+            let mut ops = forest.blocks(l).flat_map(|b| body.block_insts(b));
+            decided = ops.any(|(_, inst)| {
+                texel_offset(inst).is_some_and(|o| matches!(o, Value::Inst(_)) && known(inside, o))
+            });
+        }
+        Decides::Alloca if !changed => {
+            let has_barrier = forest
+                .blocks(l)
+                .flat_map(|b| body.block_insts(b))
+                .any(|(_, inst)| is_barrier(inst));
+            if !has_barrier {
+                decided = forest
+                    .blocks(l)
+                    .flat_map(|b| body.block_insts(b))
+                    .any(|(_, inst)| {
+                        let InstKind::Gep { base, indices, .. } = &inst.kind else {
+                            return false;
+                        };
+                        let dyn_known = indices
+                            .iter()
+                            .any(|&idx| matches!(idx, Value::Inst(_)) && known(inside, idx));
+                        dyn_known && gep_targets_byte_or_struct_alloca(body, types, *base)
+                    });
             }
         }
+        Decides::Branch if !changed => {
+            for b in forest.blocks(l) {
+                let Some(term) = body.terminator(b) else {
+                    continue;
+                };
+                let c = match term.kind {
+                    InstKind::CondBr { c, .. } => c,
+                    InstKind::Switch { v, .. } => v,
+                    _ => continue,
+                };
+                // A loop's own exit: the innermost loop of the block is left by it.
+                let own = forest
+                    .innermost(b)
+                    .is_some_and(|inner| body.successors(b).any(|s| !forest.contains(inner, s)));
+                if !own && matches!(c, Value::Inst(_)) && known(inside, c) {
+                    decided = true;
+                    break;
+                }
+            }
+        }
+        _ => {}
     }
     for b in forest.blocks(l) {
         for i in body.blocks.get(b).into_iter().flat_map(Block::inst_ids) {
@@ -769,6 +808,63 @@ fn profitable(
         }
     }
     Ok(decided)
+}
+
+/// Whether `inst` is a control barrier (which must not be duplicated by alloca-loop unrolling or
+/// forced unroll hinting).
+fn is_barrier(inst: &Inst) -> bool {
+    matches!(
+        &inst.kind,
+        InstKind::Call(c)
+            if matches!(&c.callee, Callee::Air { op: AirIntrinsic::Sync(Sync::Barrier { .. }), .. })
+    )
+}
+
+/// Whether `ty` is pure raw-byte storage (`i8`, or arrays/structs composed solely of `i8`, such as
+/// `{ [8 x i8] }` / `[4 x { [8 x i8] }]` from `aligned_storage` / MPS stitched value wrappers).
+fn is_byte_storage_type(types: &crate::ir::TypeTable, ty: crate::ir::TypeId, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    match types.get(ty) {
+        Some(Type::Int(8)) => true,
+        Some(Type::Array { elem, .. }) => is_byte_storage_type(types, *elem, depth - 1),
+        Some(Type::Struct { fields, .. }) => {
+            !fields.is_empty()
+                && fields
+                    .iter()
+                    .all(|&f| is_byte_storage_type(types, f, depth - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ptr` derives through GEPs/bitcasts from an `alloca` of raw-byte storage (an untyped /
+/// byte-punned local object that `reach::narrow` cannot keep typed and that benefits from
+/// constant-offset unrolling and byte-level forwarding).
+fn gep_targets_byte_or_struct_alloca(
+    body: &Body,
+    types: &crate::ir::TypeTable,
+    mut ptr: Value,
+) -> bool {
+    for _ in 0..16 {
+        let Value::Inst(id) = ptr else {
+            return false;
+        };
+        let Some(inst) = body.insts.get(id) else {
+            return false;
+        };
+        match &inst.kind {
+            InstKind::Alloca { ty, .. } => return is_byte_storage_type(types, *ty, 16),
+            InstKind::Gep { base, .. } => ptr = *base,
+            InstKind::Cast {
+                op: CastOp::Bitcast,
+                v,
+            } => ptr = *v,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The texel offset a texture operation `inst` reads, if it reads one.
@@ -1304,6 +1400,9 @@ struct BoolLoop {
     /// Whether the original `i1` PHI is used solely as the latch branch condition and can be
     /// dropped once replaced.
     drop_phi: bool,
+    /// Whether the 2-iteration loop is small and barrier-free so setting `Unroll::Full` (when no
+    /// explicit `Unroll::Disable` hint is present) lets NIR unroll it into straight-line code.
+    hint_unroll: bool,
 }
 
 fn const_i1(parts: &ModuleParts, v: Value) -> Option<bool> {
@@ -1446,6 +1545,16 @@ fn normalize_bool_loops_in(
         if !ok || !saw_latch || !saw_outside {
             continue;
         }
+        let mut body_insts = 0usize;
+        let mut has_barrier = false;
+        for b in forest.blocks(l) {
+            body_insts = body_insts.saturating_add(body.blocks.get(b).map_or(0, Block::len));
+            if body.block_insts(b).any(|(_, inst)| is_barrier(inst)) {
+                has_barrier = true;
+                break;
+            }
+        }
+        let hint_unroll = !has_barrier && body_insts <= 128;
         m.grow(&mut found, 1)?;
         m.grow(&mut used_latches, 1)?;
         used_latches.push(latch);
@@ -1455,6 +1564,7 @@ fn normalize_bool_loops_in(
             phi: phi_id,
             exit_on_true,
             drop_phi: true,
+            hint_unroll,
         });
     }
     *held = held
@@ -1643,6 +1753,21 @@ fn normalize_bool_loops_in(
                 let InstKind::CondBr { t, f, hints, .. } = inst.kind else {
                     return Err(invariant("bool loop latch terminator is not CondBr"));
                 };
+                let hints = if bl.hint_unroll {
+                    match hints {
+                        None => Some(LoopHints {
+                            unroll: Unroll::Full,
+                            must_progress: false,
+                        }),
+                        Some(mut h) if h.unroll == Unroll::Default => {
+                            h.unroll = Unroll::Full;
+                            Some(h)
+                        }
+                        other => other,
+                    }
+                } else {
+                    hints
+                };
                 out.push_inst(
                     Inst {
                         ty: inst.ty,
@@ -1681,4 +1806,133 @@ fn normalize_bool_loops_in(
         return Err(invariant("normalized bool-loop body size mismatch"));
     }
     Ok(Some(out))
+}
+
+/// Hint `Unroll::Full` on small, barrier-free, constant-trip floating-point loops (`2..=16`
+/// iterations, estimated unrolled instruction budget `<= 512`) that have no explicit unroll
+/// directive (`Unroll::Default`). Unlocks SPIR-V `OpLoopMerge ... Unroll` for RADV/ACO LDS-load
+/// batching and GFX12 VOPD `v_dual_fmac_f32` pairing (e.g. `AMDConvolution_NHWC` inner K-loops).
+pub(super) fn hint_small_counted_loops(
+    mut body: Body,
+    parts: &mut ModuleParts,
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    const HINT_MAX_TRIPS: u32 = 16;
+    const HINT_MAX_UNROLLED: u64 = 512;
+
+    if !has_back_edge(&body) {
+        return Ok(body);
+    }
+    let cfg = Cfg::build(&body, m)?;
+    let patches: Result<Vec<InstId>, Error> = LoopForest::compute(&cfg, m).and_then(|forest| {
+        let r = scoped(m, |m, held| {
+            let cx = Cx::new(&body, (&cfg, &forest), m, held)?;
+            let mut to_hint: Vec<InstId> = Vec::new();
+            for l in forest.loops() {
+                m.tick(1)?;
+                let Some(s) = shape(&cx, l, m)? else {
+                    continue;
+                };
+                let latch = s.latch;
+                let term_id = body
+                    .blocks
+                    .get(latch)
+                    .and_then(|b| b.end.raw().checked_sub(1))
+                    .map(InstId::new);
+                let Some(term_id) = term_id else {
+                    s.release(m);
+                    continue;
+                };
+                let existing = body.insts.get(term_id).and_then(|t| t.kind.loop_hints());
+                if existing.is_some_and(|h| h.unroll != Unroll::Default) {
+                    s.release(m);
+                    continue;
+                }
+                let mut size = 0u64;
+                let mut has_barrier = false;
+                let mut has_fp = false;
+                for b in forest.blocks(l) {
+                    size = size.saturating_add(body.blocks.get(b).map_or(0, Block::len) as u64);
+                    for (_, inst) in body.block_insts(b) {
+                        if is_barrier(inst) {
+                            has_barrier = true;
+                            break;
+                        }
+                        if matches!(
+                            &inst.kind,
+                            InstKind::BinOp { op, .. } if op.is_float()
+                        ) {
+                            has_fp = true;
+                        }
+                    }
+                    if has_barrier {
+                        break;
+                    }
+                }
+                if has_barrier || !has_fp || size > HINT_MAX_UNROLLED {
+                    s.release(m);
+                    continue;
+                }
+                let (types, consts, globals) = (&parts.types, &mut parts.consts, &parts.globals);
+                let mut folder = Folder {
+                    types,
+                    consts,
+                    held: 0,
+                };
+                let decided = runs(&cx, l, &s, (&mut folder, globals), HINT_MAX_TRIPS, m, |_, _| {})?;
+                s.release(m);
+                let Some((trips, _)) = decided else {
+                    continue;
+                };
+                if trips < 2 {
+                    continue;
+                }
+                // Account for nested loops' trip products so we never over-unroll deep nests.
+                let mut total_trips = u64::from(trips);
+                let mut nested_unknown = false;
+                for n in forest
+                    .loops()
+                    .filter(|&n| n != l && forest.loop_contains(l, n))
+                {
+                    let Some(ns) = shape(&cx, n, m)? else {
+                        nested_unknown = true;
+                        break;
+                    };
+                    let nd =
+                        runs(&cx, n, &ns, (&mut folder, globals), HINT_MAX_TRIPS, m, |_, _| {})?;
+                    ns.release(m);
+                    match nd {
+                        Some((nt, _)) => total_trips = total_trips.saturating_mul(u64::from(nt)),
+                        None => {
+                            nested_unknown = true;
+                            break;
+                        }
+                    }
+                    if total_trips.saturating_mul(size) > HINT_MAX_UNROLLED * 4 {
+                        nested_unknown = true;
+                        break;
+                    }
+                }
+                if !nested_unknown && u64::from(trips).saturating_mul(size) <= HINT_MAX_UNROLLED {
+                    to_hint.push(term_id);
+                }
+            }
+            Ok(to_hint)
+        });
+        m.release(forest.ledger_bytes());
+        r
+    });
+    m.release(cfg.ledger_bytes());
+    for term_id in patches? {
+        if let Some(inst) = body.insts.get_mut(term_id) {
+            if let InstKind::CondBr { hints, .. } = &mut inst.kind {
+                let mp = hints.is_some_and(|h| h.must_progress);
+                *hints = Some(LoopHints {
+                    unroll: Unroll::Full,
+                    must_progress: mp,
+                });
+            }
+        }
+    }
+    Ok(body)
 }

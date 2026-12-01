@@ -713,7 +713,7 @@ pub fn specialize_dynamic(
         Some(Type::Function { params, .. }) => params.to_vec(),
         _ => return Err(invariant("the entry's type is not a function")),
     };
-    let (forwarded, changed) = forward::forward(body, &parts, &params, m)?;
+    let (forwarded, changed) = forward::forward(body, &mut parts, &params, m)?;
     let mut body = if changed {
         let solved = solve(&forwarded, &mut parts, &fcs, &name, m)?;
         forwarded.release(m);
@@ -779,12 +779,40 @@ pub fn specialize_dynamic(
             unrolled.release(m);
         }
     }
+    // Small constant-trip barrier-free loops dynamically indexing a local byte/struct `alloca`:
+    // unroll so constant offsets emerge, then re-run SCCP and thread-memory forwarding to eliminate
+    // type-punned Private-arena temporaries.
+    let mut unrolled_alloca = false;
+    for _ in 0..unroll::ROUNDS {
+        let allocas = (&mut grown, unroll::Decides::Alloca);
+        let Some(unrolled) = unroll::round(&body, &mut parts, allocas, m)? else {
+            break;
+        };
+        let solved = solve(&unrolled, &mut parts, &fcs, &name, m)?;
+        unrolled.release(m);
+        body.release(m);
+        body = solved.body;
+        undefined_reads.extend(solved.reads);
+        unrolled_alloca = true;
+    }
+    if unrolled_alloca {
+        let (forwarded, changed) = forward::forward(body, &mut parts, &params, m)?;
+        body = if changed {
+            let solved = solve(&forwarded, &mut parts, &fcs, &name, m)?;
+            forwarded.release(m);
+            undefined_reads.extend(solved.reads);
+            solved.body
+        } else {
+            forwarded
+        };
+    }
     // Each private array of nested arrays allocated as far as its accesses reach, where the
     // constants bound every index of it.
     let body = reach::narrow(body, &mut parts, func, m)?;
     // Rewrite 2-iteration alternating boolean-PHI latch exits to standard `i32` counters so
     // downstream SPIR-V/NIR loop analysers determine `trip_count = 2` and unroll `Unroll` loops.
     let body = unroll::normalize_bool_loops(body, &mut parts, m)?;
+    let body = unroll::hint_small_counted_loops(body, &mut parts, m)?;
     // OpenCL mode: each threadgroup barrier's flags, its call site's now where it is out of line,
     // are OpenCL's `cl_mem_fence_flags`, read again as such; the post-check refuses one with a
     // flag OpenCL does not name.
