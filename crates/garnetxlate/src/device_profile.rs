@@ -650,7 +650,15 @@ pub fn build_device(
         formats.formats.insert(fmt, props);
     }
     desc.formats = formats;
-    desc.allocation = AllocationLimits::new(16u64 << 30, 16u64 << 30);
+    // Do not hardcode a 16 GiB ceiling: BDA-capable RDNA4 SKUs (including 32 GiB R9700)
+    // address buffers past 16 GiB via 64-bit PhysicalStorageBuffer addresses; without BDA
+    // honor the caller-supplied max_storage_buffer_range.
+    let alloc_cap = if (f & FEAT_BUFFER_DEVICE_ADDRESS) != 0 {
+        (64u64 << 30).max(u64::from(max_ssbo_range))
+    } else {
+        u64::from(max_ssbo_range)
+    };
+    desc.allocation = AllocationLimits::new(alloc_cap, alloc_cap);
 
     let extras = GarnetProfileExtras {
         multi_level_rt: (f & FEAT_MULTI_LEVEL_RT) != 0,
@@ -726,5 +734,21 @@ mod tests {
         let mut bad = base_p;
         bad.feature_flags |= 1u64 << 34;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn allocation_limits_support_32_gib_skus_and_honor_storage_buffer_range() {
+        let mut p = GarnetxV4DeviceProfile::default_radv();
+        p.max_storage_buffer_range = 2u32 << 30;
+        let (dev, _) = build_device(&p).expect("default RADV profile");
+        assert!(
+            dev.metal_properties().max_buffer_length >= 32u64 << 30,
+            "BDA profile must not cap max_buffer_length below 32 GiB R9700 VRAM"
+        );
+        assert_eq!(dev.profile().limits().max_storage_buffer_range, 2u32 << 30);
+
+        let mut no_bda = p;
+        no_bda.feature_flags &= !FEAT_BUFFER_DEVICE_ADDRESS;
+        assert!(build_device(&no_bda).is_err());
     }
 }
