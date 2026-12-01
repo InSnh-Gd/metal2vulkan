@@ -25,7 +25,7 @@ use metal2vulkan_air::intrinsics::{AirIntrinsic, Instancing};
 use metal2vulkan_air::ir::{
     AddrSpace, Arena, ArgIdx, Block, Body, Call, CallConv, Callee, CastOp, Const, Constant,
     FastMath, FnAttrs, FuncId, Function, Inst, InstId, InstKind, Linkage, Md, MdId, Module, Param,
-    ParamAttrs, TailKind, Type, UnnamedAddr, Value, Visibility,
+    ParamAttrs, TailKind, Type, TypeId, UnnamedAddr, Value, Visibility,
 };
 
 pub const RT_PROFILE_TRIANGLE_SINGLE: u32 = 1 << 0;
@@ -52,6 +52,7 @@ const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_MATRIX: u16 = 24;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
@@ -70,6 +71,7 @@ const OP_DECORATE: u16 = 71;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_COMPOSITE_INSERT: u16 = 82;
 const OP_COPY_OBJECT: u16 = 83;
+const OP_BITCAST: u16 = 124;
 const OP_SELECT: u16 = 169;
 const OP_IEQUAL: u16 = 170;
 const OP_INOT_EQUAL: u16 = 171;
@@ -109,8 +111,15 @@ const OP_RQ_GET_WORLD_RAY_DIR: u16 = 6029;
 const OP_RQ_GET_WORLD_RAY_ORIG: u16 = 6030;
 const OP_RQ_GET_OBJ_TO_WORLD: u16 = 6031;
 const OP_RQ_GET_WORLD_TO_OBJ: u16 = 6032;
-const OP_RQ_AMDX_MIN: u16 = 5193;
-const OP_RQ_AMDX_MAX: u16 = 5201;
+const OP_GET_CUSTOM_INDEX_AT_LEVEL_AMDX: u16 = 5193;
+const OP_GET_INST_ID_AT_LEVEL_AMDX: u16 = 5194;
+const OP_GET_OBJ_TO_WORLD_AT_LEVEL_AMDX: u16 = 5195;
+const OP_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX: u16 = 5196;
+const OP_RQ_GET_INST_LEVEL_AMDX: u16 = 5197;
+const OP_RQ_GET_CUSTOM_INDEX_AT_LEVEL_AMDX: u16 = 5198;
+const OP_RQ_GET_INST_ID_AT_LEVEL_AMDX: u16 = 5199;
+const OP_RQ_GET_OBJ_TO_WORLD_AT_LEVEL_AMDX: u16 = 5200;
+const OP_RQ_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX: u16 = 5201;
 
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
@@ -163,8 +172,20 @@ const BI_OBJECT_RAY_DIRECTION_KHR: u32 = 5324;
 const BI_RAY_TMIN_KHR: u32 = 5325;
 const BI_RAY_TMAX_KHR: u32 = 5326;
 const BI_INSTANCE_CUSTOM_INDEX_KHR: u32 = 5327;
+const BI_OBJECT_TO_WORLD_KHR: u32 = 5330;
+const BI_WORLD_TO_OBJECT_KHR: u32 = 5331;
 const BI_HIT_KIND_KHR: u32 = 5333;
 const BI_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
+
+const SPV_EXT_MLAS_AMDX: &str = "SPV_AMDX_multi_level_acceleration_structure";
+
+fn is_rq_amdx_op(op: u16) -> bool {
+    (OP_RQ_GET_INST_LEVEL_AMDX..=OP_RQ_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX).contains(&op)
+}
+
+fn is_rt_hit_amdx_op(op: u16) -> bool {
+    (OP_GET_CUSTOM_INDEX_AT_LEVEL_AMDX..=OP_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX).contains(&op)
+}
 
 // ============================================================================
 // Part 1: Pure-Rust AIR / metallib RT pipeline eligibility profile
@@ -527,6 +548,42 @@ fn ensure_type_vec2_f32(m: &mut SpvModule, f32_ty: u32) -> u32 {
     id
 }
 
+fn ensure_type_vec3_f32(m: &mut SpvModule, f32_ty: u32) -> u32 {
+    let fn_idx = first_function_idx(&m.insts);
+    for inst in &m.insts[..fn_idx] {
+        if inst.op == OP_TYPE_VECTOR
+            && inst.words.len() == 3
+            && inst.words[1] == f32_ty
+            && inst.words[2] == 3
+        {
+            return inst.words[0];
+        }
+    }
+    let id = m.fresh_id();
+    let pos = first_global_var_or_fn(&m.insts);
+    m.insts
+        .insert(pos, SpvInst::new(OP_TYPE_VECTOR, vec![id, f32_ty, 3]));
+    id
+}
+
+fn ensure_type_mat4x3_f32(m: &mut SpvModule, vec3_ty: u32) -> u32 {
+    let fn_idx = first_function_idx(&m.insts);
+    for inst in &m.insts[..fn_idx] {
+        if inst.op == OP_TYPE_MATRIX
+            && inst.words.len() == 3
+            && inst.words[1] == vec3_ty
+            && inst.words[2] == 4
+        {
+            return inst.words[0];
+        }
+    }
+    let id = m.fresh_id();
+    let pos = first_global_var_or_fn(&m.insts);
+    m.insts
+        .insert(pos, SpvInst::new(OP_TYPE_MATRIX, vec![id, vec3_ty, 4]));
+    id
+}
+
 fn ensure_type_ptr(m: &mut SpvModule, sc: u32, pointee: u32) -> u32 {
     let fn_idx = first_function_idx(&m.insts);
     for inst in &m.insts[..fn_idx] {
@@ -672,16 +729,30 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
         return Err("Ray generation requires a compute entry point".into());
     }
 
-    // Reject workgroup memory, barriers, or SPV_AMDX multi-level ray query ops (keep on ray query).
+    // Reject workgroup memory, barriers, or hit-stage-only AMDX ops (5190, 5193..=5196).
+    // Track whether the input RayQuery module uses SPV_AMDX_multi_level_acceleration_structure
+    // so single-level shaders stay 100% free of SPV_AMDX capabilities (zero VGPR regression).
+    let mut uses_mlas = false;
     for inst in &m.insts {
         if inst.op == OP_CONTROL_BARRIER {
             return Err("Ray generation cannot use execution barriers".into());
         }
-        if inst.op == OP_CAPABILITY && inst.words == [CAP_RQ_MLAS_AMDX] {
-            return Err("Multi-level RT (SPV_AMDX) stays on VK_KHR_ray_query".into());
+        if inst.op == OP_CAPABILITY
+            && (inst.words == [CAP_RQ_MLAS_AMDX] || inst.words == [CAP_RT_MLAS_AMDX])
+        {
+            uses_mlas = true;
         }
-        if (OP_RQ_AMDX_MIN..=OP_RQ_AMDX_MAX).contains(&inst.op) {
-            return Err("Multi-level RT (SPV_AMDX) stays on VK_KHR_ray_query".into());
+        if inst.op == OP_EXTENSION && decode_spv_str(&inst.words).0 == SPV_EXT_MLAS_AMDX {
+            uses_mlas = true;
+        }
+        if is_rq_amdx_op(inst.op) {
+            uses_mlas = true;
+        }
+        if is_rt_hit_amdx_op(inst.op) {
+            return Err(format!(
+                "Hit-stage SPV_AMDX op {} is invalid in RayGenerationKHR",
+                inst.op
+            ));
         }
         if (inst.op == OP_VARIABLE && inst.words.get(2) == Some(&SC_WORKGROUP))
             || (inst.op == OP_TYPE_POINTER && inst.words.get(1) == Some(&SC_WORKGROUP))
@@ -838,7 +909,12 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
             | OP_RQ_GET_WORLD_RAY_ORIG
             | OP_RQ_GET_OBJ_TO_WORLD
             | OP_RQ_GET_WORLD_TO_OBJ
-            | OP_RQ_GET_TMIN => inst.words.get(2).copied(),
+            | OP_RQ_GET_TMIN
+            | OP_RQ_GET_INST_LEVEL_AMDX
+            | OP_RQ_GET_CUSTOM_INDEX_AT_LEVEL_AMDX
+            | OP_RQ_GET_INST_ID_AT_LEVEL_AMDX
+            | OP_RQ_GET_OBJ_TO_WORLD_AT_LEVEL_AMDX
+            | OP_RQ_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX => inst.words.get(2).copied(),
             _ => None,
         };
         let Some(q) = rq_op.filter(|id| rq_vars.contains(id)) else {
@@ -886,7 +962,19 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
             | OP_RQ_GET_TMIN
             | OP_RQ_GET_SBT_OFFSET
             | OP_RQ_GET_CAND_AABB_OPAQUE
+            | OP_RQ_GET_INST_LEVEL_AMDX
+            | OP_RQ_GET_CUSTOM_INDEX_AT_LEVEL_AMDX
+            | OP_RQ_GET_INST_ID_AT_LEVEL_AMDX
+            | OP_RQ_GET_OBJ_TO_WORLD_AT_LEVEL_AMDX
+            | OP_RQ_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX
                 if allow_ift && (is_cand || !is_comm) => {}
+            other if is_rq_amdx_op(other) => {
+                // Committed per-level SPV_AMDX queries are not carried by the 8-field
+                // RayPayloadKHR ClosestHit ABI (and 5190/5193..5196 are hit-stage-only in RADV).
+                return Err(format!(
+                    "Committed multi-level RT (SPV_AMDX op {other}) stays on VK_KHR_ray_query"
+                ));
+            }
             other => {
                 return Err(format!(
                     "RT pipeline tracing cannot preserve ray query opcode {other}"
@@ -920,7 +1008,9 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
 
     // Update capabilities, extensions, entry point, and remove ray query declarations.
     m.insts.retain(|i| {
-        if i.op == OP_CAPABILITY && i.words == [CAP_RAY_QUERY_KHR] {
+        if i.op == OP_CAPABILITY
+            && (i.words == [CAP_RAY_QUERY_KHR] || i.words == [CAP_RQ_MLAS_AMDX])
+        {
             return false;
         }
         if i.op == OP_EXTENSION && decode_spv_str(&i.words).0 == "SPV_KHR_ray_query" {
@@ -946,6 +1036,10 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
         ensure_capability(&mut m, CAP_RAY_TRAVERSAL_PRIMITIVE_CULLING_KHR);
     }
     ensure_extension(&mut m, "SPV_KHR_ray_tracing");
+    if uses_mlas {
+        ensure_capability(&mut m, CAP_RT_MLAS_AMDX);
+        ensure_extension(&mut m, SPV_EXT_MLAS_AMDX);
+    }
 
     // Update OpEntryPoint to RayGenerationKHR and add payload_var to interface.
     if let Some(ep) = m.insts.iter_mut().find(|i| i.op == OP_ENTRY_POINT) {
@@ -1024,6 +1118,11 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
                 | OP_RQ_GET_TMIN
                 | OP_RQ_GET_SBT_OFFSET
                 | OP_RQ_GET_CAND_AABB_OPAQUE
+                | OP_RQ_GET_INST_LEVEL_AMDX
+                | OP_RQ_GET_CUSTOM_INDEX_AT_LEVEL_AMDX
+                | OP_RQ_GET_INST_ID_AT_LEVEL_AMDX
+                | OP_RQ_GET_OBJ_TO_WORLD_AT_LEVEL_AMDX
+                | OP_RQ_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX
         ) && inst.words.len() >= 3
             && rq_vars.contains(&inst.words[2])
         {
@@ -1136,6 +1235,11 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
                     | OP_RQ_GET_TMIN
                     | OP_RQ_GET_SBT_OFFSET
                     | OP_RQ_GET_CAND_AABB_OPAQUE
+                    | OP_RQ_GET_INST_LEVEL_AMDX
+                    | OP_RQ_GET_CUSTOM_INDEX_AT_LEVEL_AMDX
+                    | OP_RQ_GET_INST_ID_AT_LEVEL_AMDX
+                    | OP_RQ_GET_OBJ_TO_WORLD_AT_LEVEL_AMDX
+                    | OP_RQ_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX
             );
         if is_rq_get {
             let res_ty = inst.words[0];
@@ -1195,7 +1299,83 @@ enum StageInputKind {
     FrontFacingHitKind,
     HitAttribute,
     IncomingCallable,
+    MatrixColBuiltIn {
+        builtin: u32,
+        col: u32,
+    },
     MultiLevelCountAmdx,
+    MultiLevelCustomIndexAmdx(u32),
+    MultiLevelInstanceIdAmdx(u32),
+    MultiLevelObjectToWorldColAmdx {
+        level: u32,
+        col: u32,
+    },
+    MultiLevelWorldToObjectColAmdx {
+        level: u32,
+        col: u32,
+    },
+}
+
+impl StageInputKind {
+    fn is_mlas(self) -> bool {
+        matches!(
+            self,
+            Self::MultiLevelCountAmdx
+                | Self::MultiLevelCustomIndexAmdx(_)
+                | Self::MultiLevelInstanceIdAmdx(_)
+                | Self::MultiLevelObjectToWorldColAmdx { .. }
+                | Self::MultiLevelWorldToObjectColAmdx { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+enum StageParamPlan {
+    Direct {
+        kind: StageInputKind,
+        ty: TypeId,
+    },
+    TruncFromI32 {
+        kind: StageInputKind,
+        target_ty: TypeId,
+    },
+    ArrayI32 {
+        arr_ty: TypeId,
+        kinds: Vec<StageInputKind>,
+    },
+    PtrI32Array {
+        elem_ty: TypeId,
+        kinds: Vec<StageInputKind>,
+    },
+    Transform4x3 {
+        mat_ty: TypeId,
+        kinds: [StageInputKind; 4],
+    },
+    ArrayTransform4x3 {
+        arr_ty: TypeId,
+        mat_ty: TypeId,
+        levels: Vec<[StageInputKind; 4]>,
+    },
+}
+
+const MAX_RT_STAGE_MLAS_LEVELS: usize = 16;
+const DEFAULT_PTR_MLAS_LEVELS: usize = 3;
+
+fn is_vec3_f32(parts: &metal2vulkan_air::ir::ModuleParts, ty: TypeId) -> bool {
+    matches!(
+        parts.types.get(ty),
+        Some(Type::Vector { elem, len: 3 }) if matches!(parts.types.get(*elem), Some(Type::Float))
+    )
+}
+
+fn is_transform_4x3(parts: &metal2vulkan_air::ir::ModuleParts, ty: TypeId) -> bool {
+    match parts.types.get(ty) {
+        Some(Type::Array { elem, len: 4 }) => is_vec3_f32(parts, *elem),
+        Some(Type::Struct { fields, .. }) if fields.len() == 4 => {
+            fields.iter().all(|&f| is_vec3_f32(parts, f))
+        }
+        _ => false,
+    }
 }
 
 fn md_string<'a>(parts: &'a metal2vulkan_air::ir::ModuleParts, id: MdId) -> Option<&'a str> {
@@ -1225,21 +1405,198 @@ fn md_func(parts: &metal2vulkan_air::ir::ModuleParts, id: MdId) -> Option<FuncId
     }
 }
 
-fn map_air_role_to_input(role_key: &str, stage_kind: u32) -> Result<StageInputKind, String> {
+fn map_air_role_to_param_plan(
+    parts: &metal2vulkan_air::ir::ModuleParts,
+    role_key: &str,
+    opt_level: Option<u32>,
+    param_ty: TypeId,
+    stage_kind: u32,
+) -> Result<StageParamPlan, String> {
+    let check_level = |lvl: u32| -> Result<u32, String> {
+        if (lvl as usize) >= MAX_RT_STAGE_MLAS_LEVELS {
+            return Err(format!(
+                "RT stage multi-level index {lvl} exceeds max {MAX_RT_STAGE_MLAS_LEVELS}"
+            ));
+        }
+        Ok(lvl)
+    };
+    let make_mat_cols = |builtin: u32| -> [StageInputKind; 4] {
+        [
+            StageInputKind::MatrixColBuiltIn { builtin, col: 0 },
+            StageInputKind::MatrixColBuiltIn { builtin, col: 1 },
+            StageInputKind::MatrixColBuiltIn { builtin, col: 2 },
+            StageInputKind::MatrixColBuiltIn { builtin, col: 3 },
+        ]
+    };
+    let make_mlas_mat_cols = |world_to_object: bool, level: u32| -> [StageInputKind; 4] {
+        if world_to_object {
+            [
+                StageInputKind::MultiLevelWorldToObjectColAmdx { level, col: 0 },
+                StageInputKind::MultiLevelWorldToObjectColAmdx { level, col: 1 },
+                StageInputKind::MultiLevelWorldToObjectColAmdx { level, col: 2 },
+                StageInputKind::MultiLevelWorldToObjectColAmdx { level, col: 3 },
+            ]
+        } else {
+            [
+                StageInputKind::MultiLevelObjectToWorldColAmdx { level, col: 0 },
+                StageInputKind::MultiLevelObjectToWorldColAmdx { level, col: 1 },
+                StageInputKind::MultiLevelObjectToWorldColAmdx { level, col: 2 },
+                StageInputKind::MultiLevelObjectToWorldColAmdx { level, col: 3 },
+            ]
+        }
+    };
+
     match role_key {
-        "air.origin" => Ok(StageInputKind::BuiltIn(BI_OBJECT_RAY_ORIGIN_KHR)),
-        "air.direction" => Ok(StageInputKind::BuiltIn(BI_OBJECT_RAY_DIRECTION_KHR)),
-        "air.world_space_origin" => Ok(StageInputKind::BuiltIn(BI_WORLD_RAY_ORIGIN_KHR)),
-        "air.world_space_direction" => Ok(StageInputKind::BuiltIn(BI_WORLD_RAY_DIRECTION_KHR)),
-        "air.min_distance" => Ok(StageInputKind::BuiltIn(BI_RAY_TMIN_KHR)),
-        "air.max_distance" | "air.distance" => Ok(StageInputKind::BuiltIn(BI_RAY_TMAX_KHR)),
-        "air.primitive_id" => Ok(StageInputKind::BuiltIn(BI_PRIMITIVE_ID)),
-        "air.geometry_id" => Ok(StageInputKind::BuiltIn(BI_RAY_GEOMETRY_INDEX_KHR)),
-        "air.instance_id" => Ok(StageInputKind::BuiltIn(BI_INSTANCE_ID)),
-        "air.user_instance_id" => Ok(StageInputKind::BuiltIn(BI_INSTANCE_CUSTOM_INDEX_KHR)),
-        "air.barycentric_coord" if stage_kind == RT_STAGE_ANY_HIT => Ok(StageInputKind::HitAttribute),
-        "air.front_facing" if stage_kind == RT_STAGE_ANY_HIT => Ok(StageInputKind::FrontFacingHitKind),
-        "air.instance_count" => Ok(StageInputKind::MultiLevelCountAmdx),
+        "air.origin" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_OBJECT_RAY_ORIGIN_KHR),
+            ty: param_ty,
+        }),
+        "air.direction" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_OBJECT_RAY_DIRECTION_KHR),
+            ty: param_ty,
+        }),
+        "air.world_space_origin" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_WORLD_RAY_ORIGIN_KHR),
+            ty: param_ty,
+        }),
+        "air.world_space_direction" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_WORLD_RAY_DIRECTION_KHR),
+            ty: param_ty,
+        }),
+        "air.min_distance" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_RAY_TMIN_KHR),
+            ty: param_ty,
+        }),
+        "air.max_distance" | "air.distance" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_RAY_TMAX_KHR),
+            ty: param_ty,
+        }),
+        "air.primitive_id" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_PRIMITIVE_ID),
+            ty: param_ty,
+        }),
+        "air.geometry_id" => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::BuiltIn(BI_RAY_GEOMETRY_INDEX_KHR),
+            ty: param_ty,
+        }),
+        "air.barycentric_coord" if stage_kind == RT_STAGE_ANY_HIT => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::HitAttribute,
+            ty: param_ty,
+        }),
+        "air.front_facing" if stage_kind == RT_STAGE_ANY_HIT => Ok(StageParamPlan::Direct {
+            kind: StageInputKind::FrontFacingHitKind,
+            ty: param_ty,
+        }),
+        "air.instance_count" => match parts.types.get(param_ty) {
+            Some(Type::Int(32)) => Ok(StageParamPlan::Direct {
+                kind: StageInputKind::MultiLevelCountAmdx,
+                ty: param_ty,
+            }),
+            Some(Type::Int(8)) | Some(Type::Int(16)) => Ok(StageParamPlan::TruncFromI32 {
+                kind: StageInputKind::MultiLevelCountAmdx,
+                target_ty: param_ty,
+            }),
+            _ => Err("RT stage 'air.instance_count' requires i8/i16/i32 parameter".into()),
+        },
+        "air.instance_id" | "air.user_instance_id" => {
+            let is_user = role_key == "air.user_instance_id";
+            let single_bi = if is_user {
+                BI_INSTANCE_CUSTOM_INDEX_KHR
+            } else {
+                BI_INSTANCE_ID
+            };
+            let level_kind = |k: u32| {
+                if is_user {
+                    StageInputKind::MultiLevelCustomIndexAmdx(k)
+                } else {
+                    StageInputKind::MultiLevelInstanceIdAmdx(k)
+                }
+            };
+            match parts.types.get(param_ty) {
+                Some(Type::Int(32)) => Ok(StageParamPlan::Direct {
+                    kind: StageInputKind::BuiltIn(single_bi),
+                    ty: param_ty,
+                }),
+                Some(Type::Array { elem, len })
+                    if matches!(parts.types.get(*elem), Some(Type::Int(32)))
+                        && *len >= 1
+                        && (*len as usize) <= MAX_RT_STAGE_MLAS_LEVELS =>
+                {
+                    let kinds = (0..(*len as u32)).map(level_kind).collect();
+                    Ok(StageParamPlan::ArrayI32 {
+                        arr_ty: param_ty,
+                        kinds,
+                    })
+                }
+                Some(Type::Ptr { .. }) => {
+                    let kinds = (0..DEFAULT_PTR_MLAS_LEVELS as u32).map(level_kind).collect();
+                    Ok(StageParamPlan::PtrI32Array {
+                        elem_ty: param_ty,
+                        kinds,
+                    })
+                }
+                _ => Err(format!(
+                    "RT stage '{role_key}' requires i32, [N x i32], or pointer parameter"
+                )),
+            }
+        }
+        "air.instance_id_at_level" | "air.user_instance_id_at_level" => {
+            if !matches!(parts.types.get(param_ty), Some(Type::Int(32))) {
+                return Err(format!("RT stage '{role_key}' requires i32 parameter"));
+            }
+            let lvl = check_level(opt_level.unwrap_or(0))?;
+            let kind = if role_key == "air.user_instance_id_at_level" {
+                StageInputKind::MultiLevelCustomIndexAmdx(lvl)
+            } else {
+                StageInputKind::MultiLevelInstanceIdAmdx(lvl)
+            };
+            Ok(StageParamPlan::Direct { kind, ty: param_ty })
+        }
+        "air.object_to_world_transform" | "air.world_to_object_transform" => {
+            let is_w2o = role_key == "air.world_to_object_transform";
+            if is_transform_4x3(parts, param_ty) {
+                let bi = if is_w2o {
+                    BI_WORLD_TO_OBJECT_KHR
+                } else {
+                    BI_OBJECT_TO_WORLD_KHR
+                };
+                return Ok(StageParamPlan::Transform4x3 {
+                    mat_ty: param_ty,
+                    kinds: make_mat_cols(bi),
+                });
+            }
+            if let Some(Type::Array { elem, len }) = parts.types.get(param_ty) {
+                if is_transform_4x3(parts, *elem)
+                    && *len >= 1
+                    && (*len as usize) <= MAX_RT_STAGE_MLAS_LEVELS
+                {
+                    let levels = (0..(*len as u32))
+                        .map(|k| make_mlas_mat_cols(is_w2o, k))
+                        .collect();
+                    return Ok(StageParamPlan::ArrayTransform4x3 {
+                        arr_ty: param_ty,
+                        mat_ty: *elem,
+                        levels,
+                    });
+                }
+            }
+            Err(format!(
+                "RT stage '{role_key}' requires 4x3 float transform or [N x 4x3] array"
+            ))
+        }
+        "air.object_to_world_transform_at_level" | "air.world_to_object_transform_at_level" => {
+            if !is_transform_4x3(parts, param_ty) {
+                return Err(format!(
+                    "RT stage '{role_key}' requires 4x3 float transform parameter"
+                ));
+            }
+            let lvl = check_level(opt_level.unwrap_or(0))?;
+            let is_w2o = role_key == "air.world_to_object_transform_at_level";
+            Ok(StageParamPlan::Transform4x3 {
+                mat_ty: param_ty,
+                kinds: make_mlas_mat_cols(is_w2o, lvl),
+            })
+        }
         other => Err(format!(
             "RT stage kind {stage_kind} does not support AIR parameter role '{other}'"
         )),
@@ -1249,10 +1606,10 @@ fn map_air_role_to_input(role_key: &str, stage_kind: u32) -> Result<StageInputKi
 fn decode_intersection_md(
     parts: &metal2vulkan_air::ir::ModuleParts,
     target_fid: FuncId,
-    param_count: usize,
+    param_tys: &[TypeId],
     stage_kind: u32,
-) -> Result<(Vec<StageInputKind>, Option<usize>, Option<usize>), String> {
-    let mut param_roles: Vec<Option<StageInputKind>> = vec![None; param_count];
+) -> Result<(Vec<StageParamPlan>, Option<usize>, Option<usize>), String> {
+    let mut param_plans: Vec<Option<StageParamPlan>> = vec![None; param_tys.len()];
     let mut accept_idx = None;
     let mut dist_idx = None;
 
@@ -1307,9 +1664,17 @@ fn decode_intersection_md(
                             else {
                                 continue;
                             };
-                            if pidx < param_roles.len() {
-                                param_roles[pidx] =
-                                    Some(map_air_role_to_input(role_s, stage_kind)?);
+                            let opt_level = item_ops
+                                .get(2)
+                                .and_then(|o| o.and_then(|id| md_int(parts, id)));
+                            if pidx < param_plans.len() {
+                                param_plans[pidx] = Some(map_air_role_to_param_plan(
+                                    parts,
+                                    role_s,
+                                    opt_level,
+                                    param_tys[pidx],
+                                    stage_kind,
+                                )?);
                             }
                         }
                     }
@@ -1319,12 +1684,12 @@ fn decode_intersection_md(
         }
     }
 
-    let mut out = Vec::with_capacity(param_count);
-    for (i, r) in param_roles.into_iter().enumerate() {
-        let role = r.ok_or_else(|| {
+    let mut out = Vec::with_capacity(param_tys.len());
+    for (i, r) in param_plans.into_iter().enumerate() {
+        let plan = r.ok_or_else(|| {
             format!("RT stage parameter {i} lacks !air.intersection role metadata")
         })?;
-        out.push(role);
+        out.push(plan);
     }
     Ok((out, accept_idx, dist_idx))
 }
@@ -1350,6 +1715,7 @@ pub fn lower_rt_stage(
     symbol: &str,
     stage_kind: u32,
     device: &Device,
+    allow_mlas: bool,
     budget: &Budget,
 ) -> Result<Vec<u8>, String> {
     if !matches!(
@@ -1391,8 +1757,8 @@ pub fn lower_rt_stage(
         _ => return Err(format!("symbol '{symbol}' has non-function type")),
     };
 
-    // Determine parameter roles and synthetic Fragment wrapper return type.
-    let (input_kinds, wrapper_ret_ty, wrapper_mode) = match stage_kind {
+    // Determine parameter plans and synthetic Fragment wrapper return type.
+    let (param_plans, wrapper_ret_ty, wrapper_mode) = match stage_kind {
         RT_STAGE_CALLABLE => {
             if param_tys.len() != 1 || param_tys[0] != ret_ty {
                 return Err("Callable stage requires unary T -> T signature".into());
@@ -1411,11 +1777,18 @@ pub fn lower_rt_stage(
             if !valid_ty {
                 return Err("Callable stage supports 32-bit scalar/vector T -> T".into());
             }
-            (vec![StageInputKind::IncomingCallable], ret_ty, 2u32)
+            (
+                vec![StageParamPlan::Direct {
+                    kind: StageInputKind::IncomingCallable,
+                    ty: ret_ty,
+                }],
+                ret_ty,
+                2u32,
+            )
         }
         RT_STAGE_ANY_HIT => {
-            let (roles, accept_idx, _) =
-                decode_intersection_md(&tables.parts, target_fid, param_tys.len(), stage_kind)?;
+            let (plans, accept_idx, _) =
+                decode_intersection_md(&tables.parts, target_fid, &param_tys, stage_kind)?;
             let i32_ty = tables
                 .parts
                 .types
@@ -1438,11 +1811,11 @@ pub fn lower_rt_stage(
                 }
                 _ => return Err("Unsupported AnyHit return type".into()),
             };
-            (roles, i32_ty, mode)
+            (plans, i32_ty, mode)
         }
         RT_STAGE_INTERSECTION => {
-            let (roles, accept_idx, dist_idx) =
-                decode_intersection_md(&tables.parts, target_fid, param_tys.len(), stage_kind)?;
+            let (plans, accept_idx, dist_idx) =
+                decode_intersection_md(&tables.parts, target_fid, &param_tys, stage_kind)?;
             let (ai, di) = match tables.parts.types.get(ret_ty) {
                 Some(Type::Struct { fields, .. }) => {
                     let ai = accept_idx
@@ -1484,30 +1857,11 @@ pub fn lower_rt_stage(
                     &mut meter,
                 )
                 .map_err(|e| e.to_string())?;
-            (roles, vec2_ty, 1000u32 + (ai as u32) * 16 + (di as u32))
+            (plans, vec2_ty, 1000u32 + (ai as u32) * 16 + (di as u32))
         }
         _ => unreachable!(),
     };
 
-    // Append synthetic Fragment wrapper function `__garnet_rt_stage_entry` calling `target_fid`.
-    let wrap_name_str = "__garnet_rt_stage_entry";
-    let wrap_sym = tables
-        .parts
-        .symbols
-        .intern(wrap_name_str.as_bytes(), &mut meter)
-        .map_err(|e| e.to_string())?;
-    let wrap_fn_ty = tables
-        .parts
-        .types
-        .intern(
-            Type::Function {
-                ret: wrapper_ret_ty,
-                params: param_tys.clone().into_boxed_slice(),
-                vararg: false,
-            },
-            &mut meter,
-        )
-        .map_err(|e| e.to_string())?;
     let void_ty = tables
         .parts
         .types
@@ -1528,11 +1882,306 @@ pub fn lower_rt_stage(
         .types
         .intern(Type::Float, &mut meter)
         .map_err(|e| e.to_string())?;
+    let vec3_f32_ty = tables
+        .parts
+        .types
+        .intern(
+            Type::Vector {
+                elem: f32_ty,
+                len: 3,
+            },
+            &mut meter,
+        )
+        .map_err(|e| e.to_string())?;
 
+    // Expand parameter plans into flat scalar/vec3 FragmentInput parameters for the wrapper.
+    let mut wrap_param_tys: Vec<TypeId> = Vec::new();
+    let mut input_kinds: Vec<StageInputKind> = Vec::new();
     let mut insts: Arena<InstId, Inst> = Arena::new();
-    let call_args: Vec<Value> = (0..param_tys.len() as u32)
-        .map(|i| Value::Arg(ArgIdx::new(i)))
-        .collect();
+    let mut call_args: Vec<Value> = Vec::with_capacity(param_plans.len());
+
+    let mut push_wrap_input = |ty: TypeId, kind: StageInputKind| -> Value {
+        let idx = wrap_param_tys.len() as u32;
+        wrap_param_tys.push(ty);
+        input_kinds.push(kind);
+        Value::Arg(ArgIdx::new(idx))
+    };
+
+    for plan in &param_plans {
+        match plan {
+            StageParamPlan::Direct { kind, ty } => {
+                call_args.push(push_wrap_input(*ty, *kind));
+            }
+            StageParamPlan::TruncFromI32 { kind, target_ty } => {
+                let raw = push_wrap_input(i32_ty, *kind);
+                let trunc_id = insts
+                    .push(
+                        Inst {
+                            ty: *target_ty,
+                            kind: InstKind::Cast {
+                                op: CastOp::Trunc,
+                                v: raw,
+                            },
+                        },
+                        &mut meter,
+                    )
+                    .map_err(|e| e.to_string())?;
+                call_args.push(Value::Inst(trunc_id));
+            }
+            StageParamPlan::ArrayI32 { arr_ty, kinds } => {
+                let mut agg = Value::Const(
+                    tables
+                        .parts
+                        .consts
+                        .intern(
+                            Constant {
+                                ty: *arr_ty,
+                                value: Const::Poison,
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?,
+                );
+                for (i, &kind) in kinds.iter().enumerate() {
+                    let v = push_wrap_input(i32_ty, kind);
+                    let id = insts
+                        .push(
+                            Inst {
+                                ty: *arr_ty,
+                                kind: InstKind::InsertValue {
+                                    agg,
+                                    val: v,
+                                    indices: Box::new([i as u32]),
+                                },
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    agg = Value::Inst(id);
+                }
+                call_args.push(agg);
+            }
+            StageParamPlan::PtrI32Array { elem_ty, kinds } => {
+                let arr_ty = tables
+                    .parts
+                    .types
+                    .intern(
+                        Type::Array {
+                            elem: i32_ty,
+                            len: kinds.len() as u64,
+                        },
+                        &mut meter,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let c_one = tables
+                    .parts
+                    .consts
+                    .intern(
+                        Constant {
+                            ty: i32_ty,
+                            value: Const::Int(1),
+                        },
+                        &mut meter,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let alloca_id = insts
+                    .push(
+                        Inst {
+                            ty: *elem_ty,
+                            kind: InstKind::Alloca {
+                                ty: arr_ty,
+                                count: Value::Const(c_one),
+                                align: None,
+                            },
+                        },
+                        &mut meter,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let c_zero = tables
+                    .parts
+                    .consts
+                    .intern(
+                        Constant {
+                            ty: i32_ty,
+                            value: Const::Int(0),
+                        },
+                        &mut meter,
+                    )
+                    .map_err(|e| e.to_string())?;
+                for (i, &kind) in kinds.iter().enumerate() {
+                    let v = push_wrap_input(i32_ty, kind);
+                    let c_idx = tables
+                        .parts
+                        .consts
+                        .intern(
+                            Constant {
+                                ty: i32_ty,
+                                value: Const::Int(i as u64),
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let gep_id = insts
+                        .push(
+                            Inst {
+                                ty: *elem_ty,
+                                kind: InstKind::Gep {
+                                    src_ty: arr_ty,
+                                    base: Value::Inst(alloca_id),
+                                    indices: Box::new([Value::Const(c_zero), Value::Const(c_idx)]),
+                                    inbounds: true,
+                                },
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    insts
+                        .push(
+                            Inst {
+                                ty: void_ty,
+                                kind: InstKind::Store {
+                                    val: v,
+                                    ptr: Value::Inst(gep_id),
+                                    align: None,
+                                    volatile: false,
+                                    atomic: None,
+                                },
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                call_args.push(Value::Inst(alloca_id));
+            }
+            StageParamPlan::Transform4x3 { mat_ty, kinds } => {
+                let mut agg = Value::Const(
+                    tables
+                        .parts
+                        .consts
+                        .intern(
+                            Constant {
+                                ty: *mat_ty,
+                                value: Const::Poison,
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?,
+                );
+                for (c, &kind) in kinds.iter().enumerate() {
+                    let v = push_wrap_input(vec3_f32_ty, kind);
+                    let id = insts
+                        .push(
+                            Inst {
+                                ty: *mat_ty,
+                                kind: InstKind::InsertValue {
+                                    agg,
+                                    val: v,
+                                    indices: Box::new([c as u32]),
+                                },
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    agg = Value::Inst(id);
+                }
+                call_args.push(agg);
+            }
+            StageParamPlan::ArrayTransform4x3 {
+                arr_ty,
+                mat_ty,
+                levels,
+            } => {
+                let mut arr_agg = Value::Const(
+                    tables
+                        .parts
+                        .consts
+                        .intern(
+                            Constant {
+                                ty: *arr_ty,
+                                value: Const::Poison,
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?,
+                );
+                for (k, cols) in levels.iter().enumerate() {
+                    let mut mat_agg = Value::Const(
+                        tables
+                            .parts
+                            .consts
+                            .intern(
+                                Constant {
+                                    ty: *mat_ty,
+                                    value: Const::Poison,
+                                },
+                                &mut meter,
+                            )
+                            .map_err(|e| e.to_string())?,
+                    );
+                    for (c, &kind) in cols.iter().enumerate() {
+                        let v = push_wrap_input(vec3_f32_ty, kind);
+                        let id = insts
+                            .push(
+                                Inst {
+                                    ty: *mat_ty,
+                                    kind: InstKind::InsertValue {
+                                        agg: mat_agg,
+                                        val: v,
+                                        indices: Box::new([c as u32]),
+                                    },
+                                },
+                                &mut meter,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        mat_agg = Value::Inst(id);
+                    }
+                    let id = insts
+                        .push(
+                            Inst {
+                                ty: *arr_ty,
+                                kind: InstKind::InsertValue {
+                                    agg: arr_agg,
+                                    val: mat_agg,
+                                    indices: Box::new([k as u32]),
+                                },
+                            },
+                            &mut meter,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    arr_agg = Value::Inst(id);
+                }
+                call_args.push(arr_agg);
+            }
+        }
+    }
+
+    if input_kinds.iter().any(|k| k.is_mlas()) && !allow_mlas {
+        return Err(
+            "RT stage uses multi-level RT-MLAS attributes without FEAT_MULTI_LEVEL_RT enabled"
+                .into(),
+        );
+    }
+
+    // Append synthetic Fragment wrapper function `__garnet_rt_stage_entry` calling `target_fid`.
+    let wrap_name_str = "__garnet_rt_stage_entry";
+    let wrap_sym = tables
+        .parts
+        .symbols
+        .intern(wrap_name_str.as_bytes(), &mut meter)
+        .map_err(|e| e.to_string())?;
+    let wrap_fn_ty = tables
+        .parts
+        .types
+        .intern(
+            Type::Function {
+                ret: wrapper_ret_ty,
+                params: wrap_param_tys.clone().into_boxed_slice(),
+                vararg: false,
+            },
+            &mut meter,
+        )
+        .map_err(|e| e.to_string())?;
+
     let call_id = insts
         .push(
             Inst {
@@ -1739,7 +2388,7 @@ pub fn lower_rt_stage(
             &mut meter,
         )
         .map_err(|e| e.to_string())?;
-    let wrap_params: Vec<Param> = (0..param_tys.len())
+    let wrap_params: Vec<Param> = (0..wrap_param_tys.len())
         .map(|_| Param {
             attrs: ParamAttrs::default(),
             name: None,
@@ -1778,10 +2427,10 @@ pub fn lower_rt_stage(
     let pointees = PointeeTable::build(&tables, &mut meter).map_err(|e| e.to_string())?;
     let module = Module::new(tables.parts, &mut meter).map_err(|e| e.to_string())?;
 
-    let mut params_abi = Vec::with_capacity(param_tys.len());
+    let mut params_abi = Vec::with_capacity(wrap_param_tys.len());
     let mut key_to_kind: HashMap<Vec<u8>, StageInputKind> = HashMap::new();
     for (idx, &kind) in input_kinds.iter().enumerate() {
-        let key_bytes = format!("garnet_rt_in_{idx:02}").into_bytes();
+        let key_bytes = format!("garnet_rt_in_{idx:03}").into_bytes();
         key_to_kind.insert(key_bytes.clone(), kind);
         params_abi.push(ParamBinding {
             param: idx as u32,
@@ -1909,7 +2558,13 @@ fn retarget_rt_stage_spirv(
     let mut callable_in_var: Option<u32> = None;
     let mut front_facing_vars: HashSet<u32> = HashSet::new();
     let mut stripped_vars: HashSet<u32> = HashSet::new();
+    let mut removed_vars: HashSet<u32> = HashSet::new();
+    let mut inline_var_kind: HashMap<u32, StageInputKind> = HashMap::new();
     let mut new_builtins: Vec<(u32, u32)> = Vec::new();
+    let mut need_o2w_builtin = false;
+    let mut need_w2o_builtin = false;
+    let mut need_mat4x3 = false;
+    let mut amdx_levels_needed: Vec<u32> = Vec::new();
     let mut uses_mlas = false;
 
     let var_ids: Vec<u32> = var_sc.keys().copied().collect();
@@ -1942,6 +2597,31 @@ fn retarget_rt_stage_spirv(
             }
             StageInputKind::MultiLevelCountAmdx => {
                 new_builtins.push((vid, BI_HIT_INSTANCE_LEVEL_AMDX));
+                uses_mlas = true;
+            }
+            StageInputKind::MatrixColBuiltIn { builtin, .. } => {
+                removed_vars.insert(vid);
+                inline_var_kind.insert(vid, kind);
+                need_mat4x3 = true;
+                if builtin == BI_OBJECT_TO_WORLD_KHR {
+                    need_o2w_builtin = true;
+                } else {
+                    need_w2o_builtin = true;
+                }
+            }
+            StageInputKind::MultiLevelCustomIndexAmdx(level)
+            | StageInputKind::MultiLevelInstanceIdAmdx(level) => {
+                removed_vars.insert(vid);
+                inline_var_kind.insert(vid, kind);
+                amdx_levels_needed.push(level);
+                uses_mlas = true;
+            }
+            StageInputKind::MultiLevelObjectToWorldColAmdx { level, .. }
+            | StageInputKind::MultiLevelWorldToObjectColAmdx { level, .. } => {
+                removed_vars.insert(vid);
+                inline_var_kind.insert(vid, kind);
+                need_mat4x3 = true;
+                amdx_levels_needed.push(level);
                 uses_mlas = true;
             }
             StageInputKind::HitAttribute => {
@@ -1987,22 +2667,46 @@ fn retarget_rt_stage_spirv(
         }
     }
 
+    let o2w_builtin_var = if need_o2w_builtin {
+        let id = m.fresh_id();
+        new_builtins.push((id, BI_OBJECT_TO_WORLD_KHR));
+        Some(id)
+    } else {
+        None
+    };
+    let w2o_builtin_var = if need_w2o_builtin {
+        let id = m.fresh_id();
+        new_builtins.push((id, BI_WORLD_TO_OBJECT_KHR));
+        Some(id)
+    } else {
+        None
+    };
+
     let out_var_id = out_var.ok_or("RT stage wrapper missing Location 0 output variable")?;
 
-    // Strip output variable, Location/interpolation decorations, and Fragment execution modes.
+    // Strip output variable, dummy replaced input variables, Location/interpolation decorations,
+    // and Fragment execution modes.
     m.insts.retain(|i| {
         if i.op == OP_EXECUTION_MODE || i.op == OP_EXECUTION_MODE_ID {
             return false;
         }
-        if i.op == OP_VARIABLE && i.words.get(1) == Some(&out_var_id) {
+        if i.op == OP_VARIABLE
+            && i.words
+                .get(1)
+                .is_some_and(|id| *id == out_var_id || removed_vars.contains(id))
+        {
             return false;
         }
-        if i.op == OP_NAME && i.words.first() == Some(&out_var_id) {
+        if i.op == OP_NAME
+            && i.words
+                .first()
+                .is_some_and(|id| *id == out_var_id || removed_vars.contains(id))
+        {
             return false;
         }
         if i.op == OP_DECORATE && !i.words.is_empty() {
             let t = i.words[0];
-            if t == out_var_id {
+            if t == out_var_id || removed_vars.contains(&t) {
                 return false;
             }
             if stripped_vars.contains(&t)
@@ -2025,30 +2729,37 @@ fn retarget_rt_stage_spirv(
         true
     });
 
-    // Retarget OpEntryPoint to target RT execution model and "main", stripping out_var_id.
+    // Retarget OpEntryPoint to target RT execution model and "main", stripping out_var_id &
+    // removed dummy inputs, and adding synthesized composite transform BuiltIn variables.
     if let Some(ep) = m.insts.iter_mut().find(|i| i.op == OP_ENTRY_POINT) {
         if ep.words.first() != Some(&EM_FRAGMENT) {
             return Err("expected Fragment wrapper entry point".into());
         }
         let fn_id = ep.words[1];
         let (_, name_words) = decode_spv_str(&ep.words[2..]);
-        let iface: Vec<u32> = ep.words[2 + name_words..]
+        let mut iface: Vec<u32> = ep.words[2 + name_words..]
             .iter()
             .copied()
-            .filter(|&id| id != out_var_id)
+            .filter(|&id| id != out_var_id && !removed_vars.contains(&id))
             .collect();
+        if let Some(id) = o2w_builtin_var {
+            iface.push(id);
+        }
+        if let Some(id) = w2o_builtin_var {
+            iface.push(id);
+        }
         let mut new_words = vec![target_em, fn_id];
         new_words.extend(encode_spv_str("main"));
         new_words.extend(iface);
         ep.words = new_words;
     }
 
-    // Add RayTracingKHR (+ SPV_AMDX if multi-level HitInstanceLevelAMDX used) & new BuiltIn decorations.
+    // Add RayTracingKHR (+ SPV_AMDX ONLY if multi-level attributes are actually used) & BuiltIns.
     ensure_capability(&mut m, CAP_RAY_TRACING_KHR);
     ensure_extension(&mut m, "SPV_KHR_ray_tracing");
     if uses_mlas {
         ensure_capability(&mut m, CAP_RT_MLAS_AMDX);
-        ensure_extension(&mut m, "SPV_AMDX_multi_level_acceleration_structure");
+        ensure_extension(&mut m, SPV_EXT_MLAS_AMDX);
     }
     let dec_pos = find_section_insert(
         &m.insts,
@@ -2069,14 +2780,108 @@ fn retarget_rt_stage_spirv(
     let c254_u = ensure_const_u32(&mut m, u32_ty, 254);
     let c0_f = ensure_const_f32_zero(&mut m, f32_ty);
 
+    let mut level_consts: HashMap<u32, u32> = HashMap::new();
+    for lvl in amdx_levels_needed {
+        level_consts
+            .entry(lvl)
+            .or_insert_with(|| ensure_const_u32(&mut m, u32_ty, lvl));
+    }
+
+    let mat4x3_ty = if need_mat4x3 {
+        let vec3_ty = ensure_type_vec3_f32(&mut m, f32_ty);
+        Some(ensure_type_mat4x3_f32(&mut m, vec3_ty))
+    } else {
+        None
+    };
+    if let Some(mty) = mat4x3_ty {
+        if o2w_builtin_var.is_some() || w2o_builtin_var.is_some() {
+            let ptr_in_mat = ensure_type_ptr(&mut m, SC_INPUT, mty);
+            if let Some(id) = o2w_builtin_var {
+                let pos = first_function_idx(&m.insts);
+                m.insts
+                    .insert(pos, SpvInst::new(OP_VARIABLE, vec![ptr_in_mat, id, SC_INPUT]));
+            }
+            if let Some(id) = w2o_builtin_var {
+                let pos = first_function_idx(&m.insts);
+                m.insts
+                    .insert(pos, SpvInst::new(OP_VARIABLE, vec![ptr_in_mat, id, SC_INPUT]));
+            }
+        }
+    }
+
     // Rewrite function bodies:
-    // 1. AnyHit front_facing HitKindKHR loads: raw_hit_kind == 254 ? 1 : 0.
-    // 2. Stores to out_var_id -> OpIgnoreIntersectionKHR / OpReportIntersectionKHR / IncomingCallable store.
+    // 1. Replaced synthetic inputs -> ObjectToWorldKHR/WorldToObjectKHR or SPV_AMDX 5193..=5196.
+    // 2. AnyHit front_facing HitKindKHR loads: raw_hit_kind == 254 ? 1 : 0.
+    // 3. Stores to out_var_id -> OpIgnoreIntersectionKHR / OpReportIntersectionKHR / Callable store.
     let fn_start = first_function_idx(&m.insts);
     let body_insts = m.insts.split_off(fn_start);
     let mut rewritten = Vec::with_capacity(body_insts.len() + 32);
 
     for inst in body_insts {
+        if inst.op == OP_LOAD && inst.words.len() >= 3 {
+            if let Some(&kind) = inline_var_kind.get(&inst.words[2]) {
+                let res_ty = inst.words[0];
+                let res_id = inst.words[1];
+                match kind {
+                    StageInputKind::MatrixColBuiltIn { builtin, col } => {
+                        let mty = mat4x3_ty.ok_or("missing mat4x3 type for transform builtin")?;
+                        let mat_var = if builtin == BI_OBJECT_TO_WORLD_KHR {
+                            o2w_builtin_var
+                        } else {
+                            w2o_builtin_var
+                        }
+                        .ok_or("missing transform builtin variable")?;
+                        let mat_val = m.fresh_id();
+                        rewritten.push(SpvInst::new(OP_LOAD, vec![mty, mat_val, mat_var]));
+                        rewritten.push(SpvInst::new(
+                            OP_COMPOSITE_EXTRACT,
+                            vec![res_ty, res_id, mat_val, col],
+                        ));
+                    }
+                    StageInputKind::MultiLevelCustomIndexAmdx(level)
+                    | StageInputKind::MultiLevelInstanceIdAmdx(level) => {
+                        let op = if matches!(kind, StageInputKind::MultiLevelCustomIndexAmdx(_)) {
+                            OP_GET_CUSTOM_INDEX_AT_LEVEL_AMDX
+                        } else {
+                            OP_GET_INST_ID_AT_LEVEL_AMDX
+                        };
+                        let lvl_c = *level_consts
+                            .get(&level)
+                            .ok_or("missing cached level constant for AMDX query")?;
+                        if res_ty == u32_ty {
+                            rewritten.push(SpvInst::new(op, vec![u32_ty, res_id, lvl_c]));
+                        } else {
+                            let tmp = m.fresh_id();
+                            rewritten.push(SpvInst::new(op, vec![u32_ty, tmp, lvl_c]));
+                            rewritten.push(SpvInst::new(OP_BITCAST, vec![res_ty, res_id, tmp]));
+                        }
+                    }
+                    StageInputKind::MultiLevelObjectToWorldColAmdx { level, col }
+                    | StageInputKind::MultiLevelWorldToObjectColAmdx { level, col } => {
+                        let op = if matches!(
+                            kind,
+                            StageInputKind::MultiLevelWorldToObjectColAmdx { .. }
+                        ) {
+                            OP_GET_WORLD_TO_OBJ_AT_LEVEL_AMDX
+                        } else {
+                            OP_GET_OBJ_TO_WORLD_AT_LEVEL_AMDX
+                        };
+                        let mty = mat4x3_ty.ok_or("missing mat4x3 type for AMDX transform")?;
+                        let lvl_c = *level_consts
+                            .get(&level)
+                            .ok_or("missing cached level constant for AMDX transform")?;
+                        let mat_val = m.fresh_id();
+                        rewritten.push(SpvInst::new(op, vec![mty, mat_val, lvl_c]));
+                        rewritten.push(SpvInst::new(
+                            OP_COMPOSITE_EXTRACT,
+                            vec![res_ty, res_id, mat_val, col],
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+        }
         if inst.op == OP_LOAD
             && inst.words.len() >= 3
             && front_facing_vars.contains(&inst.words[2])
@@ -2154,6 +2959,13 @@ fn retarget_rt_stage_spirv(
                 _ => unreachable!(),
             }
             continue;
+        }
+        // Fail closed if a replaced dummy input variable is still referenced indirectly.
+        if !removed_vars.is_empty() && inst.words.iter().any(|w| removed_vars.contains(w)) {
+            return Err(format!(
+                "RT stage input variable remained referenced by SPIR-V op {}",
+                inst.op
+            ));
         }
         rewritten.push(inst);
     }

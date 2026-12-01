@@ -1335,3 +1335,438 @@ fn matmul2d_refuses_non_pure_fixtures_and_fingerprint_matches_meta() {
     garnetx_free(spv, spv_len);
     garnetx_free(meta, meta_len);
 }
+
+#[test]
+fn rt_pipeline_mlas_stages_and_raygen_isolation() {
+    let mut p_single = GarnetxV4DeviceProfile::default_radv();
+    p_single.feature_flags |= FEAT_RAY_QUERY | FEAT_ACCEL_STRUCT;
+    let mut p_mlas = p_single;
+    p_mlas.feature_flags |= FEAT_MULTI_LEVEL_RT;
+
+    fn run_spirv_val_v14(spv: &[u8]) {
+        for env in ["vulkan1.3", "vulkan1.4"] {
+            let mut child = Command::new("spirv-val")
+                .args([
+                    "--target-env",
+                    env,
+                    "--scalar-block-layout",
+                    "--uniform-buffer-standard-layout",
+                    "--allow-localsizeid",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spirv-val must be on PATH");
+            child.stdin.as_mut().unwrap().write_all(spv).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "spirv-val --target-env {env} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    /// Replace private `SPV_AMDX_multi_level_acceleration_structure` cap/ext/opcodes with
+    /// same-typed standard SPIR-V instructions so upstream `spirv-val` (vulkan1.3 + vulkan1.4)
+    /// validates the entire module's ID bounds, section ordering, SSA types, and EntryPoint!
+    fn validate_mlas_module_structure(spv: &[u8]) {
+        let words = parse_words(spv);
+        let bound = words[3];
+        let mut out_insts: Vec<(u16, Vec<u32>)> = Vec::new();
+        let mut at = 5usize;
+        while at < words.len() {
+            let wc = (words[at] >> 16) as usize;
+            let op = (words[at] & 0xffff) as u16;
+            let ops = &words[at + 1..at + wc];
+            at += wc;
+            if op == 17 && ops == [5191] {
+                continue;
+            }
+            if op == 10 {
+                let mut bytes = Vec::new();
+                'ext: for &w in ops {
+                    for sh in [0, 8, 16, 24] {
+                        let b = ((w >> sh) & 0xff) as u8;
+                        if b == 0 {
+                            break 'ext;
+                        }
+                        bytes.push(b);
+                    }
+                }
+                if bytes == b"SPV_AMDX_multi_level_acceleration_structure" {
+                    continue;
+                }
+            }
+            if op == 71 && ops.len() >= 3 && ops[1] == 11 && ops[2] == 5190 {
+                let mut patched = ops.to_vec();
+                patched[2] = 6; // InstanceId (u32 Input, same type/stage rules as HitInstanceLevelAMDX)
+                out_insts.push((op, patched));
+                continue;
+            }
+            if matches!(op, 5193..=5196) {
+                assert_eq!(ops.len(), 3, "AMDX op {op} must have 3 operands [ty, id, level]");
+                assert!(ops[0] < bound && ops[1] < bound && ops[2] < bound);
+                // Project to OpUndef of the exact same ResultType + ResultId so all downstream
+                // OpCompositeExtract / OpBitcast / arithmetic instructions are type-checked!
+                out_insts.push((1, vec![ops[0], ops[1]])); // OpUndef
+                continue;
+            }
+            out_insts.push((op, ops.to_vec()));
+        }
+        let mut projected = Vec::with_capacity(words.len());
+        projected.extend_from_slice(&words[..5]);
+        for (op, ops) in out_insts {
+            projected.push((((ops.len() + 1) as u32) << 16) | u32::from(op));
+            projected.extend_from_slice(&ops);
+        }
+        let bytes: Vec<u8> = projected.iter().flat_map(|w| w.to_le_bytes()).collect();
+        run_spirv_val_v14(&bytes);
+    }
+    fn parse_words(spv: &[u8]) -> Vec<u32> {
+        assert!(spv.len() >= 20 && spv.len() % 4 == 0);
+        assert_eq!(
+            u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]),
+            0x0723_0203
+        );
+        spv.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+    fn scan_spv(words: &[u32]) -> (Vec<u16>, Vec<u32>, Vec<u32>, Vec<String>) {
+        let mut ops = Vec::new();
+        let mut caps = Vec::new();
+        let mut builtins = Vec::new();
+        let mut exts = Vec::new();
+        let mut at = 5usize;
+        while at < words.len() {
+            let wc = (words[at] >> 16) as usize;
+            let op = (words[at] & 0xffff) as u16;
+            assert!(wc > 0 && at + wc <= words.len(), "malformed SPIR-V word count");
+            ops.push(op);
+            if op == 17 && wc == 2 {
+                caps.push(words[at + 1]);
+            } else if op == 71 && wc >= 4 && words[at + 2] == 11 {
+                builtins.push(words[at + 3]);
+            } else if op == 10 && wc >= 2 {
+                let mut bytes = Vec::new();
+                'outer: for &w in &words[at + 1..at + wc] {
+                    for shift in [0, 8, 16, 24] {
+                        let b = ((w >> shift) & 0xff) as u8;
+                        if b == 0 {
+                            break 'outer;
+                        }
+                        bytes.push(b);
+                    }
+                }
+                exts.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            at += wc;
+        }
+        (ops, caps, builtins, exts)
+    }
+
+    // 1. Single-level IntersectionKHR with composite ObjectToWorldKHR + WorldToObjectKHR:
+    //    must succeed WITHOUT FEAT_MULTI_LEVEL_RT, validate via spirv-val, and emit ZERO SPV_AMDX!
+    let single_xform_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define { i1, float } @xform_isect([4 x <3 x float>] %o2w, [4 x <3 x float>] %w2o, i32 %iid, i32 %uid) {
+entry:
+  %c3 = extractvalue [4 x <3 x float>] %o2w, 3
+  %w3 = extractvalue [4 x <3 x float>] %w2o, 3
+  %ox = extractelement <3 x float> %c3, i64 0
+  %wx = extractelement <3 x float> %w3, i64 0
+  %sum = fadd float %ox, %wx
+  %ok = icmp eq i32 %iid, %uid
+  %r0 = insertvalue { i1, float } poison, i1 %ok, 0
+  %r1 = insertvalue { i1, float } %r0, float %sum, 1
+  ret { i1, float } %r1
+}
+!air.intersection = !{!0}
+!0 = !{ptr @xform_isect, !1, !2}
+!1 = !{!3, !4}
+!3 = !{!"air.accept_intersection"}
+!4 = !{!"air.distance"}
+!2 = !{!5, !6, !7, !8}
+!5 = !{i32 0, !"air.object_to_world_transform"}
+!6 = !{i32 1, !"air.world_to_object_transform"}
+!7 = !{i32 2, !"air.instance_id"}
+!8 = !{i32 3, !"air.user_instance_id"}
+"#;
+    let single_xform_bc = assemble_ll_text(single_xform_ll);
+    let mut spv_ptr = ptr::null_mut();
+    let mut spv_len = 0usize;
+    let mut err = [0i8; 512];
+    let rc_s = garnetx_v4_lower_rt_stage(
+        single_xform_bc.as_ptr(),
+        single_xform_bc.len(),
+        b"xform_isect".as_ptr(),
+        11,
+        garnetxlate::rt_pipeline::RT_STAGE_INTERSECTION,
+        &p_single,
+        &mut spv_ptr,
+        &mut spv_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_s, GARNETX_RC_OK, "single-level xform_isect failed: {}", err_str(&err));
+    let single_spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+    run_spirv_val_v14(single_spv);
+    let (s_ops, s_caps, s_bis, s_exts) = scan_spv(&parse_words(single_spv));
+    assert!(s_bis.contains(&5330), "expected BuiltIn ObjectToWorldKHR (5330)");
+    assert!(s_bis.contains(&5331), "expected BuiltIn WorldToObjectKHR (5331)");
+    assert!(!s_caps.contains(&5191) && !s_caps.contains(&5192), "single-level must emit zero SPV_AMDX caps");
+    assert!(!s_exts.iter().any(|e| e.contains("AMDX")), "single-level must emit zero SPV_AMDX extensions");
+    assert!(!s_ops.iter().any(|&op| (5193..=5201).contains(&op)), "single-level must emit zero AMDX ops");
+    garnetx_free(spv_ptr, spv_len);
+
+    // 2. Multi-level IntersectionKHR using ALL 5 RT-MLAS features (5190, 5193, 5194, 5195, 5196):
+    //    must fail closed without FEAT_MULTI_LEVEL_RT and emit cap 5191 + 5190/5193..5196 with it!
+    let mlas_isect_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define { i1, float } @mlas_isect(i32 %lvl_cnt, [2 x i32] %iids, [2 x i32] %uids, [2 x [4 x <3 x float>]] %o2ws, [2 x [4 x <3 x float>]] %w2os) {
+entry:
+  %id1 = extractvalue [2 x i32] %iids, 1
+  %uid0 = extractvalue [2 x i32] %uids, 0
+  %o1 = extractvalue [2 x [4 x <3 x float>]] %o2ws, 1, 3
+  %w0 = extractvalue [2 x [4 x <3 x float>]] %w2os, 0, 3
+  %ox = extractelement <3 x float> %o1, i64 0
+  %wx = extractelement <3 x float> %w0, i64 0
+  %dist = fadd float %ox, %wx
+  %c_ok = icmp ugt i32 %lvl_cnt, 1
+  %id_ok = icmp ne i32 %id1, %uid0
+  %acc = and i1 %c_ok, %id_ok
+  %r0 = insertvalue { i1, float } poison, i1 %acc, 0
+  %r1 = insertvalue { i1, float } %r0, float %dist, 1
+  ret { i1, float } %r1
+}
+!air.intersection = !{!0}
+!0 = !{ptr @mlas_isect, !1, !2}
+!1 = !{!3, !4}
+!3 = !{!"air.accept_intersection"}
+!4 = !{!"air.distance"}
+!2 = !{!5, !6, !7, !8, !9}
+!5 = !{i32 0, !"air.instance_count"}
+!6 = !{i32 1, !"air.instance_id"}
+!7 = !{i32 2, !"air.user_instance_id"}
+!8 = !{i32 3, !"air.object_to_world_transform"}
+!9 = !{i32 4, !"air.world_to_object_transform"}
+"#;
+    let mlas_isect_bc = assemble_ll_text(mlas_isect_ll);
+    spv_ptr = ptr::null_mut();
+    spv_len = 0;
+    let rc_ref = garnetx_v4_lower_rt_stage(
+        mlas_isect_bc.as_ptr(),
+        mlas_isect_bc.len(),
+        b"mlas_isect".as_ptr(),
+        10,
+        garnetxlate::rt_pipeline::RT_STAGE_INTERSECTION,
+        &p_single,
+        &mut spv_ptr,
+        &mut spv_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_ref, GARNETX_RC_REFUSED, "MLAS stage must fail closed without FEAT_MULTI_LEVEL_RT");
+    assert!(spv_ptr.is_null());
+
+    let rc_m = garnetx_v4_lower_rt_stage(
+        mlas_isect_bc.as_ptr(),
+        mlas_isect_bc.len(),
+        b"mlas_isect".as_ptr(),
+        10,
+        garnetxlate::rt_pipeline::RT_STAGE_INTERSECTION,
+        &p_mlas,
+        &mut spv_ptr,
+        &mut spv_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_m, GARNETX_RC_OK, "MLAS mlas_isect failed: {}", err_str(&err));
+    let mlas_spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+    let (m_ops, m_caps, m_bis, m_exts) = scan_spv(&parse_words(mlas_spv));
+    assert!(m_caps.contains(&5191), "expected RayTracingMultiLevelAccelerationStructureAMDX (5191)");
+    assert!(!m_caps.contains(&5192), "hit stage must not emit RayQuery AMDX cap (5192)");
+    assert!(m_exts.iter().any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
+    assert!(m_bis.contains(&5190), "expected BuiltIn HitInstanceLevelAMDX (5190)");
+    assert!(m_ops.contains(&5193), "expected OpGetInstanceCustomIndexAtLevelAMDX (5193)");
+    assert!(m_ops.contains(&5194), "expected OpGetInstanceIdAtLevelAMDX (5194)");
+    assert!(m_ops.contains(&5195), "expected OpGetObjectToWorldAtLevelAMDX (5195)");
+    assert!(m_ops.contains(&5196), "expected OpGetWorldToObjectAtLevelAMDX (5196)");
+    assert!(!m_ops.iter().any(|&op| (5197..=5201).contains(&op)), "hit stage must not emit RayQuery AMDX ops");
+    validate_mlas_module_structure(mlas_spv);
+    garnetx_free(spv_ptr, spv_len);
+
+    // 2b. Multi-level AnyHitKHR with pointer-backed instance_ids + narrow i8 instance_count:
+    let mlas_ahit_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define i1 @mlas_anyhit(i8 %lvl_cnt, ptr %iids, ptr %uids) {
+entry:
+  %p1 = getelementptr inbounds i32, ptr %iids, i64 2
+  %id2 = load i32, ptr %p1, align 4
+  %u0 = load i32, ptr %uids, align 4
+  %c = icmp ugt i8 %lvl_cnt, 1
+  %m = icmp eq i32 %id2, %u0
+  %ok = and i1 %c, %m
+  ret i1 %ok
+}
+!air.intersection = !{!0}
+!0 = !{ptr @mlas_anyhit, !1, !2}
+!1 = !{!3}
+!3 = !{!"air.accept_intersection"}
+!2 = !{!4, !5, !6}
+!4 = !{i32 0, !"air.instance_count"}
+!5 = !{i32 1, !"air.instance_id"}
+!6 = !{i32 2, !"air.user_instance_id"}
+"#;
+    let mlas_ahit_bc = assemble_ll_text(mlas_ahit_ll);
+    spv_ptr = ptr::null_mut();
+    spv_len = 0;
+    let rc_ma = garnetx_v4_lower_rt_stage(
+        mlas_ahit_bc.as_ptr(),
+        mlas_ahit_bc.len(),
+        b"mlas_anyhit".as_ptr(),
+        11,
+        garnetxlate::rt_pipeline::RT_STAGE_ANY_HIT,
+        &p_mlas,
+        &mut spv_ptr,
+        &mut spv_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_ma, GARNETX_RC_OK, "MLAS mlas_anyhit failed: {}", err_str(&err));
+    let mlas_ahit_spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+    let (ma_ops, ma_caps, ma_bis, ma_exts) = scan_spv(&parse_words(mlas_ahit_spv));
+    assert!(ma_caps.contains(&5191) && !ma_caps.contains(&5192));
+    assert!(ma_exts.iter().any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
+    assert!(ma_bis.contains(&5190));
+    assert!(ma_ops.contains(&5193) && ma_ops.contains(&5194));
+    validate_mlas_module_structure(mlas_ahit_spv);
+    garnetx_free(spv_ptr, spv_len);
+
+    // 3. RayGen retargeting: single-level stays 100% free of SPV_AMDX (passes spirv-val);
+    //    multi-level RayQuery declaring cap 5192 + SPV_AMDX without committed 5197..5201
+    //    promotes 5192 -> 5191 and preserves SPV_AMDX_multi_level_acceleration_structure!
+    let tri_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+declare ptr addrspace(1) @air.get_null_intersection_function_table()
+declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @air.intersect.instancing.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1), i32, ptr addrspace(1), ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1)
+define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid) {
+  %t = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %r = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @air.intersect.instancing.triangle_data(<3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %scene, i32 255, ptr addrspace(1) %t, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 1, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ty = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } %r, 0
+  %z = zext i32 %tid to i64
+  %q = getelementptr i32, ptr addrspace(1) %out, i64 %z
+  store i32 %ty, ptr addrspace(1) %q, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @trace_tri, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.instance_acceleration_structure", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<>", !"air.arg_name", !"scene"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let tri_bc = assemble_ll_text(tri_ll);
+    let mut base_spv = ptr::null_mut();
+    let mut base_len = 0usize;
+    let mut meta_ptr = ptr::null_mut();
+    let mut meta_len = 0usize;
+    let opts = GarnetxV4CompileOptions::default();
+    let rc_t = garnetx_v4_translate_stage(
+        tri_bc.as_ptr(),
+        tri_bc.len(),
+        ptr::null(),
+        0,
+        ptr::null(),
+        0,
+        &p_mlas,
+        &opts,
+        &mut base_spv,
+        &mut base_len,
+        &mut meta_ptr,
+        &mut meta_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_t, GARNETX_RC_OK, "trace_tri translate failed: {}", err_str(&err));
+    let base_bytes = unsafe { slice::from_raw_parts(base_spv, base_len) };
+
+    // 3a. Single-level raygen must have ZERO SPV_AMDX caps/extensions and pass spirv-val.
+    let mut rg_ptr = ptr::null_mut();
+    let mut rg_len = 0usize;
+    let rc_rg_s = garnetx_v4_lower_rt_raygen(
+        base_bytes.as_ptr(),
+        base_bytes.len(),
+        0,
+        &mut rg_ptr,
+        &mut rg_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_rg_s, GARNETX_RC_OK, "single-level raygen failed: {}", err_str(&err));
+    let rg_single = unsafe { slice::from_raw_parts(rg_ptr, rg_len) };
+    run_spirv_val_v14(rg_single);
+    let (_, rgs_caps, _, rgs_exts) = scan_spv(&parse_words(rg_single));
+    assert!(!rgs_caps.contains(&5191) && !rgs_caps.contains(&5192));
+    assert!(!rgs_exts.iter().any(|e| e.contains("AMDX")));
+    garnetx_free(rg_ptr, rg_len);
+
+    // 3b. Inject OpCapability 5192 + OpExtension "SPV_AMDX_multi_level_acceleration_structure"
+    //     into the RayQuery SPIR-V and verify lower_rt_raygen promotes 5192 -> 5191 cleanly.
+    let words = parse_words(base_bytes);
+    let mut cap_end = 5usize;
+    while cap_end < words.len() && (words[cap_end] & 0xffff) == 17 {
+        cap_end += (words[cap_end] >> 16) as usize;
+    }
+    let ext_str = b"SPV_AMDX_multi_level_acceleration_structure\0";
+    let ext_nwords = ext_str.len().div_ceil(4);
+    let mut ext_inst = vec![(((ext_nwords + 1) as u32) << 16) | 10];
+    for chunk in ext_str.chunks(4) {
+        let mut w = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            w |= u32::from(b) << (i * 8);
+        }
+        ext_inst.push(w);
+    }
+    let mut patched = Vec::with_capacity(words.len() + 2 + ext_inst.len());
+    patched.extend_from_slice(&words[..cap_end]);
+    patched.push((2u32 << 16) | 17);
+    patched.push(5192);
+    patched.extend_from_slice(&ext_inst);
+    patched.extend_from_slice(&words[cap_end..]);
+    let patched_bytes: Vec<u8> = patched.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    rg_ptr = ptr::null_mut();
+    rg_len = 0;
+    let rc_rg_m = garnetx_v4_lower_rt_raygen(
+        patched_bytes.as_ptr(),
+        patched_bytes.len(),
+        0,
+        &mut rg_ptr,
+        &mut rg_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_rg_m, GARNETX_RC_OK, "MLAS raygen failed: {}", err_str(&err));
+    let rg_mlas = unsafe { slice::from_raw_parts(rg_ptr, rg_len) };
+    let (rgm_ops, rgm_caps, _, rgm_exts) = scan_spv(&parse_words(rg_mlas));
+    assert!(rgm_caps.contains(&5191), "expected promoted cap 5191 in RayGenerationKHR");
+    assert!(!rgm_caps.contains(&5192), "must remove RayQuery cap 5192");
+    assert!(rgm_exts.iter().any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
+    assert!(!rgm_ops.iter().any(|&op| (5193..=5201).contains(&op)));
+    validate_mlas_module_structure(rg_mlas);
+    garnetx_free(rg_ptr, rg_len);
+    garnetx_free(base_spv, base_len);
+    garnetx_free(meta_ptr, meta_len);
+}

@@ -1233,10 +1233,17 @@ pub extern "C" fn garnetx_v4_lower_rt_stage(
         let air_bytes = read_bytes(air, air_len, "air")?;
         let sym = read_opt_utf8(symbol, symbol_len, "symbol")?
             .ok_or_else(|| (GARNETX_RC_BAD_ARGS, "symbol is required".to_owned()))?;
-        let (device, _, _) = read_profile(profile)?;
+        let (device, _, prof) = read_profile(profile)?;
         let budget = Budget::with_deadline(Instant::now().checked_add(Duration::from_millis(20_000)));
-        let out = rt_pipeline::lower_rt_stage(air_bytes, sym, stage_kind, &device, &budget)
-            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+        let out = rt_pipeline::lower_rt_stage(
+            air_bytes,
+            sym,
+            stage_kind,
+            &device,
+            (prof.feature_flags & device_profile::FEAT_MULTI_LEVEL_RT) != 0,
+            &budget,
+        )
+        .map_err(|e| (GARNETX_RC_REFUSED, e))?;
         alloc_out_buffer(out, out_spv, out_spv_len);
         Ok(())
     })
