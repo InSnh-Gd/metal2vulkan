@@ -47,8 +47,10 @@ pub const FEAT_INT64_ATOMICS: u64 = 1 << 30;
 pub const FEAT_COOPERATIVE_MATRIX: u64 = 1 << 31;
 pub const FEAT_SHADER_BFLOAT16: u64 = 1 << 32;
 pub const FEAT_SHADER_FLOAT8: u64 = 1 << 33;
+pub const FEAT_FRAGMENT_SHADER_BARYCENTRIC: u64 = 1 << 34;
+pub const FEAT_SHADER_RESOURCE_RESIDENCY: u64 = 1 << 35;
 
-const KNOWN_FEATURE_MASK: u64 = (1 << 34) - 1;
+const KNOWN_FEATURE_MASK: u64 = (1 << 36) - 1;
 const FEAT_MATRIX_MASK: u64 =
     FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
 
@@ -394,6 +396,22 @@ pub fn build_device(
             VkFeature::VulkanMemoryModelDeviceScope,
         );
     }
+    if (f & FEAT_FRAGMENT_SHADER_BARYCENTRIC) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::FragmentShaderBarycentric,
+        );
+    }
+    if (f & FEAT_SHADER_RESOURCE_RESIDENCY) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderResourceResidency,
+        );
+    }
 
     desc.features = features;
     desc.extensions = extensions;
@@ -717,11 +735,13 @@ mod tests {
             FEAT_COOPERATIVE_MATRIX,
             FEAT_SHADER_BFLOAT16,
             FEAT_SHADER_FLOAT8,
+            FEAT_FRAGMENT_SHADER_BARYCENTRIC,
+            FEAT_SHADER_RESOURCE_RESIDENCY,
             FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8,
         ] {
             let mut p = base_p;
             p.feature_flags |= bit;
-            let (dev, ex) = build_device(&p).expect("matrix feature profile");
+            let (dev, ex) = build_device(&p).expect("feature profile");
             let fp = profile_fingerprint_bytes(&dev, ex);
             assert!(
                 !seen.contains(&fp),
@@ -730,9 +750,9 @@ mod tests {
             seen.push(fp);
         }
 
-        // Unknown feature bits above bit 33 remain rejected.
+        // Unknown feature bits above bit 35 remain rejected.
         let mut bad = base_p;
-        bad.feature_flags |= 1u64 << 34;
+        bad.feature_flags |= 1u64 << 36;
         assert!(bad.validate().is_err());
     }
 

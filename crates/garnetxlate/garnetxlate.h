@@ -56,9 +56,11 @@ extern "C" {
 #define GARNETX_V4_FEAT_STORAGE_16BIT            (1ull << 28)
 #define GARNETX_V4_FEAT_STORAGE_8BIT             (1ull << 29)
 #define GARNETX_V4_FEAT_INT64_ATOMICS            (1ull << 30)
-#define GARNETX_V4_FEAT_COOPERATIVE_MATRIX       (1ull << 31)
-#define GARNETX_V4_FEAT_SHADER_BFLOAT16          (1ull << 32)
-#define GARNETX_V4_FEAT_SHADER_FLOAT8            (1ull << 33)
+#define GARNETX_V4_FEAT_COOPERATIVE_MATRIX           (1ull << 31)
+#define GARNETX_V4_FEAT_SHADER_BFLOAT16              (1ull << 32)
+#define GARNETX_V4_FEAT_SHADER_FLOAT8                (1ull << 33)
+#define GARNETX_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC  (1ull << 34)
+#define GARNETX_V4_FEAT_SHADER_RESOURCE_RESIDENCY    (1ull << 35)
 
 /* GarnetxV4CompileOptions::flags bits */
 #define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)

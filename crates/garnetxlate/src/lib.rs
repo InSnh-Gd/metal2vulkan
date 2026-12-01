@@ -532,52 +532,50 @@ pub extern "C" fn garnetx_v4_translate_stage(
 
         let standalone_forced = (options.flags & GARNETX_V4_OPT_STANDALONE_STAGE) != 0;
         let wide_buffers = (options.flags & GARNETX_V4_OPT_WIDE_BUFFERS) != 0;
-        let rt_curves = (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0;
-        let rt_motion = (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0;
-        let rt_ift = (options.flags & GARNETX_V4_OPT_RT_IFT) != 0;
+        let rt_curves = (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0
+            && inspection.capabilities.uses_ray_query;
+        let rt_motion = (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0
+            && inspection.capabilities.uses_ray_query;
+        let rt_ift = (options.flags & GARNETX_V4_OPT_RT_IFT) != 0
+            && inspection.capabilities.uses_ray_query;
         let custom_inputs = wide_buffers || rt_curves || rt_motion || rt_ift;
         if stage == FunctionStage::Kernel && !standalone_forced {
             let mut desc = if !linked_slice.is_empty() {
-                let mut lf = LinkedFunctions::new();
-                let mut all_in_library = !custom_inputs;
-                for (i, lm) in linked_slice.iter().enumerate() {
-                    if !all_in_library {
-                        break;
-                    }
-                    let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
-                        .ok_or_else(|| {
-                            (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol"))
-                        })?;
-                    let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
-                    match Library::parse(lbytes).and_then(|llib| llib.function(sym)) {
-                        Ok(lfn) => lf.functions.push(LinkedFunction::new(lfn)),
-                        Err(_) => {
-                            all_in_library = false;
-                            break;
+                if !custom_inputs {
+                    if let Some((lf, dlibs)) = populate_linked_library(linked_slice)? {
+                        let mut fdesc = FunctionDescriptor::new(func);
+                        fdesc.linked = lf;
+                        fdesc.libraries = dlibs;
+                        ComputePipelineDescriptor::new(StageSource::Function(fdesc))
+                    } else {
+                        let constants = FunctionConstantValues::defaults();
+                        let mut entry_desc =
+                            EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
+                        let linked_bufs = expand_linked_sources(linked_slice)?;
+                        for (sym, lbytes) in &linked_bufs {
+                            entry_desc
+                                .linked
+                                .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
                         }
+                        let mut inputs = LoweringInputs::new();
+                        if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
+                            inputs.open_cl_mode = true;
+                        }
+                        let (compiled_res, _) =
+                            device.profile().compile_entry(&entry_desc, &inputs, &budget);
+                        let compiled =
+                            compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                        ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
                     }
-                }
-                if all_in_library {
-                    let mut fdesc = FunctionDescriptor::new(func);
-                    fdesc.linked = lf;
-                    ComputePipelineDescriptor::new(StageSource::Function(fdesc))
                 } else {
-                    // Bare AIR bitcode linked modules or explicit custom lowering inputs.
                     let constants = FunctionConstantValues::defaults();
-                    let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-                    let mut linked_bufs: Vec<(&str, &[u8])> = Vec::with_capacity(linked_slice.len());
-                    for (i, lm) in linked_slice.iter().enumerate() {
-                        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
-                            .ok_or_else(|| {
-                                (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol"))
-                            })?;
-                        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
-                        linked_bufs.push((sym, lbytes));
-                    }
-                    for &(sym, lbytes) in &linked_bufs {
+                    let mut entry_desc =
+                        EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
+                    let linked_bufs = expand_linked_sources(linked_slice)?;
+                    for (sym, lbytes) in &linked_bufs {
                         entry_desc
                             .linked
-                            .push(LinkedSource::new(sym, lbytes, &constants));
+                            .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
                     }
                     let mut inputs = LoweringInputs::new();
                     if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
@@ -597,7 +595,8 @@ pub extern "C" fn garnetx_v4_translate_stage(
                     }
                     let (compiled_res, _) =
                         device.profile().compile_entry(&entry_desc, &inputs, &budget);
-                    let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                    let compiled =
+                        compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
                     ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
                 }
             } else if custom_inputs {
@@ -648,17 +647,11 @@ pub extern "C" fn garnetx_v4_translate_stage(
         // Standalone single-stage compilation (vertex / fragment / forced-standalone kernel).
         let constants = FunctionConstantValues::defaults();
         let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-        let mut linked_bufs: Vec<(&str, &[u8])> = Vec::with_capacity(linked_slice.len());
-        for (i, lm) in linked_slice.iter().enumerate() {
-            let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
-                .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
-            let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
-            linked_bufs.push((sym, lbytes));
-        }
-        for &(sym, lbytes) in &linked_bufs {
+        let linked_bufs = expand_linked_sources(linked_slice)?;
+        for (sym, lbytes) in &linked_bufs {
             entry_desc
                 .linked
-                .push(LinkedSource::new(sym, lbytes, &constants));
+                .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
         }
         let mut inputs = LoweringInputs::new();
         if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
@@ -879,6 +872,96 @@ pub unsafe extern "C" fn garnetx_v4_translate_matmul2d(
     })
 }
 
+fn populate_linked_library(
+    linked_slice: &[GarnetxV4LinkedModule],
+) -> Result<Option<(LinkedFunctions, DynamicLibraries)>, (i32, String)> {
+    let mut lf = LinkedFunctions::new();
+    let mut dlibs = DynamicLibraries::new();
+    let mut seen_fns = std::collections::BTreeSet::new();
+    for (i, lm) in linked_slice.iter().enumerate() {
+        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
+            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
+        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
+        let Ok(llib) = Library::parse(lbytes) else {
+            return Ok(None);
+        };
+        if let Ok(lfn) = llib.function(sym) {
+            if seen_fns.insert(sym.to_owned()) {
+                lf.functions.push(LinkedFunction::new(lfn));
+            }
+            continue;
+        }
+        if let Some(stripped) = sym.strip_prefix("binfn:") {
+            if let Ok(lfn) = llib.function(stripped) {
+                if seen_fns.insert(stripped.to_owned()) {
+                    lf.functions.push(LinkedFunction::new(lfn));
+                }
+                continue;
+            }
+        }
+        let mut matched = false;
+        if let Ok(d) = DynamicLibrary::loaded(llib.clone()) {
+            dlibs.preloaded.push(d);
+            matched = true;
+        }
+        for (idx, info) in llib.functions().enumerate() {
+            if info.stage == FunctionStage::Visible {
+                if seen_fns.insert(info.name.to_owned()) {
+                    if let Ok(lfn) = llib.function_at(idx as u32) {
+                        lf.functions.push(LinkedFunction::new(lfn));
+                    }
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            return Ok(None);
+        }
+    }
+    Ok(Some((lf, dlibs)))
+}
+
+fn expand_linked_sources<'a>(
+    linked_slice: &'a [GarnetxV4LinkedModule],
+) -> Result<Vec<(String, &'a [u8])>, (i32, String)> {
+    let mut out = Vec::with_capacity(linked_slice.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, lm) in linked_slice.iter().enumerate() {
+        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
+            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
+        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
+        let mut added = false;
+        if let Ok(llib) = Library::parse(lbytes) {
+            if llib.function(sym).is_ok() {
+                if seen.insert(sym.to_owned()) {
+                    out.push((sym.to_owned(), lbytes));
+                }
+                added = true;
+            } else if let Some(stripped) = sym.strip_prefix("binfn:") {
+                if llib.function(stripped).is_ok() {
+                    if seen.insert(stripped.to_owned()) {
+                        out.push((stripped.to_owned(), lbytes));
+                    }
+                    added = true;
+                }
+            } else {
+                for info in llib.functions() {
+                    if info.stage == FunctionStage::Visible {
+                        if seen.insert(info.name.to_owned()) {
+                            out.push((info.name.to_owned(), lbytes));
+                        }
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added && seen.insert(sym.to_owned()) {
+            out.push((sym.to_owned(), lbytes));
+        }
+    }
+    Ok(out)
+}
+
 fn build_render_stage_source(
     air_bytes: &[u8],
     func: Function,
@@ -889,31 +972,7 @@ fn build_render_stage_source(
     if linked_slice.is_empty() {
         return Ok(StageSource::Function(FunctionDescriptor::new(func)));
     }
-    let mut lf = LinkedFunctions::new();
-    let mut dlibs = DynamicLibraries::new();
-    let mut all_in_library = true;
-    for (i, lm) in linked_slice.iter().enumerate() {
-        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
-            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
-        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
-        match Library::parse(lbytes) {
-            Ok(llib) => {
-                if let Ok(lfn) = llib.function(sym) {
-                    lf.functions.push(LinkedFunction::new(lfn));
-                } else if let Ok(d) = DynamicLibrary::loaded(llib) {
-                    dlibs.preloaded.push(d);
-                } else {
-                    all_in_library = false;
-                    break;
-                }
-            }
-            Err(_) => {
-                all_in_library = false;
-                break;
-            }
-        }
-    }
-    if all_in_library {
+    if let Some((lf, dlibs)) = populate_linked_library(linked_slice)? {
         let mut fdesc = FunctionDescriptor::new(func);
         fdesc.linked = lf;
         fdesc.libraries = dlibs;
@@ -922,17 +981,11 @@ fn build_render_stage_source(
     let func_name = func.info().name.to_owned();
     let constants = FunctionConstantValues::defaults();
     let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-    let mut linked_bufs: Vec<(&str, &[u8])> = Vec::with_capacity(linked_slice.len());
-    for (i, lm) in linked_slice.iter().enumerate() {
-        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
-            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
-        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
-        linked_bufs.push((sym, lbytes));
-    }
-    for &(sym, lbytes) in &linked_bufs {
+    let linked_bufs = expand_linked_sources(linked_slice)?;
+    for (sym, lbytes) in &linked_bufs {
         entry_desc
             .linked
-            .push(LinkedSource::new(sym, lbytes, &constants));
+            .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
     }
     let inputs = LoweringInputs::new();
     let (compiled_res, _) = device.profile().compile_entry(&entry_desc, &inputs, budget);
@@ -2189,5 +2242,157 @@ exit:
             garnetx_v4_bicubic_texels(PixelFormat::RGBA8UnormSRGB.as_raw(), identity),
             0
         );
+    }
+
+    #[test]
+    fn translate_f32_cmpxchg_weak_and_visible_dynlib_emit_valid_spirv() {
+        let cas_ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @k_f32_cas(ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %exp = alloca float, align 4
+  store float 1.0, ptr %exp, align 4
+  %old = call float @air.atomic.global.cmpxchg.weak.f32(ptr addrspace(1) %out, ptr %exp, float 2.0, i32 0, i32 0, i32 2, i1 true)
+  %ev = load float, ptr %exp, align 4
+  %sum = fadd float %old, %ev
+  %p1 = getelementptr inbounds float, ptr addrspace(1) %out, i64 1
+  store float %sum, ptr addrspace(1) %p1, align 4
+  ret void
+}
+
+declare float @air.atomic.global.cmpxchg.weak.f32(ptr addrspace(1), ptr, float, i32, i32, i32, i1)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k_f32_cas, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#;
+        let cas_bc = assemble_ir_to_bitcode(cas_ll);
+        let prof = GarnetxV4DeviceProfile::default_radv();
+        let mut spv_ptr: *mut u8 = ptr::null_mut();
+        let mut spv_len: usize = 0;
+        let mut meta_ptr: *mut u8 = ptr::null_mut();
+        let mut meta_len: usize = 0;
+        let mut err = [0 as c_char; 512];
+        let rc = garnetx_v4_translate_stage(
+            cas_bc.as_ptr(),
+            cas_bc.len(),
+            b"k_f32_cas".as_ptr(),
+            9,
+            ptr::null(),
+            0,
+            &prof,
+            ptr::null(),
+            &mut spv_ptr,
+            &mut spv_len,
+            &mut meta_ptr,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc,
+            GARNETX_RC_OK,
+            "f32 cmpxchg.weak failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()).to_string_lossy() }
+        );
+        let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+        check_spv_header_and_val(spv);
+        garnetx_free(spv_ptr, spv_len);
+        garnetx_free(meta_ptr, meta_len);
+
+        // Dynamic library bare AIR with installName symbol must register its [[visible]] exports.
+        let dyn_ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define i32 @dyn_helper(i32 %x) {
+entry:
+  %r = add i32 %x, 11
+  ret i32 %r
+}
+
+!air.visible = !{!0}
+!0 = !{ptr @dyn_helper, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.visible_output", !"air.arg_type_name", !"uint"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#;
+        let caller_ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+declare i32 @dyn_helper(i32)
+
+define void @k_caller(ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %r = call i32 @dyn_helper(i32 %gid)
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %gid
+  store i32 %r, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k_caller, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+!air.visible_function_references = !{!10}
+!10 = !{!"air.visible_function_reference", ptr @dyn_helper, !"dyn_helper"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#;
+        let dyn_bc = assemble_ir_to_bitcode(dyn_ll);
+        let caller_bc = assemble_ir_to_bitcode(caller_ll);
+        let install_name = b"@executable_path/libdyn_test.metallib";
+        let linked = [GarnetxV4LinkedModule {
+            symbol: install_name.as_ptr(),
+            symbol_len: install_name.len(),
+            air: dyn_bc.as_ptr(),
+            air_len: dyn_bc.len(),
+        }];
+        let mut spv2: *mut u8 = ptr::null_mut();
+        let mut spv2_len: usize = 0;
+        let mut meta2: *mut u8 = ptr::null_mut();
+        let mut meta2_len: usize = 0;
+        let rc2 = garnetx_v4_translate_stage(
+            caller_bc.as_ptr(),
+            caller_bc.len(),
+            b"k_caller".as_ptr(),
+            8,
+            linked.as_ptr(),
+            linked.len(),
+            &prof,
+            ptr::null(),
+            &mut spv2,
+            &mut spv2_len,
+            &mut meta2,
+            &mut meta2_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc2,
+            GARNETX_RC_OK,
+            "dynlib visible linking failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()).to_string_lossy() }
+        );
+        let spv2_slice = unsafe { slice::from_raw_parts(spv2, spv2_len) };
+        check_spv_header_and_val(spv2_slice);
+        garnetx_free(spv2, spv2_len);
+        garnetx_free(meta2, meta2_len);
     }
 }

@@ -17,8 +17,8 @@ use metal2vulkan_air::budget::{Budget, Meter};
 use metal2vulkan_air::container::{bitcode_stream, parse as parse_container, FunctionStage, Library};
 use metal2vulkan_air::intrinsics::{AirIntrinsic, LlvmIntrinsic, Tensor};
 use metal2vulkan_air::ir::{
-    AddrSpace, ArgIdx, BinOp, BlockId, Body, Call, Callee, CastOp, Const, FuncId, InstId,
-    InstKind, IntPredicate, Md, MdId, ModuleParts, Section, Type, Value,
+    AddrSpace, ArgIdx, BinOp, BlockId, Body, Call, Callee, CastOp, Const, ConstExpr, FuncId,
+    InstId, InstKind, IntPredicate, Md, MdId, ModuleParts, Section, Type, Value,
 };
 use metal2vulkan_air::tensor_ops::{
     DataType as AirDataType, DescriptorType, MatMul2dFn, OperandForm, OperandIndex, RunForm,
@@ -714,11 +714,20 @@ fn eval_affine(
 }
 
 fn read_desc_global(parts: &ModuleParts, v: Value) -> Option<RawDesc> {
-    let Value::Const(c) = v else {
+    let Value::Const(mut c) = v else {
         return None;
     };
-    let Const::GlobalAddr(g) = parts.consts.get(c)?.value else {
-        return None;
+    let g = loop {
+        match &parts.consts.get(c)?.value {
+            Const::GlobalAddr(g) => break *g,
+            Const::Expr(ConstExpr::Cast {
+                op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                ops,
+            }) => {
+                c = *ops.first()?;
+            }
+            _ => return None,
+        }
     };
     let global = parts.globals.get(g).filter(|g| g.constant)?;
     let init = parts.consts.get(global.init?)?;

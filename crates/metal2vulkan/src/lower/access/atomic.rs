@@ -1169,10 +1169,13 @@ pub fn emit(
     };
     let comparator = match &a.compare {
         Some(Compare::Expected(e)) => match local::emit_access(cx, fb, e, None)? {
-            Some(x) => Some(x),
+            Some(x) => Some(bits(fb, x)?),
             None => return Err(cx.fail("a compare-exchange without its comparator")),
         },
-        Some(Compare::Value(v)) => Some(cx.operand(fb, *v)?),
+        Some(Compare::Value(v)) => {
+            let x = cx.operand(fb, *v)?;
+            Some(bits(fb, x)?)
+        }
         None => None,
     };
     let model = barrier::memory_model(cx.plan);
@@ -1354,23 +1357,17 @@ pub fn emit(
     let Some(old) = result else {
         return Ok(());
     };
-    match (&a.compare, comparator) {
-        (Some(Compare::Expected(e)), _) => {
-            local::emit_access(cx, fb, e, Some(old))?;
-        }
-        (Some(Compare::Value(_)), Some(c)) => {
-            // LLVM `cmpxchg` yields `{old, old == comparator}` (the arith family's aggregate).
-            let equal = fb.binary(BinOp::IEqual, old, c)?;
-            let b = fb.module().ty(SType::Bool)?;
-            let pair = fb.module().ty(SType::Struct {
-                members: [word, b].into(),
-                layout: None,
-            })?;
-            let r = fb.composite_construct(pair, &[old, equal])?;
-            cx.define(vid, r);
-            return Ok(());
-        }
-        _ => {}
+    if let (Some(Compare::Value(_)), Some(c)) = (&a.compare, comparator) {
+        // LLVM `cmpxchg` yields `{old, old == comparator}` (the arith family's aggregate).
+        let equal = fb.binary(BinOp::IEqual, old, c)?;
+        let b = fb.module().ty(SType::Bool)?;
+        let pair = fb.module().ty(SType::Struct {
+            members: [word, b].into(),
+            layout: None,
+        })?;
+        let r = fb.composite_construct(pair, &[old, equal])?;
+        cx.define(vid, r);
+        return Ok(());
     }
     let r = if a.float {
         let f = f32_ty(fb)?;
@@ -1378,6 +1375,9 @@ pub fn emit(
     } else {
         old
     };
+    if let Some(Compare::Expected(e)) = &a.compare {
+        local::emit_access(cx, fb, e, Some(r))?;
+    }
     cx.define(vid, r);
     Ok(())
 }
