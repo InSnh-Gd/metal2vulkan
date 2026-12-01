@@ -1024,6 +1024,9 @@ pub enum PushField {
     /// it zero with the stage's other fields, so the test never holds. No placement lists it
     /// among its fields: it is the push-block member at `PushPlacement::tail_word`.
     TailWord,
+    /// Device address (`u64`, 0 when absent) of the Metal 3.1 RT sidecar metadata buffer for the
+    /// acceleration structure bound at `SlotRef` (curves `'RTCV'` / motion `'RTMG'` headers).
+    RtSidecarAddress(SlotRef),
 }
 
 /// A relocatable literal: which decoration operand the serializer reserved, and for what.

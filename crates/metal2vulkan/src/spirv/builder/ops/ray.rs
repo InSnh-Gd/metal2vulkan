@@ -9,7 +9,7 @@ use crate::spirv::builder::function::FunctionBuilder;
 use crate::spirv::builder::ops::err;
 use crate::spirv::error::{BResult, OperandRule};
 use crate::spirv::ids::{TypeId, Value};
-use crate::spirv::ir::{Inst, RayQueryInst, RayQueryValue, StorageClass, Type};
+use crate::spirv::ir::{Inst, RayQueryAtLevelValue, RayQueryInst, RayQueryValue, StorageClass, Type};
 
 /// The operands of `OpRayQueryInitializeKHR` after the query: operand positions 1 to 7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,8 +101,18 @@ impl FunctionBuilder<'_> {
         self.emit_void(Inst::RayQuery(RayQueryInst::Confirm { query }))
     }
 
-    /// `OpRayQueryGetIntersection*KHR`: `value` of the committed (`committed`) or the candidate
-    /// intersection, in the opcode's result type ([`RayQueryValue`]).
+    /// `OpRayQueryGenerateIntersectionKHR`: commit the current AABB candidate at `hit_t` (`f32`).
+    pub fn ray_query_generate(&mut self, query: Value, hit_t: Value) -> BResult<()> {
+        const OP: crate::spv::Op = crate::spv::Op::RayQueryGenerateIntersectionKHR;
+        self.query_operand(OP, 0, query)?;
+        let f32s = |n: &super::Num| n.is_float() && n.width == 32 && n.is_scalar();
+        self.want(OP, 1, hit_t, f32s)?;
+        self.emit_void(Inst::RayQuery(RayQueryInst::Generate { query, hit_t }))
+    }
+
+    /// `OpRayQueryGetIntersection*KHR` (or `InstanceLevelAMDX`): `value` of the committed
+    /// (`committed`) or the candidate intersection, in the opcode's result type
+    /// ([`RayQueryValue`]).
     pub fn ray_query_get(
         &mut self,
         query: Value,
@@ -123,6 +133,42 @@ impl FunctionBuilder<'_> {
         )
     }
 
+    /// `OpRayQueryGetIntersection*AtLevelAMDX`: per-level `value` of the committed (`committed`)
+    /// or candidate intersection at hierarchy `level` (`u32`, `0` = outermost TLAS).
+    pub fn ray_query_get_at_level(
+        &mut self,
+        query: Value,
+        value: RayQueryAtLevelValue,
+        committed: bool,
+        level: Value,
+    ) -> BResult<Value> {
+        let op = value.to_spirv();
+        self.query_operand(op, 0, query)?;
+        let word = |n: &super::Num| n.is_int() && n.is_scalar() && n.width == 32;
+        self.want(op, 2, level, word)?;
+        let ty = match value {
+            RayQueryAtLevelValue::InstanceCustomIndex | RayQueryAtLevelValue::InstanceId => {
+                self.uint_ty(32)?
+            }
+            RayQueryAtLevelValue::ObjectToWorld | RayQueryAtLevelValue::WorldToObject => {
+                let f = self.f32_ty()?;
+                let col = self.vec_of(f, 3)?;
+                self.module().ty(Type::Matrix { col, cols: 4 })?
+            }
+        };
+        let which = self.u32_const(u32::from(committed))?;
+        self.emit(
+            Inst::RayQuery(RayQueryInst::GetAtLevel {
+                query,
+                value,
+                committed,
+                which,
+                level,
+            }),
+            ty,
+        )
+    }
+
     /// The result type of `value`.
     fn ray_value_ty(&mut self, value: RayQueryValue) -> BResult<TypeId> {
         Ok(match value {
@@ -131,11 +177,16 @@ impl FunctionBuilder<'_> {
             | RayQueryValue::InstanceId
             | RayQueryValue::GeometryIndex
             | RayQueryValue::PrimitiveIndex
-            | RayQueryValue::InstanceShaderBindingTableRecordOffset => self.uint_ty(32)?,
+            | RayQueryValue::InstanceShaderBindingTableRecordOffset
+            | RayQueryValue::InstanceLevelAmdx => self.uint_ty(32)?,
             RayQueryValue::T => self.f32_ty()?,
             RayQueryValue::Barycentrics => {
                 let f = self.f32_ty()?;
                 self.vec_of(f, 2)?
+            }
+            RayQueryValue::ObjectRayOrigin | RayQueryValue::ObjectRayDirection => {
+                let f = self.f32_ty()?;
+                self.vec_of(f, 3)?
             }
             RayQueryValue::FrontFace => self.bool_ty(1)?,
             RayQueryValue::ObjectToWorld | RayQueryValue::WorldToObject => {

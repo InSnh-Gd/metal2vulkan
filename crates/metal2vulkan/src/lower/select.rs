@@ -1928,6 +1928,7 @@ fn identity_refusal(plan: &Plan) -> Option<String> {
                 | PushField::RenderTargetArrayLength
                 | PushField::PrivateArenaAddress
                 | PushField::InstanceCount(_)
+                | PushField::RtSidecarAddress(_)
                 | PushField::ViewportCount
                 | PushField::IndirectRange
                 | PushField::IndirectSequence

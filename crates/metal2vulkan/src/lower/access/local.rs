@@ -1535,6 +1535,18 @@ fn typed_access(
     ty: TypeId,
     m: &mut Meter,
 ) -> Result<TypedAccess, Error> {
+    typed_access_offset(cx, home, (ptr, reader), value, ty, 0, m)
+}
+
+fn typed_access_offset(
+    cx: &mut SelectCx<'_>,
+    home: Home,
+    (ptr, reader): (Value, Option<InstId>),
+    value: Option<Value>,
+    ty: TypeId,
+    byte_offset: u32,
+    m: &mut Meter,
+) -> Result<TypedAccess, Error> {
     use_home(cx, home, m)?;
     // Only scalar and vector accesses (an aggregate access is not lowered).
     let leaf = matches!(
@@ -1554,7 +1566,14 @@ fn typed_access(
     let held = crate::lower::arith::lowered_type(cx.entry, cx.profile, ty)?;
     let (obj, count) = object(cx, home)?;
     let shape = match shape_of(cx, ptr, m)? {
-        Sh::Is(s) => s,
+        Sh::Is(s) if byte_offset == 0 => s,
+        Sh::Is(Shape::Exact(x)) => {
+            Shape::Exact(x.checked_add(i64::from(byte_offset)).ok_or_else(refuse)?)
+        }
+        Sh::Is(Shape::Strided { base, strides }) => Shape::Strided {
+            base: base.checked_add(i64::from(byte_offset)).ok_or_else(refuse)?,
+            strides,
+        },
         Sh::Empty => return Err(refuse()),
     };
     // An access of a held matrix's elements 0 and 1, or of one of them, is the fragment's, or one
@@ -1624,16 +1643,16 @@ fn typed_access(
 /// ([`emit_intrinsic_store`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IntrinsicStore {
-    Arena(LocalAccess),
-    Typed(TypedAccess),
+    Arena { access: LocalAccess, byte_offset: u32 },
+    Typed { access: TypedAccess, byte_offset: u32 },
 }
 
 impl IntrinsicStore {
     /// An upper estimate of the store's words.
     pub fn words(&self) -> u32 {
         match self {
-            IntrinsicStore::Arena(a) => a.words(),
-            IntrinsicStore::Typed(a) => a.words(),
+            IntrinsicStore::Arena { access, .. } => access.words().saturating_add(4),
+            IntrinsicStore::Typed { access, .. } => access.words().saturating_add(4),
         }
     }
 }
@@ -1647,23 +1666,32 @@ pub fn intrinsic_store(
     ty: TypeId,
     m: &mut Meter,
 ) -> Result<IntrinsicStore, Error> {
+    intrinsic_store_offset(cx, ptr, 0, ty, m)
+}
+
+/// Like [`intrinsic_store`], displaced by `byte_offset` bytes from `ptr` (for multi-level
+/// intersector instance-id array elements `k = 0..count`).
+pub fn intrinsic_store_offset(
+    cx: &mut SelectCx<'_>,
+    ptr: Value,
+    byte_offset: u32,
+    ty: TypeId,
+    m: &mut Meter,
+) -> Result<IntrinsicStore, Error> {
     let align = cx
         .memory
         .layouts
         .abi_align(ty)
         .and_then(crate::air::ir::Align::from_bytes);
     match home_of(cx, ptr) {
-        Some(Home::Arena(arena)) => Ok(IntrinsicStore::Arena(access(
-            cx, arena, ptr, None, ty, align,
-        )?)),
-        Some(home @ Home::Alloca(_)) => Ok(IntrinsicStore::Typed(typed_access(
-            cx,
-            home,
-            (ptr, None),
-            None,
-            ty,
-            m,
-        )?)),
+        Some(Home::Arena(arena)) => Ok(IntrinsicStore::Arena {
+            access: access(cx, arena, ptr, None, ty, align)?,
+            byte_offset,
+        }),
+        Some(home @ Home::Alloca(_)) => Ok(IntrinsicStore::Typed {
+            access: typed_access_offset(cx, home, (ptr, None), None, ty, byte_offset, m)?,
+            byte_offset,
+        }),
         Some(Home::Constant(_) | Home::Shared(_)) | None => Err(refuse()),
     }
 }
@@ -1676,8 +1704,23 @@ pub fn emit_intrinsic_store(
     v: SValue,
 ) -> BResult<()> {
     match s {
-        IntrinsicStore::Arena(a) => emit_access(cx, fb, a, Some(v)).map(|_| ()),
-        IntrinsicStore::Typed(a) => emit_typed(cx, fb, a, Some(v)).map(|_| ()),
+        IntrinsicStore::Arena {
+            access: a,
+            byte_offset,
+        } => {
+            if *byte_offset == 0 {
+                emit_access(cx, fb, a, Some(v)).map(|_| ())
+            } else {
+                let base = ptr_value(cx, fb, a.ptr)?;
+                let disp = k32(fb, *byte_offset)?;
+                let off = fb.binary(BinOp::IAdd, base, disp)?;
+                emit_access_at(cx, fb, a, off, Some(v)).map(|_| ())
+            }
+        }
+        IntrinsicStore::Typed {
+            access: a,
+            byte_offset,
+        } => emit_typed_at(cx, fb, a, *byte_offset, Some(v)).map(|_| ()),
     }
 }
 
@@ -2170,12 +2213,21 @@ fn chain_indices(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     a: &TypedAccess,
+    byte_offset: u32,
     load: bool,
 ) -> BResult<(Vec<SValue>, Option<SValue>)> {
     let levels = a.path.dynamic().count();
     let mut rem = match (levels, &a.indices) {
         (0, _) | (_, Some(_)) => None,
-        _ => Some(ptr_value(cx, fb, a.ptr)?),
+        _ => {
+            let base = ptr_value(cx, fb, a.ptr)?;
+            if byte_offset == 0 {
+                Some(base)
+            } else {
+                let disp = k32(fb, byte_offset)?;
+                Some(fb.binary(BinOp::IAdd, base, disp)?)
+            }
+        }
     };
     let mut seen = 0;
     let checked = a.checked();
@@ -2267,6 +2319,16 @@ fn emit_typed(
     a: &TypedAccess,
     stored: Option<SValue>,
 ) -> BResult<Option<SValue>> {
+    emit_typed_at(cx, fb, a, 0, stored)
+}
+
+fn emit_typed_at(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    a: &TypedAccess,
+    byte_offset: u32,
+    stored: Option<SValue>,
+) -> BResult<Option<SValue>> {
     let found = cx
         .plan
         .families
@@ -2279,7 +2341,7 @@ fn emit_typed(
     let Some(g) = found else {
         return Err(cx.fail(format!("typed object {:?} is not declared", a.home)));
     };
-    let (mut idx, ok) = chain_indices(cx, fb, a, stored.is_none())?;
+    let (mut idx, ok) = chain_indices(cx, fb, a, byte_offset, stored.is_none())?;
     // One held element of a matrix's fragment is that lane of it.
     if let Some(alloca::FragmentPart::Lane(i)) = a.part {
         idx.push(k32(fb, i)?);

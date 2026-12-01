@@ -1931,6 +1931,8 @@ enum Shared<'a> {
     /// from the creation's object, so the entries of one module decode it once
     /// ([`StageEntries::module`]).
     Decode(&'a StageEntries),
+    /// A pre-decoded AIR module (used by synthetic RT pipeline stage lowering).
+    Predecoded(&'a air::Decoded),
 }
 
 /// One per-function compile request.
@@ -2791,6 +2793,7 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
 fn decoded_module(r: &Request<'_>, m: &mut Meter) -> Result<air::Decoded, Error> {
     match r.shared {
         Shared::Decode(entries) => entries.module(&r.air_hash, r.bitcode, m),
+        Shared::Predecoded(decoded) => Ok(decoded.clone()),
         Shared::Entry(..) | Shared::Nothing => Ok(air::decode(r.bitcode, m)?),
     }
 }

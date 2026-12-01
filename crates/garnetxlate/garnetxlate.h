@@ -61,6 +61,52 @@ extern "C" {
 #define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)
 #define GARNETX_V4_OPT_STANDALONE_STAGE  (1u << 1)
 #define GARNETX_V4_OPT_WIDE_BUFFERS      (1u << 2)
+#define GARNETX_V4_OPT_RT_CURVES         (1u << 3)
+#define GARNETX_V4_OPT_RT_MOTION         (1u << 4)
+#define GARNETX_V4_OPT_RT_IFT            (1u << 5)
+
+/* RT pipeline profile bits (garnetx_v4_rt_pipeline_profile) */
+#define GARNETX_V4_RT_PROFILE_TRIANGLE_SINGLE    (1u << 0)
+#define GARNETX_V4_RT_PROFILE_TRIANGLE_MULTI     (1u << 1)
+#define GARNETX_V4_RT_PROFILE_PROCEDURAL_ANY_HIT (1u << 2)
+
+/* RT raygen lowering flags (garnetx_v4_lower_rt_raygen) */
+#define GARNETX_V4_RT_RAYGEN_ALLOW_PROCEDURAL    (1u << 0)
+#define GARNETX_V4_RT_RAYGEN_PER_GEOM_SBT        (1u << 1)
+#define GARNETX_V4_RT_RAYGEN_ALLOW_ANY_HIT       (1u << 2)
+
+/* RT stage kinds (garnetx_v4_lower_rt_stage) */
+#define GARNETX_V4_RT_STAGE_INTERSECTION         0u
+#define GARNETX_V4_RT_STAGE_ANY_HIT              1u
+#define GARNETX_V4_RT_STAGE_CALLABLE             2u
+
+/* Vertex descriptor limits & dynamic stride sentinel */
+#define GARNETX_V4_MAX_VERTEX_LAYOUTS            31u
+#define GARNETX_V4_MAX_VERTEX_ATTRIBUTES         31u
+#define GARNETX_V4_STRIDE_DYNAMIC                0xFFFFFFFFu
+
+typedef struct GarnetxV4VertexBufferLayout {
+    uint32_t buffer_index;
+    uint32_t stride;         /* GARNETX_V4_STRIDE_DYNAMIC for MTLBufferLayoutStrideDynamic */
+    uint32_t step_function;  /* raw MTLVertexStepFunction */
+    uint32_t step_rate;
+} GarnetxV4VertexBufferLayout;
+
+typedef struct GarnetxV4VertexAttribute {
+    uint32_t attribute_index;
+    uint32_t format;         /* raw MTLVertexFormat */
+    uint32_t offset;
+    uint32_t buffer_index;
+} GarnetxV4VertexAttribute;
+
+typedef struct GarnetxV4VertexDescriptor {
+    uint32_t struct_size;
+    uint32_t layout_count;
+    uint32_t attribute_count;
+    uint32_t reserved;
+    const GarnetxV4VertexBufferLayout *layouts;
+    const GarnetxV4VertexAttribute *attributes;
+} GarnetxV4VertexDescriptor;
 
 typedef struct GarnetxV4LinkedModule {
     const uint8_t *symbol;
@@ -98,8 +144,7 @@ typedef struct GarnetxV4CompileOptions {
     uint32_t color_formats[8];
     uint32_t depth_format;
     uint32_t stencil_format;
-    uint32_t reserved0;
-    uint32_t reserved1;
+    const GarnetxV4VertexDescriptor *vertex_descriptor;
 } GarnetxV4CompileOptions;
 
 uint32_t garnetx_abi_version(void);
@@ -189,6 +234,31 @@ int garnetx_v4_sampler_word(
     uint32_t compare_func,
     uint32_t reduction_mode,
     uint32_t *out_word);
+
+uint32_t garnetx_v4_rt_pipeline_profile(
+    const uint8_t *air,
+    size_t air_len);
+
+int garnetx_v4_lower_rt_raygen(
+    const uint8_t *spv,
+    size_t spv_len,
+    uint32_t flags,
+    uint8_t **out_spv,
+    size_t *out_spv_len,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_lower_rt_stage(
+    const uint8_t *air,
+    size_t air_len,
+    const uint8_t *symbol,
+    size_t symbol_len,
+    uint32_t stage_kind,
+    const GarnetxV4DeviceProfile *profile,
+    uint8_t **out_spv,
+    size_t *out_spv_len,
+    char *err,
+    size_t err_len);
 
 #ifdef __cplusplus
 }

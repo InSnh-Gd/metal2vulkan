@@ -632,7 +632,6 @@ pub enum Op {
     RayQueryInitializeKHR = 4473,
     #[cfg(test)]
     RayQueryTerminateKHR = 4474,
-    #[cfg(test)]
     RayQueryGenerateIntersectionKHR = 4475,
     RayQueryConfirmIntersectionKHR = 4476,
     RayQueryProceedKHR = 4477,
@@ -1436,9 +1435,7 @@ pub enum Op {
     RayQueryGetIntersectionFrontFaceKHR = 6025,
     #[cfg(test)]
     RayQueryGetIntersectionCandidateAABBOpaqueKHR = 6026,
-    #[cfg(test)]
     RayQueryGetIntersectionObjectRayDirectionKHR = 6027,
-    #[cfg(test)]
     RayQueryGetIntersectionObjectRayOriginKHR = 6028,
     #[cfg(test)]
     RayQueryGetWorldRayDirectionKHR = 6029,
@@ -1537,6 +1534,16 @@ pub enum Op {
     ConvertHandleToSamplerINTEL = 6530,
     #[cfg(test)]
     ConvertHandleToSampledImageINTEL = 6531,
+    // SPV_AMDX_multi_level_acceleration_structure (Mesa RADV GFX12 Rev 1)
+    GetInstanceCustomIndexAtLevelAMDX = 5193,
+    GetInstanceIdAtLevelAMDX = 5194,
+    GetObjectToWorldAtLevelAMDX = 5195,
+    GetWorldToObjectAtLevelAMDX = 5196,
+    RayQueryGetIntersectionInstanceLevelAMDX = 5197,
+    RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX = 5198,
+    RayQueryGetIntersectionInstanceIdAtLevelAMDX = 5199,
+    RayQueryGetIntersectionObjectToWorldAtLevelAMDX = 5200,
+    RayQueryGetIntersectionWorldToObjectAtLevelAMDX = 5201,
 }
 
 impl std::fmt::Debug for Op {
@@ -2122,7 +2129,6 @@ impl std::fmt::Debug for Op {
             Self::RayQueryInitializeKHR => "RayQueryInitializeKHR",
             #[cfg(test)]
             Self::RayQueryTerminateKHR => "RayQueryTerminateKHR",
-            #[cfg(test)]
             Self::RayQueryGenerateIntersectionKHR => "RayQueryGenerateIntersectionKHR",
             Self::RayQueryConfirmIntersectionKHR => "RayQueryConfirmIntersectionKHR",
             Self::RayQueryProceedKHR => "RayQueryProceedKHR",
@@ -3118,11 +3124,9 @@ impl std::fmt::Debug for Op {
             Self::RayQueryGetIntersectionCandidateAABBOpaqueKHR => {
                 "RayQueryGetIntersectionCandidateAABBOpaqueKHR"
             }
-            #[cfg(test)]
             Self::RayQueryGetIntersectionObjectRayDirectionKHR => {
                 "RayQueryGetIntersectionObjectRayDirectionKHR"
             }
-            #[cfg(test)]
             Self::RayQueryGetIntersectionObjectRayOriginKHR => {
                 "RayQueryGetIntersectionObjectRayOriginKHR"
             }
@@ -3227,6 +3231,25 @@ impl std::fmt::Debug for Op {
             Self::ConvertHandleToSamplerINTEL => "ConvertHandleToSamplerINTEL",
             #[cfg(test)]
             Self::ConvertHandleToSampledImageINTEL => "ConvertHandleToSampledImageINTEL",
+            Self::GetInstanceCustomIndexAtLevelAMDX => "GetInstanceCustomIndexAtLevelAMDX",
+            Self::GetInstanceIdAtLevelAMDX => "GetInstanceIdAtLevelAMDX",
+            Self::GetObjectToWorldAtLevelAMDX => "GetObjectToWorldAtLevelAMDX",
+            Self::GetWorldToObjectAtLevelAMDX => "GetWorldToObjectAtLevelAMDX",
+            Self::RayQueryGetIntersectionInstanceLevelAMDX => {
+                "RayQueryGetIntersectionInstanceLevelAMDX"
+            }
+            Self::RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX => {
+                "RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX"
+            }
+            Self::RayQueryGetIntersectionInstanceIdAtLevelAMDX => {
+                "RayQueryGetIntersectionInstanceIdAtLevelAMDX"
+            }
+            Self::RayQueryGetIntersectionObjectToWorldAtLevelAMDX => {
+                "RayQueryGetIntersectionObjectToWorldAtLevelAMDX"
+            }
+            Self::RayQueryGetIntersectionWorldToObjectAtLevelAMDX => {
+                "RayQueryGetIntersectionWorldToObjectAtLevelAMDX"
+            }
         })
     }
 }
@@ -3814,7 +3837,6 @@ impl Op {
             4473 => Self::RayQueryInitializeKHR,
             #[cfg(test)]
             4474 => Self::RayQueryTerminateKHR,
-            #[cfg(test)]
             4475 => Self::RayQueryGenerateIntersectionKHR,
             4476 => Self::RayQueryConfirmIntersectionKHR,
             4477 => Self::RayQueryProceedKHR,
@@ -4618,9 +4640,7 @@ impl Op {
             6025 => Self::RayQueryGetIntersectionFrontFaceKHR,
             #[cfg(test)]
             6026 => Self::RayQueryGetIntersectionCandidateAABBOpaqueKHR,
-            #[cfg(test)]
             6027 => Self::RayQueryGetIntersectionObjectRayDirectionKHR,
-            #[cfg(test)]
             6028 => Self::RayQueryGetIntersectionObjectRayOriginKHR,
             #[cfg(test)]
             6029 => Self::RayQueryGetWorldRayDirectionKHR,
@@ -4719,6 +4739,15 @@ impl Op {
             6530 => Self::ConvertHandleToSamplerINTEL,
             #[cfg(test)]
             6531 => Self::ConvertHandleToSampledImageINTEL,
+            5193 => Self::GetInstanceCustomIndexAtLevelAMDX,
+            5194 => Self::GetInstanceIdAtLevelAMDX,
+            5195 => Self::GetObjectToWorldAtLevelAMDX,
+            5196 => Self::GetWorldToObjectAtLevelAMDX,
+            5197 => Self::RayQueryGetIntersectionInstanceLevelAMDX,
+            5198 => Self::RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX,
+            5199 => Self::RayQueryGetIntersectionInstanceIdAtLevelAMDX,
+            5200 => Self::RayQueryGetIntersectionObjectToWorldAtLevelAMDX,
+            5201 => Self::RayQueryGetIntersectionWorldToObjectAtLevelAMDX,
             _ => return None,
         })
     }
@@ -4860,6 +4889,8 @@ pub enum Capability {
     BFloat16DotProductKHR = 5117,
     BFloat16CooperativeMatrixKHR = 5118,
     DescriptorHeapEXT = 5128,
+    RayTracingMultiLevelAccelerationStructureAMDX = 5191,
+    RayQueryMultiLevelAccelerationStructureAMDX = 5192,
     SampleMaskOverrideCoverageNV = 5249,
     GeometryShaderPassthroughNV = 5251,
     ShaderViewportIndexLayerEXT = 5254,
@@ -5151,6 +5182,12 @@ impl std::fmt::Debug for Capability {
             Self::BFloat16DotProductKHR => "BFloat16DotProductKHR",
             Self::BFloat16CooperativeMatrixKHR => "BFloat16CooperativeMatrixKHR",
             Self::DescriptorHeapEXT => "DescriptorHeapEXT",
+            Self::RayTracingMultiLevelAccelerationStructureAMDX => {
+                "RayTracingMultiLevelAccelerationStructureAMDX"
+            }
+            Self::RayQueryMultiLevelAccelerationStructureAMDX => {
+                "RayQueryMultiLevelAccelerationStructureAMDX"
+            }
             Self::SampleMaskOverrideCoverageNV => "SampleMaskOverrideCoverageNV",
             Self::GeometryShaderPassthroughNV => "GeometryShaderPassthroughNV",
             Self::ShaderViewportIndexLayerEXT => "ShaderViewportIndexLayerEXT",
@@ -5459,6 +5496,8 @@ impl Capability {
             5117 => Self::BFloat16DotProductKHR,
             5118 => Self::BFloat16CooperativeMatrixKHR,
             5128 => Self::DescriptorHeapEXT,
+            5191 => Self::RayTracingMultiLevelAccelerationStructureAMDX,
+            5192 => Self::RayQueryMultiLevelAccelerationStructureAMDX,
             5249 => Self::SampleMaskOverrideCoverageNV,
             5251 => Self::GeometryShaderPassthroughNV,
             5254 => Self::ShaderViewportIndexLayerEXT,
@@ -5906,6 +5945,7 @@ pub enum BuiltIn {
     DrawIndex = 4426,
     ViewIndex = 4440,
     FragStencilRefEXT = 5014,
+    HitInstanceLevelAMDX = 5190,
     BaryCoordKHR = 5286,
     BaryCoordNoPerspKHR = 5287,
     PrimitivePointIndicesEXT = 5294,

@@ -13,7 +13,64 @@ use metal2vulkan::vk;
 use serde::Serialize;
 
 use crate::air_inspect::AirCapabilitySummary;
-use crate::device_profile::{profile_fingerprint_bytes, GARNETX_ABI_VERSION};
+use crate::device_profile::{
+    profile_fingerprint_bytes, GarnetxV4DeviceProfile, FEAT_COMPUTE_FULL_SUBGROUPS,
+    FEAT_SUBGROUP_SIZE_CONTROL, GARNETX_ABI_VERSION,
+};
+
+fn spirv_uses_group_non_uniform(words: &[u32]) -> bool {
+    let mut i = 5usize;
+    while i < words.len() {
+        let w0 = words[i];
+        let wc = (w0 >> 16) as usize;
+        let op = w0 & 0xffff;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        // OpCapability (17): GroupNonUniform (61) .. GroupNonUniformQuad (68)
+        if op == 17 && wc == 2 && (61..=68).contains(&words[i + 1]) {
+            return true;
+        }
+        // Capabilities precede OpExtInstImport / OpMemoryModel / OpFunction (54).
+        if op == 54 {
+            break;
+        }
+        i += wc;
+    }
+    false
+}
+
+fn effective_compute_subgroup(
+    sm: &StageModule,
+    raw: &GarnetxV4DeviceProfile,
+) -> (u32, u32, u32) {
+    let mut req_sg = sm.required_subgroup_size.unwrap_or(0);
+    let mut req_full = u32::from(
+        sm.stage_flags
+            .contains(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS),
+    );
+    let mut allow_var = u32::from(
+        sm.stage_flags
+            .contains(vk::PipelineShaderStageCreateFlags::ALLOW_VARYING_SUBGROUP_SIZE),
+    );
+    if sm.stage == vk::ShaderStage::COMPUTE
+        && req_sg == 0
+        && spirv_uses_group_non_uniform(&sm.spirv)
+        && (raw.feature_flags & FEAT_SUBGROUP_SIZE_CONTROL) != 0
+        && raw.min_subgroup_size <= 32
+        && raw.max_subgroup_size >= 32
+    {
+        req_sg = 32;
+        allow_var = 0; // VUID-VkPipelineShaderStageCreateInfo-pNext-02755
+        if (raw.feature_flags & FEAT_COMPUTE_FULL_SUBGROUPS) != 0 {
+            req_full = 1;
+        }
+    }
+    if req_sg != 0 {
+        allow_var = 0;
+    }
+    (req_sg, req_full, allow_var)
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -129,6 +186,8 @@ pub struct BindStagePlanV4 {
     pub vk_stage: u32,
     pub entry: String,
     pub required_subgroup_size: u32,
+    pub require_full_subgroups: u32,
+    pub allow_varying_subgroup_size: u32,
     pub argument_table_size: u32,
     pub has_tail_word: u32,
     pub tail_word: u32,
@@ -165,6 +224,8 @@ pub struct BindPlanV4 {
     pub binds_kernel_buffers: u32,
     pub private_arena_slot_bytes: u32,
     pub needs_zero_address: u32,
+    pub uses_multi_level_rt: u32,
+    pub max_rt_levels: u32,
     pub set0: Vec<BindSet0EntryV4>,
     pub constexpr_samplers: Vec<BindConstexprSamplerV4>,
     pub stages: Vec<BindStagePlanV4>,
@@ -284,12 +345,15 @@ fn encode_push_field(
         PushField::DepthClampRange => (29, 0, 0, 0),
         PushField::HalfBlendColor => (30, 0, 0, 0),
         PushField::TailWord => (31, 0, 0, 0),
+        PushField::RtSidecarAddress(s) => (32, stage_id(s.stage), slot_class_id(s.class), s.index),
         _ => (0, 0, 0, 0),
     }
 }
 
 fn build_bind_plan(
     profile: &DeviceProfile,
+    raw_profile: &GarnetxV4DeviceProfile,
+    caps: &AirCapabilitySummary,
     stages: &[&StageModule],
     layout: &PipelineLayout,
     interface: &PipelineInterface,
@@ -386,11 +450,14 @@ fn build_bind_plan(
             } else {
                 (0, 0, 0, 0, 0)
             };
+        let (req_sg, req_full, allow_var) = effective_compute_subgroup(sm, raw_profile);
         stage_plans.push(BindStagePlanV4 {
             stage: sid,
             vk_stage: sm.stage.as_raw(),
             entry: sm.entry_point.clone(),
-            required_subgroup_size: sm.required_subgroup_size.unwrap_or(0),
+            required_subgroup_size: req_sg,
+            require_full_subgroups: req_full,
+            allow_varying_subgroup_size: allow_var,
             argument_table_size: arg_tbl_size,
             has_tail_word,
             tail_word,
@@ -436,6 +503,8 @@ fn build_bind_plan(
         binds_kernel_buffers: u32::from(profile.binds_kernel_buffers()),
         private_arena_slot_bytes: extract_private_arena_slot_bytes(deps),
         needs_zero_address: u32::from(interface_needs_zero_address(interface)),
+        uses_multi_level_rt: u32::from(caps.uses_multi_level_rt),
+        max_rt_levels: caps.max_rt_levels,
         set0,
         constexpr_samplers,
         stages: stage_plans,
@@ -510,13 +579,17 @@ pub struct StandaloneMetaV4<'a> {
     pub precision_notes: &'a [PrecisionNote],
 }
 
-fn make_stage_meta(stage: &StageModule) -> StageMetaV4<'_> {
+fn make_stage_meta<'a>(
+    stage: &'a StageModule,
+    raw_profile: &GarnetxV4DeviceProfile,
+) -> StageMetaV4<'a> {
+    let (req_sg, _, _) = effective_compute_subgroup(stage, raw_profile);
     StageMetaV4 {
         stage: stage_label(stage.stage),
         entry_point: &stage.entry_point,
         spirv_bytes: stage.spirv.len() * 4,
         specialization: &stage.specialization,
-        required_subgroup_size: stage.required_subgroup_size,
+        required_subgroup_size: (req_sg != 0).then_some(req_sg),
         stage_flags: stage.stage_flags,
         private_bytes: stage.private_bytes,
         precision_notes: &stage.precision_notes,
@@ -525,6 +598,7 @@ fn make_stage_meta(stage: &StageModule) -> StageMetaV4<'_> {
 
 pub fn serialize_compute_meta(
     device: &Device,
+    raw_profile: &GarnetxV4DeviceProfile,
     pipeline: &ComputePipeline,
     caps: &AirCapabilitySummary,
     device_multi_level_rt: bool,
@@ -532,6 +606,8 @@ pub fn serialize_compute_meta(
     let profile = device.profile();
     let bind_plan = build_bind_plan(
         profile,
+        raw_profile,
+        caps,
         &[&pipeline.stage],
         &pipeline.layout,
         &pipeline.interface,
@@ -549,7 +625,7 @@ pub fn serialize_compute_meta(
         uses_multi_level_rt: caps.uses_multi_level_rt,
         max_rt_levels: caps.max_rt_levels,
         device_multi_level_rt_enabled: device_multi_level_rt,
-        stages: vec![make_stage_meta(&pipeline.stage)],
+        stages: vec![make_stage_meta(&pipeline.stage, raw_profile)],
         layout: &pipeline.layout,
         interface: &pipeline.interface,
         dependencies: &pipeline.dependencies,
@@ -564,6 +640,7 @@ pub fn serialize_compute_meta(
 
 pub fn serialize_render_meta(
     device: &Device,
+    raw_profile: &GarnetxV4DeviceProfile,
     pipeline: &RenderPipeline,
     caps: &AirCapabilitySummary,
     device_multi_level_rt: bool,
@@ -572,6 +649,8 @@ pub fn serialize_render_meta(
     let stage_refs: Vec<&StageModule> = pipeline.stages.iter().collect();
     let bind_plan = build_bind_plan(
         profile,
+        raw_profile,
+        caps,
         &stage_refs,
         &pipeline.layout,
         &pipeline.interface,
@@ -589,7 +668,11 @@ pub fn serialize_render_meta(
         uses_multi_level_rt: caps.uses_multi_level_rt,
         max_rt_levels: caps.max_rt_levels,
         device_multi_level_rt_enabled: device_multi_level_rt,
-        stages: pipeline.stages.iter().map(make_stage_meta).collect(),
+        stages: pipeline
+            .stages
+            .iter()
+            .map(|s| make_stage_meta(s, raw_profile))
+            .collect(),
         layout: &pipeline.layout,
         interface: &pipeline.interface,
         dependencies: &pipeline.dependencies,

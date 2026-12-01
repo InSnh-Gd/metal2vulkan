@@ -854,6 +854,13 @@ pub enum RayQueryValue {
     /// `OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR`: `u32`, the
     /// instance's 24-bit shader-binding-table record offset.
     InstanceShaderBindingTableRecordOffset,
+    /// `OpRayQueryGetIntersectionObjectRayOriginKHR`: `vec3<f32>`.
+    ObjectRayOrigin,
+    /// `OpRayQueryGetIntersectionObjectRayDirectionKHR`: `vec3<f32>`.
+    ObjectRayDirection,
+    /// `OpRayQueryGetIntersectionInstanceLevelAMDX`: `u32`, count of instance levels traversed
+    /// (`SPV_AMDX_multi_level_acceleration_structure`).
+    InstanceLevelAmdx,
 }
 
 impl RayQueryValue {
@@ -874,12 +881,50 @@ impl RayQueryValue {
             RayQueryValue::InstanceShaderBindingTableRecordOffset => {
                 Op::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR
             }
+            RayQueryValue::ObjectRayOrigin => Op::RayQueryGetIntersectionObjectRayOriginKHR,
+            RayQueryValue::ObjectRayDirection => Op::RayQueryGetIntersectionObjectRayDirectionKHR,
+            RayQueryValue::InstanceLevelAmdx => Op::RayQueryGetIntersectionInstanceLevelAMDX,
         }
     }
 }
 
-/// A ray query instruction (`SPV_KHR_ray_query`). `query` is always a pointer to a
-/// `Function`- or `Private`-storage `OpTypeRayQueryKHR` variable.
+/// A per-level value of a multi-level ray-query intersection
+/// (`OpRayQueryGetIntersection*AtLevelAMDX`, `SPV_AMDX_multi_level_acceleration_structure`).
+#[allow(dead_code)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RayQueryAtLevelValue {
+    /// `OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX` (5198): `u32`.
+    InstanceCustomIndex,
+    /// `OpRayQueryGetIntersectionInstanceIdAtLevelAMDX` (5199): `u32`.
+    InstanceId,
+    /// `OpRayQueryGetIntersectionObjectToWorldAtLevelAMDX` (5200): `mat4x3<f32>`.
+    ObjectToWorld,
+    /// `OpRayQueryGetIntersectionWorldToObjectAtLevelAMDX` (5201): `mat4x3<f32>`.
+    WorldToObject,
+}
+
+impl RayQueryAtLevelValue {
+    /// The SPIR-V opcode.
+    pub fn to_spirv(self) -> crate::spv::Op {
+        use crate::spv::Op;
+        match self {
+            RayQueryAtLevelValue::InstanceCustomIndex => {
+                Op::RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX
+            }
+            RayQueryAtLevelValue::InstanceId => Op::RayQueryGetIntersectionInstanceIdAtLevelAMDX,
+            RayQueryAtLevelValue::ObjectToWorld => {
+                Op::RayQueryGetIntersectionObjectToWorldAtLevelAMDX
+            }
+            RayQueryAtLevelValue::WorldToObject => {
+                Op::RayQueryGetIntersectionWorldToObjectAtLevelAMDX
+            }
+        }
+    }
+}
+
+/// A ray query instruction (`SPV_KHR_ray_query` / `SPV_AMDX_multi_level_acceleration_structure`).
+/// `query` is always a pointer to a `Function`- or `Private`-storage `OpTypeRayQueryKHR` variable.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RayQueryInst {
@@ -898,13 +943,24 @@ pub enum RayQueryInst {
     Proceed { query: Value },
     /// `OpRayQueryConfirmIntersectionKHR`: commit the current (triangle) candidate.
     Confirm { query: Value },
-    /// `OpRayQueryGetIntersection*KHR` of the committed (`committed`) or the candidate
-    /// intersection, whose `Intersection` operand is the `u32` constant `which` (1 or 0).
+    /// `OpRayQueryGenerateIntersectionKHR`: commit a procedural/AABB candidate at `hit_t` (`f32`).
+    Generate { query: Value, hit_t: Value },
+    /// `OpRayQueryGetIntersection*KHR` (or `InstanceLevelAMDX`) of the committed (`committed`) or
+    /// the candidate intersection, whose `Intersection` operand is the `u32` constant `which`
+    /// (1 or 0).
     Get {
         query: Value,
         value: RayQueryValue,
         committed: bool,
         which: ConstId,
+    },
+    /// `OpRayQueryGetIntersection*AtLevelAMDX` at instance hierarchy level `level` (`u32`).
+    GetAtLevel {
+        query: Value,
+        value: RayQueryAtLevelValue,
+        committed: bool,
+        which: ConstId,
+        level: Value,
     },
 }
 
@@ -932,6 +988,14 @@ impl RayQueryInst {
             RayQueryInst::Proceed { query }
             | RayQueryInst::Confirm { query }
             | RayQueryInst::Get { query, .. } => f(*query),
+            RayQueryInst::Generate { query, hit_t } => {
+                f(*query);
+                f(*hit_t);
+            }
+            RayQueryInst::GetAtLevel { query, level, .. } => {
+                f(*query);
+                f(*level);
+            }
         }
     }
 
@@ -957,16 +1021,25 @@ impl RayQueryInst {
             RayQueryInst::Proceed { query }
             | RayQueryInst::Confirm { query }
             | RayQueryInst::Get { query, .. } => f(query),
+            RayQueryInst::Generate { query, hit_t } => {
+                f(query);
+                f(hit_t);
+            }
+            RayQueryInst::GetAtLevel { query, level, .. } => {
+                f(query);
+                f(level);
+            }
         }
     }
 
     /// Call `f` on the constant operand carried as a [`ConstId`]: a get's `Intersection`.
     pub fn for_each_const(&self, mut f: impl FnMut(ConstId)) {
         match self {
-            RayQueryInst::Get { which, .. } => f(*which),
+            RayQueryInst::Get { which, .. } | RayQueryInst::GetAtLevel { which, .. } => f(*which),
             RayQueryInst::Initialize { .. }
             | RayQueryInst::Proceed { .. }
-            | RayQueryInst::Confirm { .. } => {}
+            | RayQueryInst::Confirm { .. }
+            | RayQueryInst::Generate { .. } => {}
         }
     }
 
@@ -977,7 +1050,9 @@ impl RayQueryInst {
             RayQueryInst::Initialize { .. } => Op::RayQueryInitializeKHR,
             RayQueryInst::Proceed { .. } => Op::RayQueryProceedKHR,
             RayQueryInst::Confirm { .. } => Op::RayQueryConfirmIntersectionKHR,
+            RayQueryInst::Generate { .. } => Op::RayQueryGenerateIntersectionKHR,
             RayQueryInst::Get { value, .. } => value.to_spirv(),
+            RayQueryInst::GetAtLevel { value, .. } => value.to_spirv(),
         }
     }
 }

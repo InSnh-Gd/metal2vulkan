@@ -4,6 +4,7 @@
 mod air_inspect;
 pub mod device_profile;
 mod metadata;
+pub mod rt_pipeline;
 
 use std::ffi::c_char;
 use std::mem::size_of;
@@ -19,12 +20,14 @@ use metal2vulkan::metal::resource_word::TextureWord;
 use metal2vulkan::metal::sampler::SamplerWord;
 use metal2vulkan::metal::{
     CompareFunction, PixelFormat, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
-    SamplerMipFilter, SamplerReductionMode, TextureSwizzle, TextureSwizzleChannels,
+    SamplerMipFilter, SamplerReductionMode, TextureSwizzle, TextureSwizzleChannels, VertexFormat,
+    VertexStepFunction,
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, EntryDescriptor, EntryRef,
     FunctionDescriptor, LinkedFunction, LinkedFunctions, LinkedSource, LoweringInputs,
-    RenderPipelineDescriptor, StageSource,
+    RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
+    VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan::{vk, Budget};
 
@@ -38,9 +41,45 @@ pub const GARNETX_RC_BAD_ARGS: i32 = 3;
 pub const GARNETX_V4_OPT_OPENCL_MODE: u32 = 1 << 0;
 pub const GARNETX_V4_OPT_STANDALONE_STAGE: u32 = 1 << 1;
 pub const GARNETX_V4_OPT_WIDE_BUFFERS: u32 = 1 << 2;
+pub const GARNETX_V4_OPT_RT_CURVES: u32 = 1 << 3;
+pub const GARNETX_V4_OPT_RT_MOTION: u32 = 1 << 4;
+pub const GARNETX_V4_OPT_RT_IFT: u32 = 1 << 5;
+
+pub const GARNETX_V4_MAX_VERTEX_LAYOUTS: u32 = 31;
+pub const GARNETX_V4_MAX_VERTEX_ATTRIBUTES: u32 = 31;
+pub const GARNETX_V4_STRIDE_DYNAMIC: u32 = u32::MAX;
 
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LINKED_MODULES: usize = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GarnetxV4VertexBufferLayout {
+    pub buffer_index: u32,
+    pub stride: u32,
+    pub step_function: u32,
+    pub step_rate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GarnetxV4VertexAttribute {
+    pub attribute_index: u32,
+    pub format: u32,
+    pub offset: u32,
+    pub buffer_index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GarnetxV4VertexDescriptor {
+    pub struct_size: u32,
+    pub layout_count: u32,
+    pub attribute_count: u32,
+    pub reserved: u32,
+    pub layouts: *const GarnetxV4VertexBufferLayout,
+    pub attributes: *const GarnetxV4VertexAttribute,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -63,8 +102,7 @@ pub struct GarnetxV4CompileOptions {
     pub color_formats: [u32; 8],
     pub depth_format: u32,
     pub stencil_format: u32,
-    pub reserved0: u32,
-    pub reserved1: u32,
+    pub vertex_descriptor: *const GarnetxV4VertexDescriptor,
 }
 
 impl Default for GarnetxV4CompileOptions {
@@ -79,8 +117,7 @@ impl Default for GarnetxV4CompileOptions {
             color_formats: [0; 8],
             depth_format: 0,
             stencil_format: 0,
-            reserved0: 0,
-            reserved1: 0,
+            vertex_descriptor: ptr::null(),
         }
     }
 }
@@ -99,9 +136,6 @@ impl GarnetxV4CompileOptions {
                 "GarnetxV4CompileOptions version {} != expected {}",
                 self.version, GARNETX_ABI_VERSION
             ));
-        }
-        if self.reserved0 != 0 || self.reserved1 != 0 {
-            return Err("GarnetxV4CompileOptions reserved fields must be 0".to_owned());
         }
         if self.color_format_count > 8 {
             return Err(format!(
@@ -205,13 +239,101 @@ fn read_opt_utf8<'a>(ptr: *const u8, len: usize, label: &str) -> Result<Option<&
     Ok(Some(text))
 }
 
-fn read_profile(profile: *const GarnetxV4DeviceProfile) -> Result<(Device, bool), (i32, String)> {
+fn read_profile(
+    profile: *const GarnetxV4DeviceProfile,
+) -> Result<(Device, bool, GarnetxV4DeviceProfile), (i32, String)> {
     let p = if profile.is_null() {
         GarnetxV4DeviceProfile::default_radv()
     } else {
         unsafe { *profile }
     };
-    device_profile::build_device(&p).map_err(|e| (GARNETX_RC_BAD_ARGS, e))
+    let (device, ml_rt) = device_profile::build_device(&p).map_err(|e| (GARNETX_RC_BAD_ARGS, e))?;
+    Ok((device, ml_rt, p))
+}
+
+fn read_vertex_descriptor(
+    ptr: *const GarnetxV4VertexDescriptor,
+) -> Result<Option<VertexDescriptor>, (i32, String)> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let vd = unsafe { *ptr };
+    if vd.struct_size as usize != size_of::<GarnetxV4VertexDescriptor>() {
+        return Err((
+            GARNETX_RC_BAD_ARGS,
+            format!(
+                "GarnetxV4VertexDescriptor struct_size {} != expected {}",
+                vd.struct_size,
+                size_of::<GarnetxV4VertexDescriptor>()
+            ),
+        ));
+    }
+    if vd.reserved != 0 {
+        return Err((
+            GARNETX_RC_BAD_ARGS,
+            "GarnetxV4VertexDescriptor reserved must be 0".to_owned(),
+        ));
+    }
+    if vd.layout_count > GARNETX_V4_MAX_VERTEX_LAYOUTS
+        || vd.attribute_count > GARNETX_V4_MAX_VERTEX_ATTRIBUTES
+    {
+        return Err((
+            GARNETX_RC_BAD_ARGS,
+            format!(
+                "vertex descriptor counts ({}, {}) exceed 31",
+                vd.layout_count, vd.attribute_count
+            ),
+        ));
+    }
+    if (vd.layout_count > 0 && vd.layouts.is_null())
+        || (vd.attribute_count > 0 && vd.attributes.is_null())
+    {
+        return Err((
+            GARNETX_RC_BAD_ARGS,
+            "vertex descriptor has non-zero count with null pointer".to_owned(),
+        ));
+    }
+    let mut out = VertexDescriptor::new();
+    if vd.layout_count > 0 {
+        let layouts = unsafe { slice::from_raw_parts(vd.layouts, vd.layout_count as usize) };
+        for l in layouts {
+            let step = VertexStepFunction::ALL
+                .iter()
+                .copied()
+                .find(|s| s.as_raw() == l.step_function)
+                .ok_or_else(|| {
+                    (
+                        GARNETX_RC_BAD_ARGS,
+                        format!("unknown MTLVertexStepFunction raw value {}", l.step_function),
+                    )
+                })?;
+            let stride = (l.stride != GARNETX_V4_STRIDE_DYNAMIC).then_some(l.stride);
+            let mut desc = VertexBufferLayoutDescriptor::new(stride);
+            desc.step_function = step;
+            desc.step_rate = l.step_rate;
+            out.layouts.insert(l.buffer_index, desc);
+        }
+    }
+    if vd.attribute_count > 0 {
+        let attrs = unsafe { slice::from_raw_parts(vd.attributes, vd.attribute_count as usize) };
+        for a in attrs {
+            let fmt = VertexFormat::ALL
+                .iter()
+                .copied()
+                .find(|f| f.as_raw() == a.format)
+                .ok_or_else(|| {
+                    (
+                        GARNETX_RC_BAD_ARGS,
+                        format!("unknown MTLVertexFormat raw value {}", a.format),
+                    )
+                })?;
+            out.attributes.insert(
+                a.attribute_index,
+                VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index),
+            );
+        }
+    }
+    Ok(Some(out))
 }
 
 fn read_options(opts: *const GarnetxV4CompileOptions) -> Result<GarnetxV4CompileOptions, (i32, String)> {
@@ -311,7 +433,7 @@ pub extern "C" fn garnetx_v4_profile_fingerprint(
         if out_sha256.is_null() {
             return Err((GARNETX_RC_BAD_ARGS, "out_sha256 is null".to_owned()));
         }
-        let (device, multi_level_rt) = read_profile(profile)?;
+        let (device, multi_level_rt, _) = read_profile(profile)?;
         let fp = device_profile::profile_fingerprint_bytes(&device, multi_level_rt);
         unsafe {
             ptr::copy_nonoverlapping(fp.as_ptr(), out_sha256, 32);
@@ -385,7 +507,7 @@ pub extern "C" fn garnetx_v4_translate_stage(
         }
         let air_bytes = read_bytes(air, air_len, "air")?;
         let name = read_opt_utf8(entry_name, entry_name_len, "entry_name")?;
-        let (device, device_ml_rt) = read_profile(profile)?;
+        let (device, device_ml_rt, raw_profile) = read_profile(profile)?;
         let options = read_options(opts)?;
         let budget = options.budget();
 
@@ -405,10 +527,14 @@ pub extern "C" fn garnetx_v4_translate_stage(
 
         let standalone_forced = (options.flags & GARNETX_V4_OPT_STANDALONE_STAGE) != 0;
         let wide_buffers = (options.flags & GARNETX_V4_OPT_WIDE_BUFFERS) != 0;
+        let rt_curves = (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0;
+        let rt_motion = (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0;
+        let rt_ift = (options.flags & GARNETX_V4_OPT_RT_IFT) != 0;
+        let custom_inputs = wide_buffers || rt_curves || rt_motion || rt_ift;
         if stage == FunctionStage::Kernel && !standalone_forced {
             let mut desc = if !linked_slice.is_empty() {
                 let mut lf = LinkedFunctions::new();
-                let mut all_in_library = !wide_buffers;
+                let mut all_in_library = !custom_inputs;
                 for (i, lm) in linked_slice.iter().enumerate() {
                     if !all_in_library {
                         break;
@@ -431,7 +557,7 @@ pub extern "C" fn garnetx_v4_translate_stage(
                     fdesc.linked = lf;
                     ComputePipelineDescriptor::new(StageSource::Function(fdesc))
                 } else {
-                    // Bare AIR bitcode linked modules (or explicit wide >2 GiB buffer compilation).
+                    // Bare AIR bitcode linked modules or explicit custom lowering inputs.
                     let constants = FunctionConstantValues::defaults();
                     let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
                     let mut linked_bufs: Vec<(&str, &[u8])> = Vec::with_capacity(linked_slice.len());
@@ -452,6 +578,9 @@ pub extern "C" fn garnetx_v4_translate_stage(
                     if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
                         inputs.open_cl_mode = true;
                     }
+                    inputs.rt_curves = rt_curves;
+                    inputs.rt_motion = rt_motion;
+                    inputs.rt_ift = rt_ift;
                     if wide_buffers {
                         for idx in 0..31u32 {
                             inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
@@ -466,18 +595,23 @@ pub extern "C" fn garnetx_v4_translate_stage(
                     let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
                     ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
                 }
-            } else if wide_buffers {
+            } else if custom_inputs {
                 let entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
                 let mut inputs = LoweringInputs::new();
                 if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
                     inputs.open_cl_mode = true;
                 }
-                for idx in 0..31u32 {
-                    inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
-                        stage: metal2vulkan::pipeline::Stage::Kernel,
-                        class: metal2vulkan::pipeline::SlotClass::Buffer,
-                        index: idx,
-                    });
+                inputs.rt_curves = rt_curves;
+                inputs.rt_motion = rt_motion;
+                inputs.rt_ift = rt_ift;
+                if wide_buffers {
+                    for idx in 0..31u32 {
+                        inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
+                            stage: metal2vulkan::pipeline::Stage::Kernel,
+                            class: metal2vulkan::pipeline::SlotClass::Buffer,
+                            index: idx,
+                        });
+                    }
                 }
                 let (compiled_res, _) =
                     device.profile().compile_entry(&entry_desc, &inputs, &budget);
@@ -495,6 +629,7 @@ pub extern "C" fn garnetx_v4_translate_stage(
             let spv = pipeline.stage.spirv_bytes();
             let meta = metadata::serialize_compute_meta(
                 &device,
+                &raw_profile,
                 &pipeline,
                 &inspection.capabilities,
                 device_ml_rt,
@@ -524,6 +659,9 @@ pub extern "C" fn garnetx_v4_translate_stage(
         if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
             inputs.open_cl_mode = true;
         }
+        inputs.rt_curves = rt_curves;
+        inputs.rt_motion = rt_motion;
+        inputs.rt_ift = rt_ift;
         if wide_buffers {
             let pstage = match stage {
                 FunctionStage::Vertex => Some(metal2vulkan::pipeline::Stage::Vertex),
@@ -609,8 +747,9 @@ pub extern "C" fn garnetx_v4_translate_render(
         }
         let vbytes = read_bytes(vert_air, vert_air_len, "vert_air")?;
         let vname = read_opt_utf8(vert_name, vert_name_len, "vert_name")?;
-        let (device, device_ml_rt) = read_profile(profile)?;
+        let (device, device_ml_rt, raw_profile) = read_profile(profile)?;
         let options = read_options(opts)?;
+        let vertex_desc = read_vertex_descriptor(options.vertex_descriptor)?;
         let budget = options.budget();
 
         let mut caps = air_inspect::inspect_air_bytes(vbytes)
@@ -621,6 +760,9 @@ pub extern "C" fn garnetx_v4_translate_render(
         let mut desc = RenderPipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(vfn),
         ));
+        if let Some(vd) = vertex_desc {
+            desc.vertex_descriptor = Some(vd);
+        }
 
         let has_frag = !frag_air.is_null() && frag_air_len > 0;
         if has_frag {
@@ -683,8 +825,9 @@ pub extern "C" fn garnetx_v4_translate_render(
             .iter()
             .find(|s| s.stage == vk::ShaderStage::FRAGMENT);
 
-        let meta = metadata::serialize_render_meta(&device, &pipeline, &caps, device_ml_rt)
-            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+        let meta =
+            metadata::serialize_render_meta(&device, &raw_profile, &pipeline, &caps, device_ml_rt)
+                .map_err(|e| (GARNETX_RC_REFUSED, e))?;
 
         alloc_out_buffer(vert_stage.spirv_bytes(), out_vert_spv, out_vert_spv_len);
         if let Some(fs) = frag_stage {
@@ -856,6 +999,77 @@ pub extern "C" fn garnetx_v4_sampler_word(
         Ok(rc) => rc,
         Err(_) => GARNETX_RC_PANIC,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_rt_pipeline_profile(air: *const u8, air_len: usize) -> u32 {
+    if air.is_null() || air_len == 0 || air_len > MAX_INPUT_BYTES {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = unsafe { slice::from_raw_parts(air, air_len) };
+        rt_pipeline::rt_pipeline_profile(bytes)
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_lower_rt_raygen(
+    spv: *const u8,
+    spv_len: usize,
+    flags: u32,
+    out_spv: *mut *mut u8,
+    out_spv_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    ffi_guard(err, err_len, || {
+        if out_spv.is_null() || out_spv_len.is_null() {
+            return Err((GARNETX_RC_BAD_ARGS, "null output pointer".to_owned()));
+        }
+        unsafe {
+            *out_spv = ptr::null_mut();
+            *out_spv_len = 0;
+        }
+        let bytes = read_bytes(spv, spv_len, "spv")?;
+        let raygen = rt_pipeline::lower_rt_pipeline_raygen(bytes, flags)
+            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+        alloc_out_buffer(raygen, out_spv, out_spv_len);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_lower_rt_stage(
+    air: *const u8,
+    air_len: usize,
+    symbol: *const u8,
+    symbol_len: usize,
+    stage_kind: u32,
+    profile: *const GarnetxV4DeviceProfile,
+    out_spv: *mut *mut u8,
+    out_spv_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    ffi_guard(err, err_len, || {
+        if out_spv.is_null() || out_spv_len.is_null() {
+            return Err((GARNETX_RC_BAD_ARGS, "null output pointer".to_owned()));
+        }
+        unsafe {
+            *out_spv = ptr::null_mut();
+            *out_spv_len = 0;
+        }
+        let air_bytes = read_bytes(air, air_len, "air")?;
+        let sym = read_opt_utf8(symbol, symbol_len, "symbol")?
+            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, "symbol is required".to_owned()))?;
+        let (device, _, _) = read_profile(profile)?;
+        let budget = Budget::with_deadline(Instant::now().checked_add(Duration::from_millis(20_000)));
+        let out = rt_pipeline::lower_rt_stage(air_bytes, sym, stage_kind, &device, &budget)
+            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+        alloc_out_buffer(out, out_spv, out_spv_len);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

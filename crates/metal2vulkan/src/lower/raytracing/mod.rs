@@ -177,16 +177,23 @@ pub struct IntersectPlan {
     pub table: Option<u32>,
     /// A multi-level intersector's instance-id stores, `None` for any other.
     pub levels: Option<Box<LevelIds>>,
+    /// Sidecar metadata BDA slot when `tags.curve_data || tags.motion()` is lowered via Garnet's
+    /// `'RTCV'` / `'RTMG'` BDA sidecar buffer.
+    pub sidecar: Option<SlotRef>,
+    /// Whether custom linked IFT entries (`entry != NULL_WORD`) are accepted in ray-query mode.
+    pub rt_ift: bool,
 }
 
-/// Where a multi-level intersector writes the ids of the instances a hit traversed: the first
-/// element of its instance-id array and of its user-instance-id array, each a `u32` store through
-/// the call's thread pointer. A Vulkan top-level structure holds one level of instances, so a hit
-/// traverses exactly one instance: Metal's `instance_count` is 1 and its one id is the first element's.
+/// Where a multi-level intersector writes the ids of the instances a hit traversed: each level's
+/// `(instance_id, user_instance_id)` store through the call's thread pointers (`0` = outermost
+/// TLAS). Without `SPV_AMDX_multi_level_acceleration_structure` only slot `0` is written; with
+/// `MultiLevelAccelerationStructureAmdx` enabled, up to `min(max_levels - 1, 3)` levels are
+/// populated from `OpRayQueryGetIntersectionInstanceLevelAMDX` and
+/// `OpRayQueryGetIntersection*AtLevelAMDX`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelIds {
-    pub instance: IntrinsicStore,
-    pub user: IntrinsicStore,
+    pub slots: Vec<(IntrinsicStore, IntrinsicStore)>,
+    pub mlas: bool,
 }
 
 /// An upper estimate of an intersect call's words without its record's fields: the settings'
@@ -221,16 +228,23 @@ impl IntersectPlan {
         } else {
             0
         };
-        // The two ids' gets and stores, under the hit's branch.
+        // The per-level id gets and stores, under the hit's branch.
         let levels = self.levels.as_ref().map_or(0, |l| {
-            LEVEL_IDS_WORDS
-                .saturating_add(l.instance.words())
-                .saturating_add(l.user.words())
+            let mut total = LEVEL_IDS_WORDS.saturating_mul(u32::try_from(l.slots.len()).unwrap_or(1));
+            for (inst, user) in &l.slots {
+                total = total
+                    .saturating_add(inst.words())
+                    .saturating_add(user.words());
+            }
+            total
         });
+        let sidecar_words = (if self.tags.curve_data { 1000u32 } else { 0u32 })
+            .saturating_add(if self.tags.motion() { 1000u32 } else { 0u32 });
         INTERSECT_WORDS
             .saturating_add(INTERSECT_FIELD_WORDS.saturating_mul(fields))
             .saturating_add(table)
             .saturating_add(levels)
+            .saturating_add(sidecar_words)
     }
 }
 
@@ -1234,43 +1248,63 @@ fn intersect(
         |cx: &SelectCx<'_>, u: Unsupported| -> Error { u.naming(decl_name(cx, decl)).into() };
     let t = i.tags;
     // A ray query has no time: Vulkan traces motion only in ray tracing pipelines
-    // (`VK_NV_ray_tracing_motion_blur`). This decides first: no lowering of the rest of the
-    // call (its intersection function buffer among them) could trace it.
-    if t.motion() {
+    // (`VK_NV_ray_tracing_motion_blur`), unless Garnet's `'RTMG'` BDA sidecar motion lowering is
+    // explicitly opted in (`LoweringInputs::rt_motion`).
+    if t.motion() && !cx.inputs.rt_motion {
         return Err(refuse(
             cx,
             Unsupported::not_representable(Feature::RayTracing),
         ));
     }
-    if t.function_buffer {
+    if t.function_buffer && !cx.inputs.rt_ift {
         return Err(refuse(
             cx,
             Unsupported::not_implemented(Feature::IntersectionFunctionTable),
         ));
     }
-    if t.curve_data {
+    if t.curve_data && !cx.inputs.rt_curves {
         return Err(refuse(
             cx,
             Unsupported::not_implemented(Feature::RayTracing),
         ));
     }
+    if t.curve_data || t.motion() {
+        let enabled = &cx.profile.fields().enabled.features;
+        let missing: Vec<Capability> = [VkFeature::BufferDeviceAddress, VkFeature::ShaderInt64]
+            .into_iter()
+            .filter(|f| !enabled.contains(f))
+            .map(Capability::Feature)
+            .collect();
+        if !missing.is_empty() {
+            return Err(refuse(
+                cx,
+                Unsupported::needs_any_of(Feature::RayTracing, vec![missing]),
+            ));
+        }
+    }
     let arg = |role| i.index(role).and_then(|k| args.get(k)).copied();
     // The null table, or an entry argument's table read as words. A table of a stage that may link
-    // an intersection function would need that function's case.
-    let table = match arg(IntersectRole::Table) {
-        Some(Value::Inst(d)) if cx.body.insts.get(d).is_some_and(is_null_table) => None,
-        Some(v) => match cx.param(v).map(|b| &b.role) {
-            Some(ParamRole::IntersectionTable(a)) if !cx.entry.intersection_candidates => {
-                Some(table_of(a)?)
-            }
-            _ => {
-                return Err(refuse(
-                    cx,
-                    Unsupported::not_implemented(Feature::IntersectionFunctionTable),
-                ))
-            }
-        },
-        None => return Err(invariant("an intersect call without its table")),
+    // an intersection function requires `LoweringInputs::rt_ift`.
+    let table = if t.function_buffer {
+        None
+    } else {
+        match arg(IntersectRole::Table) {
+            Some(Value::Inst(d)) if cx.body.insts.get(d).is_some_and(is_null_table) => None,
+            Some(v) => match cx.param(v).map(|b| &b.role) {
+                Some(ParamRole::IntersectionTable(a))
+                    if !cx.entry.intersection_candidates || cx.inputs.rt_ift =>
+                {
+                    Some(table_of(a)?)
+                }
+                _ => {
+                    return Err(refuse(
+                        cx,
+                        Unsupported::not_implemented(Feature::IntersectionFunctionTable),
+                    ))
+                }
+            },
+            None => return Err(invariant("an intersect call without its table")),
+        }
     };
     // The structure is an entry argument whose level the tags name.
     let Some(b) = arg(IntersectRole::Structure).and_then(|s| cx.param(s)) else {
@@ -1320,6 +1354,17 @@ fn intersect(
         )?)),
         Instancing::None | Instancing::Single => None,
     };
+    let sidecar = if t.curve_data || t.motion() {
+        let s = SlotRef {
+            stage: cx.stage,
+            class: SlotClass::Buffer,
+            index: slot,
+        };
+        cx.push.insert(PushField::RtSidecarAddress(s));
+        Some(s)
+    } else {
+        None
+    };
     // The device computes the hit, and the conventions Metal has not been read on are this
     // lowering's: the artifact says so.
     cx.precision.insert(PrecisionNote::DeviceRayIntersection);
@@ -1329,6 +1374,8 @@ fn intersect(
         record,
         table,
         levels,
+        sidecar,
+        rt_ift: cx.inputs.rt_ift,
     })))
 }
 
@@ -1368,13 +1415,13 @@ fn level_ids(
         },
         _ => None,
     };
-    match levels {
+    let max_levels_n = match levels {
         None => return Err(malformed(IntrinsicError::ImmediateNotConstant)),
         Some(n) if !MAX_LEVELS.contains(&n) => {
             return Err(malformed(IntrinsicError::SignatureMismatch))
         }
-        Some(_) => {}
-    }
+        Some(n) => n,
+    };
     let word = match cx.entry.module.types().get(result) {
         Some(Type::Struct { fields, .. }) => fields.first().copied(),
         _ => None,
@@ -1388,10 +1435,37 @@ fn level_ids(
             "a multi-level intersect call without its id arrays",
         ));
     };
-    Ok(LevelIds {
-        instance: local::intrinsic_store(cx, ids, word, m)?,
-        user: local::intrinsic_store(cx, users, word, m)?,
-    })
+    let mlas = cx
+        .profile
+        .fields()
+        .enabled
+        .features
+        .contains(&VkFeature::MultiLevelAccelerationStructureAmdx);
+    // RADV GFX12 Rev 1 VK_AMDX_multi_level_acceleration_structure supports up to 3 instance levels.
+    const RADV_MLAS_MAX_LEVELS: usize = 3;
+    let target_slots = if mlas {
+        usize::try_from(max_levels_n.saturating_sub(1))
+            .unwrap_or(1)
+            .clamp(1, RADV_MLAS_MAX_LEVELS)
+    } else {
+        1
+    };
+    let mut slots = Vec::with_capacity(target_slots);
+    slots.push((
+        local::intrinsic_store(cx, ids, word, m)?,
+        local::intrinsic_store(cx, users, word, m)?,
+    ));
+    for k in 1..target_slots {
+        let byte_off = (k as u32).saturating_mul(4);
+        match (
+            local::intrinsic_store_offset(cx, ids, byte_off, word, m),
+            local::intrinsic_store_offset(cx, users, byte_off, word, m),
+        ) {
+            (Ok(inst_s), Ok(user_s)) => slots.push((inst_s, user_s)),
+            _ => break,
+        }
+    }
+    Ok(LevelIds { slots, mlas })
 }
 
 /// `extractvalue` of an intersect result: its member in the lowered record.

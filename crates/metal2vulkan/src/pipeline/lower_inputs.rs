@@ -787,6 +787,17 @@ pub struct LoweringInputs {
     /// held to its alignment, is ignored.
     #[cfg_attr(feature = "serde", serde(default))]
     pub word_bound_buffers: BTreeSet<SlotRef>,
+    /// Enable Metal 3.1 curve ray-query lowering via Garnet's `'RTCV'` BDA sidecar buffer.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rt_curves: bool,
+    /// Enable Metal 3.1 primitive/instance motion-blur ray-query lowering via Garnet's `'RTMG'`
+    /// BDA sidecar buffer.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rt_motion: bool,
+    /// Enable Metal 3.1 / 4 linked intersection function table & function-buffer ray-query
+    /// dispatch lowering.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rt_ift: bool,
 }
 
 /// One channel of the second output a fragment function writes for an attachment held with its

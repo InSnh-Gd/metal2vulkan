@@ -473,6 +473,15 @@ pub fn function_key(
         h.bytes(b"word-bound-buffers")
             .bytes(format!("{:?}", inputs.word_bound_buffers).as_bytes());
     }
+    if inputs.rt_curves {
+        h.bytes(b"rt-curves");
+    }
+    if inputs.rt_motion {
+        h.bytes(b"rt-motion");
+    }
+    if inputs.rt_ift {
+        h.bytes(b"rt-ift");
+    }
     // Appended only when present, so a stage that links nothing keeps its key: the tag's length
     // prefix keeps the encoding unambiguous.
     if !linked.is_empty() {

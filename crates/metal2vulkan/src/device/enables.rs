@@ -298,6 +298,7 @@ exposures! {
     Extension(&[E::ExtLineRasterization]) => [BresenhamLines];
     Extension(&[E::ExtMultiDraw]) => [MultiDraw];
     Extension(&[E::KhrRayQuery]) => [RayQuery];
+    Extension(&[E::AmdxMultiLevelAccelerationStructure]) => [MultiLevelAccelerationStructureAmdx];
     Extension(&[E::ExtMeshShader]) => [TaskShader, MeshShader];
     Extension(&[E::KhrAccelerationStructure]) => [AccelerationStructure];
     Extension(&[E::KhrPortabilitySubset]) => [
@@ -420,6 +421,9 @@ fn facts(ext: VkExtension) -> ExtensionFacts {
         // Ray queries. `VK_KHR_spirv_1_4`, `VK_EXT_descriptor_indexing`, and
         // `VK_KHR_buffer_device_address` are core at the 1.2 floor.
         E::KhrRayQuery => fact(true, None, &[(E::KhrAccelerationStructure, None)]),
+        E::AmdxMultiLevelAccelerationStructure => {
+            fact(true, None, &[(E::KhrAccelerationStructure, None)])
+        }
         E::KhrAccelerationStructure => fact(true, None, &[(E::KhrDeferredHostOperations, None)]),
         // Enabled only as another extension's requirement.
         E::KhrDeferredHostOperations => fact(false, None, &[]),

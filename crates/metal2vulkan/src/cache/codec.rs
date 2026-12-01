@@ -897,6 +897,7 @@ codec_enum! {
         IndirectBase,
         TextureLevelBase(f0),
         StencilBit,
+        RtSidecarAddress(f0),
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -986,6 +987,7 @@ codec_enum! {
         ShaderFloat8,
         PointPolygons,
         PipelineRobustness,
+        MultiLevelAccelerationStructureAmdx,
     }
     VkExtension {
         ExtRobustness2, ExtImageRobustness, ExtShaderAtomicFloat, ExtShaderAtomicFloat2,
@@ -1016,6 +1018,7 @@ codec_enum! {
         ExtMultiDraw,
         ExtShaderFloat8,
         ExtPipelineRobustness,
+        AmdxMultiLevelAccelerationStructure,
     }
     SubgroupOp { Basic, Vote, Arithmetic, Ballot, Shuffle, ShuffleRelative, Clustered, Quad }
     FloatWidth { F16, F32, F64 }
@@ -1095,6 +1098,7 @@ codec_enum! {
         KhrQuadControl,
         KhrPostDepthCoverage,
         ExtFloat8,
+        AmdxMultiLevelAccelerationStructure,
     }
     StageCreateFlag { RequireFullSubgroups, AllowVaryingSubgroupSize }
     Independence { Only32Bit, All, None }

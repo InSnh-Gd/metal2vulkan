@@ -80,7 +80,10 @@ use crate::spirv::builder::ops::ray::RayInit;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, TypeId, Value as SValue};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, GlslOp, RayQueryValue, Type as SType, UnOp};
+use crate::spirv::ir::{
+    BinOp, ConstBits, Constant, ConvOp, GlslOp, MemAccess, RayQueryAtLevelValue, RayQueryValue,
+    Type as SType, UnOp,
+};
 
 /// `CullBackFacingTrianglesKHR`.
 const CULL_BACK: u32 = 0x10;
@@ -168,6 +171,106 @@ fn f32c(fb: &mut FunctionBuilder<'_>, bits: u32) -> BResult<SValue> {
         bits: ConstBits(u64::from(bits)),
     })?;
     fb.module().const_value(c)
+}
+
+fn f32v(fb: &mut FunctionBuilder<'_>, v: f32) -> BResult<SValue> {
+    f32c(fb, v.to_bits())
+}
+
+fn u64c(fb: &mut FunctionBuilder<'_>, v: u64) -> BResult<SValue> {
+    let ty = fb.module().ty(SType::Int {
+        width: 64,
+        signed: false,
+    })?;
+    let c = fb.module().constant(Constant::Scalar {
+        ty,
+        bits: ConstBits(v),
+    })?;
+    fb.module().const_value(c)
+}
+
+fn u32_to_u64(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
+    let ty = fb.module().ty(SType::Int {
+        width: 64,
+        signed: false,
+    })?;
+    fb.convert(ConvOp::UConvert, x, ty)
+}
+
+fn bda_load(
+    fb: &mut FunctionBuilder<'_>,
+    addr: SValue,
+    ty: TypeId,
+    align: u32,
+) -> BResult<SValue> {
+    let p = fb.device_place_read_only(addr, ty)?;
+    fb.load(
+        p,
+        MemAccess {
+            aligned: Some(align),
+            ..MemAccess::default()
+        },
+    )
+}
+
+fn local_var_init(fb: &mut FunctionBuilder<'_>, ty: TypeId, init: SValue) -> BResult<SValue> {
+    let v = fb.local_var(ty, None)?;
+    let p = fb.var_ptr(v)?;
+    fb.store(p, init, MemAccess::default())?;
+    Ok(p)
+}
+
+fn splat3(fb: &mut FunctionBuilder<'_>, s: SValue) -> BResult<SValue> {
+    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let vec3 = fb.module().ty(SType::Vector { elem: f32_, len: 3 })?;
+    fb.composite_construct(vec3, &[s, s, s])
+}
+
+fn splat4(fb: &mut FunctionBuilder<'_>, s: SValue) -> BResult<SValue> {
+    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
+    fb.composite_construct(vec4, &[s, s, s, s])
+}
+
+fn load_vec3_bda(fb: &mut FunctionBuilder<'_>, base: SValue, byte_off: u64) -> BResult<SValue> {
+    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let vec3 = fb.module().ty(SType::Vector { elem: f32_, len: 3 })?;
+    let a0 = if byte_off == 0 {
+        base
+    } else {
+        let d = u64c(fb, byte_off)?;
+        fb.binary(BinOp::IAdd, base, d)?
+    };
+    let a1 = {
+        let d = u64c(fb, 4)?;
+        fb.binary(BinOp::IAdd, a0, d)?
+    };
+    let a2 = {
+        let d = u64c(fb, 8)?;
+        fb.binary(BinOp::IAdd, a0, d)?
+    };
+    let x = bda_load(fb, a0, f32_, 4)?;
+    let y = bda_load(fb, a1, f32_, 4)?;
+    let z = bda_load(fb, a2, f32_, 4)?;
+    fb.composite_construct(vec3, &[x, y, z])
+}
+
+/// Runtime state carried across `OpRayQueryProceedKHR` when Metal 3.1 curves (`'RTCV'`) or
+/// motion blur (`'RTMG'`) sidecar lowering is enabled.
+#[derive(Clone, Copy)]
+struct SidecarState {
+    bda: SValue,
+    curve_off: SValue,
+    motion_off: SValue,
+    tmin: SValue,
+    best_t: SValue,
+    curve_data: bool,
+    curve_param: Option<SValue>,
+    curve_hit: Option<SValue>,
+    motion_time: Option<SValue>,
+    motion_bary: Option<SValue>,
+    motion_ff: Option<SValue>,
+    motion_hit: Option<SValue>,
 }
 
 /// `a == k` for a `u32` value `a`.
@@ -336,6 +439,70 @@ fn intersect(
         Some(slot) => Some(table(cx, fb, slot)?),
         None => None,
     };
+    let sidecar_desc = match p.sidecar {
+        Some(slot) => Some(cx.push_field(fb, PushField::RtSidecarAddress(slot))?),
+        None => None,
+    };
+    let motion_time = if p.tags.motion() {
+        Some(get(cx, fb, IntersectRole::Time)?)
+    } else {
+        None
+    };
+    let sidecar = if let Some(desc) = sidecar_desc {
+        let lo = fb.composite_extract(desc, &[0, 0])?;
+        let hi = fb.composite_extract(desc, &[0, 1])?;
+        let c_off = fb.composite_extract(desc, &[0, 2])?;
+        let m_off = fb.composite_extract(desc, &[0, 3])?;
+        let lo64 = u32_to_u64(fb, lo)?;
+        let hi64 = u32_to_u64(fb, hi)?;
+        let sh32 = u64c(fb, 32)?;
+        let hi_sh = fb.binary(BinOp::ShiftLeftLogical, hi64, sh32)?;
+        let bda = fb.binary(BinOp::BitwiseOr, lo64, hi_sh)?;
+        let curve_off = u32_to_u64(fb, c_off)?;
+        let motion_off = u32_to_u64(fb, m_off)?;
+        let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+        let bool_ = fb.module().ty(SType::Bool)?;
+        let vec2 = fb.module().ty(SType::Vector { elem: f32_, len: 2 })?;
+        let fzero = f32v(fb, 0.0)?;
+        let bfalse = bool_c(fb, false)?;
+        let btrue = bool_c(fb, true)?;
+        let best_t = local_var_init(fb, f32_, tmax)?;
+        let (curve_param, curve_hit) = if p.tags.curve_data {
+            (
+                Some(local_var_init(fb, f32_, fzero)?),
+                Some(local_var_init(fb, bool_, bfalse)?),
+            )
+        } else {
+            (None, None)
+        };
+        let (motion_bary, motion_ff, motion_hit) = if p.tags.motion() {
+            let z2 = fb.composite_construct(vec2, &[fzero, fzero])?;
+            (
+                Some(local_var_init(fb, vec2, z2)?),
+                Some(local_var_init(fb, bool_, btrue)?),
+                Some(local_var_init(fb, bool_, bfalse)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        Some(SidecarState {
+            bda,
+            curve_off,
+            motion_off,
+            tmin,
+            best_t,
+            curve_data: p.tags.curve_data,
+            curve_param,
+            curve_hit,
+            motion_time,
+            motion_bary,
+            motion_ff,
+            motion_hit,
+        })
+    } else {
+        None
+    };
+    let rt_ift = p.rt_ift;
     let (flags, cull_all, ccw) = flags(fb, &settings)?;
     let valid = ray_valid(fb, origin, direction, tmin, tmax)?;
     let traced = fb.unary(UnOp::LogicalNot, cull_all)?;
@@ -374,8 +541,10 @@ fn intersect(
         }
         out
     };
-    // A multi-level intersector also carries out the hit and its instance's two ids.
+    // A multi-level intersector also carries out the hit and its instance ids (1-level fallback)
+    // or hardware level count (SPV_AMDX_multi_level_acceleration_structure).
     let levels = p.levels.is_some();
+    let mlas = p.levels.as_deref().is_some_and(|l| l.mlas);
     let (no, nought) = (bool_c(fb, false)?, u32c(fb, 0)?);
     let mut fault = None;
     let merged = fb.if_(
@@ -384,13 +553,21 @@ fn intersect(
         Box::new(
             move |fb: &mut FunctionBuilder<'_>, fault: &mut Option<ResultField>| {
                 fb.ray_query_initialize(query, ray)?;
-                traverse(fb, query, table)?;
-                let (record, hit) = committed(fb, query, &fields, ccw, record_ty, fault)?;
+                traverse(fb, query, table, rt_ift, sidecar)?;
+                let (record, hit) =
+                    committed(fb, query, &fields, ccw, record_ty, mlas, sidecar, fault)?;
                 let mut out = vec![record];
                 if levels {
-                    let id = fb.ray_query_get(query, RayQueryValue::InstanceId, true)?;
-                    let user = fb.ray_query_get(query, RayQueryValue::InstanceCustomIndex, true)?;
-                    out.extend([hit, id, user]);
+                    if mlas {
+                        let lvl_cnt =
+                            fb.ray_query_get(query, RayQueryValue::InstanceLevelAmdx, true)?;
+                        out.extend([hit, lvl_cnt]);
+                    } else {
+                        let id = fb.ray_query_get(query, RayQueryValue::InstanceId, true)?;
+                        let user =
+                            fb.ray_query_get(query, RayQueryValue::InstanceCustomIndex, true)?;
+                        out.extend([hit, id, user]);
+                    }
                 }
                 Ok(ArmEnd::FallThrough(out))
             },
@@ -399,7 +576,11 @@ fn intersect(
             move |_: &mut FunctionBuilder<'_>, _: &mut Option<ResultField>| {
                 let mut out = vec![zero];
                 if levels {
-                    out.extend([no, nought, nought]);
+                    if mlas {
+                        out.extend([no, nought]);
+                    } else {
+                        out.extend([no, nought, nought]);
+                    }
                 }
                 Ok(ArmEnd::FallThrough(out))
             },
@@ -417,18 +598,63 @@ fn intersect(
     let Some(ids) = p.levels.as_deref() else {
         return Ok(());
     };
+    if ids.mlas {
+        let [_, hit, lvl_cnt] = merged.0.as_slice() else {
+            return Err(cx.fail("a multi-level AMDX traversal without its level count"));
+        };
+        let (hit, lvl_cnt) = (*hit, *lvl_cnt);
+        let slots = ids.slots.clone();
+        fb.if_(
+            cx,
+            hit,
+            Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
+                for (k, (inst_store, user_store)) in slots.into_iter().enumerate() {
+                    let k_val = u32c(fb, k as u32)?;
+                    let in_lvl = fb.binary(BinOp::ULessThan, k_val, lvl_cnt)?;
+                    fb.if_(
+                        cx,
+                        in_lvl,
+                        Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
+                            let id_k = fb.ray_query_get_at_level(
+                                query,
+                                RayQueryAtLevelValue::InstanceId,
+                                true,
+                                k_val,
+                            )?;
+                            let user_k = fb.ray_query_get_at_level(
+                                query,
+                                RayQueryAtLevelValue::InstanceCustomIndex,
+                                true,
+                                k_val,
+                            )?;
+                            local::emit_intrinsic_store(cx, fb, &inst_store, id_k)?;
+                            local::emit_intrinsic_store(cx, fb, &user_store, user_k)?;
+                            Ok(ArmEnd::FallThrough(Vec::new()))
+                        }),
+                        None,
+                    )?;
+                }
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            }),
+            None,
+        )?;
+        return Ok(());
+    }
     let [_, hit, id, user] = merged.0.as_slice() else {
         return Err(cx.fail("a multi-level traversal without its ids"));
     };
     let (hit, id, user) = (*hit, *id, *user);
+    let Some((inst_store, user_store)) = ids.slots.first().cloned() else {
+        return Err(cx.fail("a multi-level traversal without its first id slot"));
+    };
     // A hit traversed one instance (the binder builds one level): Metal writes its ids at the first
     // element of each array; a miss writes none.
     fb.if_(
         cx,
         hit,
         Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
-            local::emit_intrinsic_store(cx, fb, &ids.instance, id)?;
-            local::emit_intrinsic_store(cx, fb, &ids.user, user)?;
+            local::emit_intrinsic_store(cx, fb, &inst_store, id)?;
+            local::emit_intrinsic_store(cx, fb, &user_store, user)?;
             Ok(ArmEnd::FallThrough(Vec::new()))
         }),
         None,
@@ -457,25 +683,27 @@ fn table_accepts(
     fb: &mut FunctionBuilder<'_>,
     query: SValue,
     table: (View, SValue),
+    rt_ift: bool,
 ) -> BResult<SValue> {
     let index = fb.ray_query_get(
         query,
         RayQueryValue::InstanceShaderBindingTableRecordOffset,
         false,
     )?;
-    entry_accepts(fb, table, index)
+    entry_accepts(fb, table, index, rt_ift)
 }
 
 /// Whether the table (`view`, its words starting at word `base`, laid out as `pipeline::table`
 /// says) accepts a candidate triangle at entry `index`: the table is unbound (its present word
 /// is [`FunctionHandle::NULL_WORD`], as in a zero-filled neutral buffer), or `index` is below
 /// its size and the entry's word is [`FunctionHandle::RESERVED_WORD`], the opaque triangle
-/// function (module docs). Every word is read within the bound range; an entry past the size or
-/// the range reads as null.
+/// function (or any non-null handle when `rt_ift` is enabled). Every word is read within the bound
+/// range; an entry past the size or the range reads as null.
 fn entry_accepts(
     fb: &mut FunctionBuilder<'_>,
     (view, base): (View, SValue),
     index: SValue,
+    rt_ift: bool,
 ) -> BResult<SValue> {
     let global = fb.module().global_value(view.global)?;
     let len = fb.array_length(global, 0)?;
@@ -493,8 +721,12 @@ fn entry_accepts(
     let null = u32c(fb, FunctionHandle::NULL_WORD)?;
     let entry = fb.select(in_table, entry, null)?;
     let unbound = is(fb, present, FunctionHandle::NULL_WORD)?;
-    let opaque = is(fb, entry, FunctionHandle::RESERVED_WORD)?;
-    fb.binary(BinOp::LogicalOr, unbound, opaque)
+    let accepted = if rt_ift {
+        fb.binary(BinOp::INotEqual, entry, null)?
+    } else {
+        is(fb, entry, FunctionHandle::RESERVED_WORD)?
+    };
+    fb.binary(BinOp::LogicalOr, unbound, accepted)
 }
 
 /// Word `base + word`.
@@ -503,12 +735,437 @@ fn word_after(fb: &mut FunctionBuilder<'_>, base: SValue, word: u32) -> BResult<
     fb.binary(BinOp::IAdd, base, word)
 }
 
+/// Evaluate an AABB candidate against Garnet's `'RTCV'` cubic-Bezier curve sidecar
+/// (`garnet_rt_curves.h`: 48B `rdna4rt_curve_meta_hdr_t` + 80B `rdna4rt_curve_seg_gpu_t`).
+fn emit_curve_aabb_candidate(
+    fb: &mut FunctionBuilder<'_>,
+    query: SValue,
+    sc: SidecarState,
+) -> BResult<()> {
+    let (Some(curve_param), Some(curve_hit)) = (sc.curve_param, sc.curve_hit) else {
+        return Ok(());
+    };
+    let u32_ = fb.uint_ty(32)?;
+    let u64_ = fb.module().ty(SType::Int {
+        width: 64,
+        signed: false,
+    })?;
+    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let vec3 = fb.module().ty(SType::Vector { elem: f32_, len: 3 })?;
+    let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
+
+    let geom_id = fb.ray_query_get(query, RayQueryValue::GeometryIndex, false)?;
+    let prim_id = fb.ray_query_get(query, RayQueryValue::PrimitiveIndex, false)?;
+    let g64 = u32_to_u64(fb, geom_id)?;
+    let hdr_stride = u64c(fb, 48)?;
+    let hdr_off = fb.binary(BinOp::IMul, g64, hdr_stride)?;
+    let hdr_base = fb.binary(BinOp::IAdd, sc.bda, sc.curve_off)?;
+    let hdr_addr = fb.binary(BinOp::IAdd, hdr_base, hdr_off)?;
+    let magic = bda_load(fb, hdr_addr, u32_, 4)?;
+    let off32 = u64c(fb, 32)?;
+    let seg_off_addr = fb.binary(BinOp::IAdd, hdr_addr, off32)?;
+    let seg_table_off = bda_load(fb, seg_off_addr, u64_, 8)?;
+    let magic_ok = is(fb, magic, 0x5254_4356)?; // 'RTCV'
+    let z64 = u64c(fb, 0)?;
+    let seg_ok = fb.binary(BinOp::INotEqual, seg_table_off, z64)?;
+    let ok = fb.binary(BinOp::LogicalAnd, magic_ok, seg_ok)?;
+
+    fb.if_(
+        &mut (),
+        ok,
+        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            let p64 = u32_to_u64(fb, prim_id)?;
+            let seg_stride = u64c(fb, 80)?;
+            let seg_disp = fb.binary(BinOp::IMul, p64, seg_stride)?;
+            let seg_base = fb.binary(BinOp::IAdd, sc.bda, seg_table_off)?;
+            let seg_addr = fb.binary(BinOp::IAdd, seg_base, seg_disp)?;
+
+            let c16 = u64c(fb, 16)?;
+            let c32 = u64c(fb, 32)?;
+            let c48 = u64c(fb, 48)?;
+            let c64 = u64c(fb, 64)?;
+            let c68 = u64c(fb, 68)?;
+            let b0 = bda_load(fb, seg_addr, vec4, 16)?;
+            let a1 = fb.binary(BinOp::IAdd, seg_addr, c16)?;
+            let b1 = bda_load(fb, a1, vec4, 16)?;
+            let a2 = fb.binary(BinOp::IAdd, seg_addr, c32)?;
+            let b2 = bda_load(fb, a2, vec4, 16)?;
+            let a3 = fb.binary(BinOp::IAdd, seg_addr, c48)?;
+            let b3 = bda_load(fb, a3, vec4, 16)?;
+            let at0 = fb.binary(BinOp::IAdd, seg_addr, c64)?;
+            let t0 = bda_load(fb, at0, f32_, 4)?;
+            let at1 = fb.binary(BinOp::IAdd, seg_addr, c68)?;
+            let t1 = bda_load(fb, at1, f32_, 4)?;
+
+            let ro = fb.ray_query_get(query, RayQueryValue::ObjectRayOrigin, false)?;
+            let rd = fb.ray_query_get(query, RayQueryValue::ObjectRayDirection, false)?;
+            let rd_len2 = fb.binary(BinOp::Dot, rd, rd)?;
+            let eps = f32v(fb, 1e-12)?;
+            let rd_ok = fb.binary(BinOp::FOrdGreaterThan, rd_len2, eps)?;
+            fb.if_(
+                &mut (),
+                rd_ok,
+                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                    let zero_u = u32c(fb, 0)?;
+                    let step_var = local_var_init(fb, u32_, zero_u)?;
+                    let nsteps = u32c(fb, 8)?;
+                    let one_u = u32c(fb, 1)?;
+                    let one_f = f32v(fb, 1.0)?;
+                    let three_f = f32v(fb, 3.0)?;
+                    let half_f = f32v(fb, 0.5)?;
+                    let inv_n = f32v(fb, 0.125)?;
+                    let zero_f = f32v(fb, 0.0)?;
+                    let t_span = fb.binary(BinOp::FSub, t1, t0)?;
+
+                    fb.loop_(
+                        &mut (),
+                        LoopSpec::default(),
+                        Box::new(move |fb: &mut FunctionBuilder<'_>, ctx: &mut (), lc: &LoopCtx| {
+                            let i = fb.load(step_var, MemAccess::default())?;
+                            let done = fb.binary(BinOp::UGreaterThanEqual, i, nsteps)?;
+                            fb.if_(
+                                ctx,
+                                done,
+                                Box::new(|fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                                    lc.break_(fb)?;
+                                    Ok(ArmEnd::Exits)
+                                }),
+                                None,
+                            )?;
+                            let next_i = fb.binary(BinOp::IAdd, i, one_u)?;
+                            fb.store(step_var, next_i, MemAccess::default())?;
+
+                            let fi = fb.convert(ConvOp::ConvertUToF, i, f32_)?;
+                            let u_num = fb.binary(BinOp::FAdd, fi, half_f)?;
+                            let u = fb.binary(BinOp::FMul, u_num, inv_n)?;
+                            let om = fb.binary(BinOp::FSub, one_f, u)?;
+                            let om2 = fb.binary(BinOp::FMul, om, om)?;
+                            let om3 = fb.binary(BinOp::FMul, om2, om)?;
+                            let u2 = fb.binary(BinOp::FMul, u, u)?;
+                            let u3 = fb.binary(BinOp::FMul, u2, u)?;
+                            let w1_t = fb.binary(BinOp::FMul, three_f, om2)?;
+                            let w1 = fb.binary(BinOp::FMul, w1_t, u)?;
+                            let w2_t = fb.binary(BinOp::FMul, three_f, om)?;
+                            let w2 = fb.binary(BinOp::FMul, w2_t, u2)?;
+
+                            let s0 = splat4(fb, om3)?;
+                            let s1 = splat4(fb, w1)?;
+                            let s2 = splat4(fb, w2)?;
+                            let s3 = splat4(fb, u3)?;
+                            let p0 = fb.binary(BinOp::FMul, b0, s0)?;
+                            let p1 = fb.binary(BinOp::FMul, b1, s1)?;
+                            let p2 = fb.binary(BinOp::FMul, b2, s2)?;
+                            let p3 = fb.binary(BinOp::FMul, b3, s3)?;
+                            let p01 = fb.binary(BinOp::FAdd, p0, p1)?;
+                            let p23 = fb.binary(BinOp::FAdd, p2, p3)?;
+                            let pt = fb.binary(BinOp::FAdd, p01, p23)?;
+
+                            let px = fb.composite_extract(pt, &[0])?;
+                            let py = fb.composite_extract(pt, &[1])?;
+                            let pz = fb.composite_extract(pt, &[2])?;
+                            let pr = fb.composite_extract(pt, &[3])?;
+                            let p3v = fb.composite_construct(vec3, &[px, py, pz])?;
+
+                            let rel = fb.binary(BinOp::FSub, p3v, ro)?;
+                            let proj = fb.binary(BinOp::Dot, rel, rd)?;
+                            let tau = fb.binary(BinOp::FDiv, proj, rd_len2)?;
+                            let tau3 = splat3(fb, tau)?;
+                            let step_v = fb.binary(BinOp::FMul, rd, tau3)?;
+                            let closest = fb.binary(BinOp::FAdd, ro, step_v)?;
+                            let diff = fb.binary(BinOp::FSub, closest, p3v)?;
+                            let dist2 = fb.binary(BinOp::Dot, diff, diff)?;
+                            let r2 = fb.binary(BinOp::FMul, pr, pr)?;
+                            let inside = fb.binary(BinOp::FOrdLessThanEqual, dist2, r2)?;
+
+                            fb.if_(
+                                ctx,
+                                inside,
+                                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                                    let rem = fb.binary(BinOp::FSub, r2, dist2)?;
+                                    let rem = fb.glsl(GlslOp::FMax, &[rem, zero_f])?;
+                                    let dt2 = fb.binary(BinOp::FDiv, rem, rd_len2)?;
+                                    let dt = fb.glsl(GlslOp::Sqrt, &[dt2])?;
+                                    let t_near = fb.binary(BinOp::FSub, tau, dt)?;
+                                    let t_far = fb.binary(BinOp::FAdd, tau, dt)?;
+                                    let use_far =
+                                        fb.binary(BinOp::FOrdLessThan, t_near, sc.tmin)?;
+                                    let t_hit = fb.select(use_far, t_far, t_near)?;
+                                    let cur_best =
+                                        fb.load(sc.best_t, MemAccess::default())?;
+                                    let ge_min = fb.binary(
+                                        BinOp::FOrdGreaterThanEqual,
+                                        t_hit,
+                                        sc.tmin,
+                                    )?;
+                                    let le_max =
+                                        fb.binary(BinOp::FOrdLessThan, t_hit, cur_best)?;
+                                    let hit_ok =
+                                        fb.binary(BinOp::LogicalAnd, ge_min, le_max)?;
+                                    fb.if_(
+                                        &mut (),
+                                        hit_ok,
+                                        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                                            fb.store(sc.best_t, t_hit, MemAccess::default())?;
+                                            let du = fb.binary(BinOp::FMul, t_span, u)?;
+                                            let u_glob = fb.binary(BinOp::FAdd, t0, du)?;
+                                            fb.store(
+                                                curve_param,
+                                                u_glob,
+                                                MemAccess::default(),
+                                            )?;
+                                            let yes = bool_c(fb, true)?;
+                                            fb.store(curve_hit, yes, MemAccess::default())?;
+                                            fb.ray_query_generate(query, t_hit)?;
+                                            Ok(ArmEnd::FallThrough(Vec::new()))
+                                        }),
+                                        None,
+                                    )?;
+                                    Ok(ArmEnd::FallThrough(Vec::new()))
+                                }),
+                                None,
+                            )?;
+                            Ok(())
+                        }),
+                    )?;
+                    Ok(ArmEnd::FallThrough(Vec::new()))
+                }),
+                None,
+            )?;
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        }),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Evaluate an AABB candidate against Garnet's `'RTMG'` motion-blur sidecar
+/// (`garnet_rt_motion.h`: 48B `rdna4rt_motion_geom_hdr_t` + 36B keyframe triangles).
+fn emit_motion_aabb_candidate(
+    fb: &mut FunctionBuilder<'_>,
+    query: SValue,
+    sc: SidecarState,
+) -> BResult<()> {
+    let (Some(eval_time), Some(motion_bary), Some(motion_ff), Some(motion_hit)) =
+        (sc.motion_time, sc.motion_bary, sc.motion_ff, sc.motion_hit)
+    else {
+        return Ok(());
+    };
+    let u32_ = fb.uint_ty(32)?;
+    let u64_ = fb.module().ty(SType::Int {
+        width: 64,
+        signed: false,
+    })?;
+    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let vec2 = fb.module().ty(SType::Vector { elem: f32_, len: 2 })?;
+
+    let geom_id = fb.ray_query_get(query, RayQueryValue::GeometryIndex, false)?;
+    let prim_id = fb.ray_query_get(query, RayQueryValue::PrimitiveIndex, false)?;
+    let g64 = u32_to_u64(fb, geom_id)?;
+    let hdr_stride = u64c(fb, 48)?;
+    let hdr_off = fb.binary(BinOp::IMul, g64, hdr_stride)?;
+    let hdr_base = fb.binary(BinOp::IAdd, sc.bda, sc.motion_off)?;
+    let hdr_addr = fb.binary(BinOp::IAdd, hdr_base, hdr_off)?;
+
+    let magic = bda_load(fb, hdr_addr, u32_, 4)?;
+    let o4 = u64c(fb, 4)?;
+    let o8 = u64c(fb, 8)?;
+    let o12 = u64c(fb, 12)?;
+    let o16 = u64c(fb, 16)?;
+    let o20 = u64c(fb, 20)?;
+    let o24 = u64c(fb, 24)?;
+    let o28 = u64c(fb, 28)?;
+    let o32 = u64c(fb, 32)?;
+    let o40 = u64c(fb, 40)?;
+    let a4 = fb.binary(BinOp::IAdd, hdr_addr, o4)?;
+    let geom_kind = bda_load(fb, a4, u32_, 4)?;
+    let a8 = fb.binary(BinOp::IAdd, hdr_addr, o8)?;
+    let nkf = bda_load(fb, a8, u32_, 4)?;
+    let a12 = fb.binary(BinOp::IAdd, hdr_addr, o12)?;
+    let prim_count = bda_load(fb, a12, u32_, 4)?;
+    let a16 = fb.binary(BinOp::IAdd, hdr_addr, o16)?;
+    let start_border = bda_load(fb, a16, u32_, 4)?;
+    let a20 = fb.binary(BinOp::IAdd, hdr_addr, o20)?;
+    let end_border = bda_load(fb, a20, u32_, 4)?;
+    let a24 = fb.binary(BinOp::IAdd, hdr_addr, o24)?;
+    let start_time = bda_load(fb, a24, f32_, 4)?;
+    let a28 = fb.binary(BinOp::IAdd, hdr_addr, o28)?;
+    let end_time = bda_load(fb, a28, f32_, 4)?;
+    let a32 = fb.binary(BinOp::IAdd, hdr_addr, o32)?;
+    let data_off = bda_load(fb, a32, u64_, 8)?;
+    let a40 = fb.binary(BinOp::IAdd, hdr_addr, o40)?;
+    let prim_stride = bda_load(fb, a40, u32_, 4)?;
+
+    let magic_ok = is(fb, magic, 0x5254_4D47)?; // 'RTMG'
+    let is_tri = is(fb, geom_kind, 0)?;
+    let two_u = u32c(fb, 2)?;
+    let zero_u64 = u64c(fb, 0)?;
+    let kf_ok = fb.binary(BinOp::UGreaterThanEqual, nkf, two_u)?;
+    let pid_ok = fb.binary(BinOp::ULessThan, prim_id, prim_count)?;
+    let data_ok = fb.binary(BinOp::INotEqual, data_off, zero_u64)?;
+    let o0 = fb.binary(BinOp::LogicalAnd, magic_ok, is_tri)?;
+    let o1 = fb.binary(BinOp::LogicalAnd, kf_ok, pid_ok)?;
+    let o2 = fb.binary(BinOp::LogicalAnd, o0, o1)?;
+    let hdr_ok = fb.binary(BinOp::LogicalAnd, o2, data_ok)?;
+
+    fb.if_(
+        &mut (),
+        hdr_ok,
+        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            let lt_start = fb.binary(BinOp::FOrdLessThan, eval_time, start_time)?;
+            let gt_end = fb.binary(BinOp::FOrdGreaterThan, eval_time, end_time)?;
+            let sb_van = is(fb, start_border, 1)?;
+            let eb_van = is(fb, end_border, 1)?;
+            let v0 = fb.binary(BinOp::LogicalAnd, lt_start, sb_van)?;
+            let v1 = fb.binary(BinOp::LogicalAnd, gt_end, eb_van)?;
+            let vanished = fb.binary(BinOp::LogicalOr, v0, v1)?;
+            let active = fb.unary(UnOp::LogicalNot, vanished)?;
+
+            fb.if_(
+                &mut (),
+                active,
+                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                    let c0 = fb.select(lt_start, start_time, eval_time)?;
+                    let clamped = fb.select(gt_end, end_time, c0)?;
+                    let span = fb.binary(BinOp::FSub, end_time, start_time)?;
+                    let fzero = f32v(fb, 0.0)?;
+                    let fone = f32v(fb, 1.0)?;
+                    let span_pos = fb.binary(BinOp::FOrdGreaterThan, span, fzero)?;
+                    let safe_span = fb.select(span_pos, span, fone)?;
+                    let num = fb.binary(BinOp::FSub, clamped, start_time)?;
+                    let u_raw = fb.binary(BinOp::FDiv, num, safe_span)?;
+                    let u_cl = fb.glsl(GlslOp::FMax, &[u_raw, fzero])?;
+                    let u_cl = fb.glsl(GlslOp::FMin, &[u_cl, fone])?;
+                    let zero_u = u32c(fb, 0)?;
+                    let one_u = u32c(fb, 1)?;
+                    let last = fb.binary(BinOp::ISub, nkf, one_u)?;
+                    let last_f = fb.convert(ConvOp::ConvertUToF, last, f32_)?;
+                    let scaled = fb.binary(BinOp::FMul, u_cl, last_f)?;
+                    let at_end = fb.binary(BinOp::FOrdGreaterThanEqual, scaled, last_f)?;
+                    let k_fl = fb.convert(ConvOp::ConvertFToU, scaled, u32_)?;
+                    let k0 = fb.select(at_end, last, k_fl)?;
+                    let k0_p1 = fb.binary(BinOp::IAdd, k0, one_u)?;
+                    let k1 = fb.select(at_end, last, k0_p1)?;
+                    let k0_f = fb.convert(ConvOp::ConvertUToF, k0, f32_)?;
+                    let al_raw = fb.binary(BinOp::FSub, scaled, k0_f)?;
+                    let alpha = fb.select(at_end, fzero, al_raw)?;
+                    let alpha = fb.select(span_pos, alpha, fzero)?;
+                    let k0 = fb.select(span_pos, k0, zero_u)?;
+                    let k1 = fb.select(span_pos, k1, zero_u)?;
+
+                    let base = fb.binary(BinOp::IAdd, sc.bda, data_off)?;
+                    let pc64 = u32_to_u64(fb, prim_count)?;
+                    let pid64 = u32_to_u64(fb, prim_id)?;
+                    let st64 = u32_to_u64(fb, prim_stride)?;
+                    let k0_64 = u32_to_u64(fb, k0)?;
+                    let k1_64 = u32_to_u64(fb, k1)?;
+                    let k0_idx = {
+                        let t = fb.binary(BinOp::IMul, k0_64, pc64)?;
+                        fb.binary(BinOp::IAdd, t, pid64)?
+                    };
+                    let k1_idx = {
+                        let t = fb.binary(BinOp::IMul, k1_64, pc64)?;
+                        fb.binary(BinOp::IAdd, t, pid64)?
+                    };
+                    let off0 = fb.binary(BinOp::IMul, k0_idx, st64)?;
+                    let off1 = fb.binary(BinOp::IMul, k1_idx, st64)?;
+                    let addr0 = fb.binary(BinOp::IAdd, base, off0)?;
+                    let addr1 = fb.binary(BinOp::IAdd, base, off1)?;
+
+                    let a_splat = splat3(fb, alpha)?;
+                    let lerp3 = |fb: &mut FunctionBuilder<'_>,
+                                 p0: SValue,
+                                 p1: SValue|
+                     -> BResult<SValue> {
+                        let d = fb.binary(BinOp::FSub, p1, p0)?;
+                        let m = fb.binary(BinOp::FMul, d, a_splat)?;
+                        fb.binary(BinOp::FAdd, p0, m)
+                    };
+                    let p0a = load_vec3_bda(fb, addr0, 0)?;
+                    let p0b = load_vec3_bda(fb, addr1, 0)?;
+                    let tv0 = lerp3(fb, p0a, p0b)?;
+                    let p1a = load_vec3_bda(fb, addr0, 12)?;
+                    let p1b = load_vec3_bda(fb, addr1, 12)?;
+                    let tv1 = lerp3(fb, p1a, p1b)?;
+                    let p2a = load_vec3_bda(fb, addr0, 24)?;
+                    let p2b = load_vec3_bda(fb, addr1, 24)?;
+                    let tv2 = lerp3(fb, p2a, p2b)?;
+
+                    let ro = fb.ray_query_get(query, RayQueryValue::ObjectRayOrigin, false)?;
+                    let rd = fb.ray_query_get(query, RayQueryValue::ObjectRayDirection, false)?;
+                    let e1 = fb.binary(BinOp::FSub, tv1, tv0)?;
+                    let e2 = fb.binary(BinOp::FSub, tv2, tv0)?;
+                    let h = fb.glsl(GlslOp::Cross, &[rd, e2])?;
+                    let det = fb.binary(BinOp::Dot, e1, h)?;
+                    let abs_det = fb.glsl(GlslOp::FAbs, &[det])?;
+                    let eps = f32v(fb, 1e-10)?;
+                    let det_ok = fb.binary(BinOp::FOrdGreaterThan, abs_det, eps)?;
+
+                    fb.if_(
+                        &mut (),
+                        det_ok,
+                        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                            let inv_det = fb.binary(BinOp::FDiv, fone, det)?;
+                            let s = fb.binary(BinOp::FSub, ro, tv0)?;
+                            let sh = fb.binary(BinOp::Dot, s, h)?;
+                            let bu = fb.binary(BinOp::FMul, sh, inv_det)?;
+                            let q = fb.glsl(GlslOp::Cross, &[s, e1])?;
+                            let rq = fb.binary(BinOp::Dot, rd, q)?;
+                            let bv = fb.binary(BinOp::FMul, rq, inv_det)?;
+                            let eq = fb.binary(BinOp::Dot, e2, q)?;
+                            let t_hit = fb.binary(BinOp::FMul, eq, inv_det)?;
+
+                            let bu_ok = fb.binary(BinOp::FOrdGreaterThanEqual, bu, fzero)?;
+                            let bv_ok = fb.binary(BinOp::FOrdGreaterThanEqual, bv, fzero)?;
+                            let bsum = fb.binary(BinOp::FAdd, bu, bv)?;
+                            let bsum_ok = fb.binary(BinOp::FOrdLessThanEqual, bsum, fone)?;
+                            let cur_best = fb.load(sc.best_t, MemAccess::default())?;
+                            let t_lo = fb.binary(BinOp::FOrdGreaterThanEqual, t_hit, sc.tmin)?;
+                            let t_hi = fb.binary(BinOp::FOrdLessThan, t_hit, cur_best)?;
+                            let c0 = fb.binary(BinOp::LogicalAnd, bu_ok, bv_ok)?;
+                            let c1 = fb.binary(BinOp::LogicalAnd, bsum_ok, t_lo)?;
+                            let c2 = fb.binary(BinOp::LogicalAnd, c0, c1)?;
+                            let hit_ok = fb.binary(BinOp::LogicalAnd, c2, t_hi)?;
+
+                            fb.if_(
+                                &mut (),
+                                hit_ok,
+                                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                                    fb.store(sc.best_t, t_hit, MemAccess::default())?;
+                                    let bary = fb.composite_construct(vec2, &[bu, bv])?;
+                                    fb.store(motion_bary, bary, MemAccess::default())?;
+                                    let ff = fb.binary(BinOp::FOrdGreaterThan, det, fzero)?;
+                                    fb.store(motion_ff, ff, MemAccess::default())?;
+                                    let yes = bool_c(fb, true)?;
+                                    fb.store(motion_hit, yes, MemAccess::default())?;
+                                    fb.ray_query_generate(query, t_hit)?;
+                                    Ok(ArmEnd::FallThrough(Vec::new()))
+                                }),
+                                None,
+                            )?;
+                            Ok(ArmEnd::FallThrough(Vec::new()))
+                        }),
+                        None,
+                    )?;
+                    Ok(ArmEnd::FallThrough(Vec::new()))
+                }),
+                None,
+            )?;
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        }),
+        None,
+    )?;
+    Ok(())
+}
+
 /// Proceed until traversal completes, committing every triangle candidate the table accepts
-/// (every one through the null table, `table` `None`).
+/// (every one through the null table, `table` `None`), and evaluating curve (`'RTCV'`) or motion
+/// (`'RTMG'`) AABB candidates when a sidecar state is active.
 fn traverse(
     fb: &mut FunctionBuilder<'_>,
     query: SValue,
     table: Option<(View, SValue)>,
+    rt_ift: bool,
+    sidecar: Option<SidecarState>,
 ) -> BResult<()> {
     fb.loop_(
         &mut (),
@@ -526,13 +1183,13 @@ fn traverse(
                     }),
                     None,
                 )?;
-                // Candidate type 0 is a (non-opaque) triangle; 1, a bounding box, stays
-                // uncommitted without an intersection function.
+                // Candidate type 0 is a (non-opaque) triangle; 1 is a bounding box (curve/motion
+                // sidecar or procedural AABB).
                 let kind = fb.ray_query_get(query, RayQueryValue::Type, false)?;
                 let triangle = is(fb, kind, 0)?;
                 let commit = match table {
                     Some(t) => {
-                        let accepts = table_accepts(fb, query, t)?;
+                        let accepts = table_accepts(fb, query, t, rt_ift)?;
                         fb.binary(BinOp::LogicalAnd, triangle, accepts)?
                     }
                     None => triangle,
@@ -546,6 +1203,26 @@ fn traverse(
                     }),
                     None,
                 )?;
+                if let Some(sc) = sidecar {
+                    let is_aabb = is(fb, kind, 1)?;
+                    let z64 = u64c(fb, 0)?;
+                    let has_sc = fb.binary(BinOp::INotEqual, sc.bda, z64)?;
+                    let run_sc = fb.binary(BinOp::LogicalAnd, is_aabb, has_sc)?;
+                    fb.if_(
+                        ctx,
+                        run_sc,
+                        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                            if sc.curve_data {
+                                emit_curve_aabb_candidate(fb, query, sc)?;
+                            }
+                            if sc.motion_time.is_some() {
+                                emit_motion_aabb_candidate(fb, query, sc)?;
+                            }
+                            Ok(ArmEnd::FallThrough(Vec::new()))
+                        }),
+                        None,
+                    )?;
+                }
                 Ok(())
             },
         ),
@@ -560,27 +1237,78 @@ fn committed(
     fields: &[(ResultField, TypeId)],
     ccw: SValue,
     record_ty: TypeId,
+    mlas: bool,
+    sidecar: Option<SidecarState>,
     fault: &mut Option<ResultField>,
 ) -> BResult<(SValue, SValue)> {
     let get = |fb: &mut FunctionBuilder<'_>, v| fb.ray_query_get(query, v, true);
     let mut parts = Vec::with_capacity(fields.len());
     let mut kind = None;
+    let mut raw_kind = None;
     let mut transforms = [None, None];
+    let is_gen_curve = |fb: &mut FunctionBuilder<'_>, rk: SValue| -> BResult<SValue> {
+        if let Some(ch) = sidecar.and_then(|s| s.curve_hit) {
+            let is_gen = is(fb, rk, 2)?;
+            let ch_v = fb.load(ch, MemAccess::default())?;
+            fb.binary(BinOp::LogicalAnd, is_gen, ch_v)
+        } else {
+            bool_c(fb, false)
+        }
+    };
+    let is_gen_motion = |fb: &mut FunctionBuilder<'_>, rk: SValue| -> BResult<SValue> {
+        if let Some(mh) = sidecar.and_then(|s| s.motion_hit) {
+            let is_gen = is(fb, rk, 2)?;
+            let mh_v = fb.load(mh, MemAccess::default())?;
+            fb.binary(BinOp::LogicalAnd, is_gen, mh_v)
+        } else {
+            bool_c(fb, false)
+        }
+    };
     for (f, member) in fields {
         let x = match f {
             ResultField::Type => {
                 let k = get(fb, RayQueryValue::Type)?;
-                kind = Some(k);
-                k
+                raw_kind = Some(k);
+                let mut metal_k = k;
+                if sidecar.and_then(|s| s.curve_hit).is_some() {
+                    let gc = is_gen_curve(fb, k)?;
+                    let c3 = u32c(fb, 3)?;
+                    metal_k = fb.select(gc, c3, metal_k)?;
+                }
+                if sidecar.and_then(|s| s.motion_hit).is_some() {
+                    let gm = is_gen_motion(fb, k)?;
+                    let c1 = u32c(fb, 1)?;
+                    metal_k = fb.select(gm, c1, metal_k)?;
+                }
+                kind = Some(metal_k);
+                metal_k
             }
             ResultField::Distance => get(fb, RayQueryValue::T)?,
             ResultField::PrimitiveId => get(fb, RayQueryValue::PrimitiveIndex)?,
             ResultField::GeometryId => get(fb, RayQueryValue::GeometryIndex)?,
             ResultField::InstanceId => get(fb, RayQueryValue::InstanceId)?,
             ResultField::UserInstanceId => get(fb, RayQueryValue::InstanceCustomIndex)?,
-            ResultField::Barycentrics => get(fb, RayQueryValue::Barycentrics)?,
+            ResultField::Barycentrics => {
+                let hw = get(fb, RayQueryValue::Barycentrics)?;
+                if let (Some(mb), Some(rk)) = (sidecar.and_then(|s| s.motion_bary), raw_kind) {
+                    let gm = is_gen_motion(fb, rk)?;
+                    let mv = fb.load(mb, MemAccess::default())?;
+                    fb.select(gm, mv, hw)?
+                } else {
+                    hw
+                }
+            }
             ResultField::FrontFacing => {
-                let front = get(fb, RayQueryValue::FrontFace)?;
+                let hw = get(fb, RayQueryValue::FrontFace)?;
+                let front = if let (Some(mf), Some(rk)) =
+                    (sidecar.and_then(|s| s.motion_ff), raw_kind)
+                {
+                    let gm = is_gen_motion(fb, rk)?;
+                    let mv = fb.load(mf, MemAccess::default())?;
+                    fb.select(gm, mv, hw)?
+                } else {
+                    hw
+                };
                 fb.binary(BinOp::LogicalNotEqual, front, ccw)?
             }
             ResultField::WorldToObject(n) | ResultField::ObjectToWorld(n) => {
@@ -600,16 +1328,36 @@ fn committed(
                 };
                 fb.composite_extract(m, &[u32::from(*n)])?
             }
-            // A hit traversed the one instance level a Vulkan top-level structure holds; a miss is
-            // zero with every other field.
+            // With SPV_AMDX_multi_level_acceleration_structure, read the true hardware hierarchy
+            // level count; otherwise a hit traversed the one instance level a Vulkan TLAS holds.
             ResultField::InstanceCount => {
-                let one = fb.module().constant(Constant::Scalar {
-                    ty: *member,
-                    bits: ConstBits(1),
-                })?;
-                fb.module().const_value(one)?
+                if mlas {
+                    let raw = get(fb, RayQueryValue::InstanceLevelAmdx)?;
+                    if *member == fb.uint_ty(32)? {
+                        raw
+                    } else {
+                        fb.convert(ConvOp::UConvert, raw, *member)?
+                    }
+                } else {
+                    let one = fb.module().constant(Constant::Scalar {
+                        ty: *member,
+                        bits: ConstBits(1),
+                    })?;
+                    fb.module().const_value(one)?
+                }
             }
-            ResultField::PrimitiveData | ResultField::CurveParameter => {
+            ResultField::CurveParameter => {
+                if let Some(cp) = sidecar.and_then(|s| s.curve_param) {
+                    fb.load(cp, MemAccess::default())?
+                } else {
+                    *fault = Some(*f);
+                    let zero = fb.module().constant(Constant::Null { ty: record_ty })?;
+                    let zero = fb.module().const_value(zero)?;
+                    let no = bool_c(fb, false)?;
+                    return Ok((zero, no));
+                }
+            }
+            ResultField::PrimitiveData => {
                 *fault = Some(*f);
                 let zero = fb.module().constant(Constant::Null { ty: record_ty })?;
                 let zero = fb.module().const_value(zero)?;

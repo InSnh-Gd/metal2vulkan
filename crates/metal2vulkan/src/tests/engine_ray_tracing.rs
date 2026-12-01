@@ -2124,3 +2124,231 @@ fn a_count_of_anything_but_an_instance_argument_is_refused() {
         }
     }
 }
+
+/// With `VkFeature::MultiLevelAccelerationStructureAmdx` enabled, a multi-level intersector emits
+/// `SPV_AMDX_multi_level_acceleration_structure` (`5192`, `5197`, `5198`, `5199`) and populates
+/// per-level instance/custom-id slots up to `min(max_levels - 1, 3)`.
+#[test]
+fn radv_mlas_emits_spv_amdx_at_level_ops() {
+    use crate::device::requirements::VkExtension;
+    use crate::spv::{Capability as SpvCap, Op};
+    let Some(bc) = assemble("mlas-amdx", &multi_level_kernel("3", "instance")) else {
+        return;
+    };
+    let mut p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
+        .expect("lavapipe");
+    p.edit(|f| {
+        f.enabled
+            .features
+            .insert(VkFeature::MultiLevelAccelerationStructureAmdx);
+        f.enabled
+            .extensions
+            .insert(VkExtension::AmdxMultiLevelAccelerationStructure);
+    });
+    let compiled = compile(&bc, "k", &p).expect("mlas compiles");
+    let (_, words) =
+        crate::pipeline::testing::link_standalone(&compiled, &p).expect("mlas links");
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    crate::spirv_binary::parse_bytes(&bytes).expect("mlas SPIR-V binary parses cleanly");
+    let insts = module_insts(&words);
+    assert!(
+        insts.iter().any(|i| {
+            i.op == Op::Capability as u32
+                && i.operands == [SpvCap::RayQueryMultiLevelAccelerationStructureAMDX as u32]
+        }),
+        "missing RayQueryMultiLevelAccelerationStructureAMDX capability (5192)"
+    );
+    assert!(
+        insts
+            .iter()
+            .any(|i| i.op == Op::RayQueryGetIntersectionInstanceLevelAMDX as u32),
+        "missing OpRayQueryGetIntersectionInstanceLevelAMDX (5197)"
+    );
+    assert!(
+        insts
+            .iter()
+            .any(|i| i.op == Op::RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX as u32),
+        "missing OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX (5198)"
+    );
+    assert!(
+        insts
+            .iter()
+            .any(|i| i.op == Op::RayQueryGetIntersectionInstanceIdAtLevelAMDX as u32),
+        "missing OpRayQueryGetIntersectionInstanceIdAtLevelAMDX (5199)"
+    );
+    // Verify extension string is emitted.
+    let ext_bytes: Vec<u8> = insts
+        .iter()
+        .filter(|i| i.op == Op::Extension as u32)
+        .flat_map(|i| i.operands.iter().flat_map(|w| w.to_le_bytes()))
+        .collect();
+    assert!(
+        String::from_utf8_lossy(&ext_bytes).contains("SPV_AMDX_multi_level_acceleration_structure"),
+        "missing SPV_AMDX_multi_level_acceleration_structure extension"
+    );
+}
+
+/// Opt-in curve lowering (`rt_curves = true`) translates `air.intersect.curve_data`, requests
+/// `PushField::RtSidecarAddress`, emits `OpRayQueryGenerateIntersectionKHR` for `'RTCV'` curves,
+/// and passes `spirv-val`.
+#[test]
+fn opt_in_curves_emits_rtcv_sidecar_and_validates() {
+    let result = "{ i32, float, i32, i32, ptr addrspace(1), float }";
+    let callee = "air.intersect.curve_data";
+    let args =
+        format!("{RAY}, ptr addrspace(1) %1, ptr addrspace(1) %t, ptr null, i64 0, {SETTINGS}");
+    let operands = format!(
+        "<3 x float>, <3 x float>, float, float, ptr addrspace(1), ptr addrspace(1), ptr, i64, \
+         {SETTINGS_TYPES}"
+    );
+    let body = format!(
+        "  %t = call ptr addrspace(1) @air.get_null_intersection_function_table()\n  %r = call \
+         {result} @{callee}({args})\n  %ty = extractvalue {result} %r, 0\n  store i32 %ty, ptr \
+         addrspace(1) %0, align 4\n  %u = extractvalue {result} %r, 5\n  %ub = bitcast float %u \
+         to i32\n  %p1 = getelementptr i32, ptr addrspace(1) %0, i64 1\n  store i32 %ub, ptr \
+         addrspace(1) %p1, align 4\n  ret void\n"
+    );
+    let text = kernel_with(
+        ", ptr addrspace(1) %1",
+        &[structure(1, "primitive")],
+        &body,
+        &call_decls(result, callee, &operands),
+    );
+    let Some(bc) = assemble("curves-optin", &text) else {
+        return;
+    };
+    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
+        .expect("lavapipe");
+    let mut inputs = LowerInputs::new();
+    inputs.rt_curves = true;
+    let mut m = meter();
+    let compiled = compile_bitcode(
+        &bc,
+        EntryRef::Name("k"),
+        &FunctionConstantValues::defaults(),
+        &p,
+        &inputs,
+        &mut m,
+        SPIRV_WORDS,
+    )
+    .expect("opt-in curve kernel compiles");
+    assert!(
+        compiled
+            .interface
+            .push
+            .fields
+            .iter()
+            .any(|f| matches!(f.field, PushField::RtSidecarAddress(_))),
+        "missing RtSidecarAddress push field"
+    );
+    let (_, words) = link_and_validate(&compiled, &p).expect("curve SPIR-V passes spirv-val");
+    let dis = spirv_dis(&words);
+    assert!(
+        dis.contains("OpRayQueryGenerateIntersectionKHR"),
+        "missing OpRayQueryGenerateIntersectionKHR:\n{dis}"
+    );
+}
+
+/// Opt-in motion lowering (`rt_motion = true`) translates `primitive_motion`, requests
+/// `PushField::RtSidecarAddress`, emits `OpRayQueryGenerateIntersectionKHR` for `'RTMG'` motion
+/// sidecars, and passes `spirv-val`.
+#[test]
+fn opt_in_motion_emits_rtmg_sidecar_and_validates() {
+    let result = TRIANGLE_DATA;
+    let callee = "air.intersect.triangle_data.primitive_motion";
+    let args = format!(
+        "{RAY}, ptr addrspace(1) %1, float 0.5, ptr addrspace(1) %t, ptr null, i64 0, {SETTINGS}"
+    );
+    let operands = format!(
+        "<3 x float>, <3 x float>, float, float, ptr addrspace(1), float, ptr addrspace(1), ptr, \
+         i64, {SETTINGS_TYPES}"
+    );
+    let text = kernel_with(
+        ", ptr addrspace(1) %1",
+        &[structure(1, "primitive")],
+        &call_body(result, callee, &args),
+        &call_decls(result, callee, &operands),
+    );
+    let Some(bc) = assemble("motion-optin", &text) else {
+        return;
+    };
+    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
+        .expect("lavapipe");
+    let mut inputs = LowerInputs::new();
+    inputs.rt_motion = true;
+    let mut m = meter();
+    let compiled = compile_bitcode(
+        &bc,
+        EntryRef::Name("k"),
+        &FunctionConstantValues::defaults(),
+        &p,
+        &inputs,
+        &mut m,
+        SPIRV_WORDS,
+    )
+    .expect("opt-in motion kernel compiles");
+    assert!(
+        compiled
+            .interface
+            .push
+            .fields
+            .iter()
+            .any(|f| matches!(f.field, PushField::RtSidecarAddress(_))),
+        "missing RtSidecarAddress push field"
+    );
+    let (_, words) = link_and_validate(&compiled, &p).expect("motion SPIR-V passes spirv-val");
+    let dis = spirv_dis(&words);
+    assert!(
+        dis.contains("OpRayQueryGenerateIntersectionKHR"),
+        "missing OpRayQueryGenerateIntersectionKHR:\n{dis}"
+    );
+}
+
+/// Opt-in IFT lowering (`rt_ift = true`) translates `intersection_function_buffer` calls and
+/// passes `spirv-val`.
+#[test]
+fn opt_in_ift_function_buffer_validates() {
+    let result = TRIANGLE_DATA;
+    let callee = "air.intersect.intersection_function_buffer.triangle_data";
+    let args = format!(
+        "{RAY}, ptr addrspace(1) %1, ptr addrspace(1) %2, i64 64, i64 8, ptr null, i64 0, \
+         {SETTINGS}, i32 0, i32 1"
+    );
+    let operands = format!(
+        "<3 x float>, <3 x float>, float, float, ptr addrspace(1), ptr addrspace(1), i64, i64, \
+         ptr, i64, {SETTINGS_TYPES}, i32, i32"
+    );
+    let text = kernel_with(
+        ", ptr addrspace(1) %1, ptr addrspace(1) %2",
+        &[
+            structure(1, "primitive"),
+            buffer(2, "air.read", "functions"),
+        ],
+        &call_body(result, callee, &args),
+        &call_decls(result, callee, &operands),
+    );
+    let Some(bc) = assemble("ift-optin", &text) else {
+        return;
+    };
+    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
+        .expect("lavapipe");
+    let mut inputs = LowerInputs::new();
+    inputs.rt_ift = true;
+    let mut m = meter();
+    let compiled = compile_bitcode(
+        &bc,
+        EntryRef::Name("k"),
+        &FunctionConstantValues::defaults(),
+        &p,
+        &inputs,
+        &mut m,
+        SPIRV_WORDS,
+    )
+    .expect("opt-in IFT function-buffer kernel compiles");
+    let (_, words) = link_and_validate(&compiled, &p).expect("IFT SPIR-V passes spirv-val");
+    let dis = spirv_dis(&words);
+    assert!(
+        dis.contains("OpRayQueryProceedKHR"),
+        "missing OpRayQueryProceedKHR:\n{dis}"
+    );
+}

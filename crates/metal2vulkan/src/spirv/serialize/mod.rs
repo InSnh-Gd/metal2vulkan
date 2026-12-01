@@ -2075,7 +2075,9 @@ impl Ser<'_> {
             } => w.inst(Op::SetMeshOutputsEXT, &[v(*vertices)?, v(*primitives)?]),
             Inst::RayQuery(op) => {
                 let o = match op {
-                    RayQueryInst::Initialize { .. } | RayQueryInst::Confirm { .. } => {
+                    RayQueryInst::Initialize { .. }
+                    | RayQueryInst::Confirm { .. }
+                    | RayQueryInst::Generate { .. } => {
                         let mut o = Vec::with_capacity(8);
                         op.for_each_value(|x| o.push(x));
                         o.iter().map(|x| v(*x)).collect::<BResult<Vec<u32>>>()?
@@ -2084,6 +2086,12 @@ impl Ser<'_> {
                     RayQueryInst::Get { query, which, .. } => {
                         with(head()?, &[v(*query)?, self.cid(*which)?])
                     }
+                    RayQueryInst::GetAtLevel {
+                        query,
+                        which,
+                        level,
+                        ..
+                    } => with(head()?, &[v(*query)?, self.cid(*which)?, v(*level)?]),
                 };
                 w.inst(op.to_spirv(), &o)
             }

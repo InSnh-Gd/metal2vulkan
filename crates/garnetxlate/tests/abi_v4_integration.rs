@@ -16,10 +16,13 @@ use std::slice;
 
 use garnetxlate::device_profile::{FEAT_ACCEL_STRUCT, FEAT_MULTI_LEVEL_RT, FEAT_RAY_QUERY};
 use garnetxlate::{
-    garnetx_abi_version, garnetx_free, garnetx_v4_inspect_air, garnetx_v4_profile_fingerprint,
+    garnetx_abi_version, garnetx_free, garnetx_v4_inspect_air, garnetx_v4_lower_rt_raygen,
+    garnetx_v4_lower_rt_stage, garnetx_v4_profile_fingerprint, garnetx_v4_rt_pipeline_profile,
     garnetx_v4_sampler_word, garnetx_v4_specialize_spirv, garnetx_v4_texture_word,
     garnetx_v4_translate_render, garnetx_v4_translate_stage, GarnetxV4CompileOptions,
-    GarnetxV4DeviceProfile, GarnetxV4LinkedModule, GARNETX_RC_OK,
+    GarnetxV4DeviceProfile, GarnetxV4LinkedModule, GarnetxV4VertexAttribute,
+    GarnetxV4VertexBufferLayout, GarnetxV4VertexDescriptor, GARNETX_RC_OK, GARNETX_RC_REFUSED,
+    GARNETX_V4_OPT_RT_CURVES, GARNETX_V4_OPT_RT_IFT, GARNETX_V4_OPT_RT_MOTION,
     GARNETX_V4_OPT_STANDALONE_STAGE,
 };
 
@@ -446,12 +449,42 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
     assert_eq!(json["capabilities"]["max_rt_levels"], 3);
     garnetx_free(jptr, jlen);
 
-    // With RayQuery unlocked under IdentityDomains, multi-level RT AIR translates to valid SPIR-V.
+    // 1. Without FEAT_MULTI_LEVEL_RT: 1-level fallback validates cleanly with upstream spirv-val.
+    let mut p_single = p;
+    p_single.feature_flags &= !FEAT_MULTI_LEVEL_RT;
     let mut spv_ptr = ptr::null_mut();
     let mut spv_len = 0usize;
     let mut meta_ptr = ptr::null_mut();
     let mut meta_len = 0usize;
     let opts = GarnetxV4CompileOptions::default();
+    let rc_s = garnetx_v4_translate_stage(
+        bc.as_ptr(),
+        bc.len(),
+        ptr::null(),
+        0,
+        ptr::null(),
+        0,
+        &p_single,
+        &opts,
+        &mut spv_ptr,
+        &mut spv_len,
+        &mut meta_ptr,
+        &mut meta_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_s, GARNETX_RC_OK, "translate single-level fallback failed: {}", err_str(&err));
+    let spv_s = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+    run_spirv_val(spv_s);
+    garnetx_free(spv_ptr, spv_len);
+    garnetx_free(meta_ptr, meta_len);
+
+    // 2. With FEAT_MULTI_LEVEL_RT: emits RADV Rev 1 SPV_AMDX_multi_level_acceleration_structure
+    // (Capability 5192 + ops 5197/5198/5199) and records multi-level RT in bind_plan.
+    spv_ptr = ptr::null_mut();
+    spv_len = 0;
+    meta_ptr = ptr::null_mut();
+    meta_len = 0;
     let rc_t = garnetx_v4_translate_stage(
         bc.as_ptr(),
         bc.len(),
@@ -470,14 +503,573 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
     );
     assert_eq!(rc_t, GARNETX_RC_OK, "translate ml_rt_kernel failed: {}", err_str(&err));
     let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
-    run_spirv_val(spv);
+    assert!(spv.len() >= 20 && spv.len() % 4 == 0);
+    let words: Vec<u32> = spv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut ops = Vec::new();
+    let mut has_cap_5192 = false;
+    let mut at = 5usize;
+    while at < words.len() {
+        let wc = (words[at] >> 16) as usize;
+        let op = (words[at] & 0xffff) as u16;
+        ops.push(op);
+        if op == 17 && wc == 2 && words[at + 1] == 5192 {
+            has_cap_5192 = true;
+        }
+        at += wc;
+    }
+    assert!(has_cap_5192, "expected RayQueryMultiLevelAccelerationStructureAMDX (5192)");
+    assert!(ops.contains(&5197), "expected OpRayQueryGetIntersectionInstanceLevelAMDX (5197)");
+    assert!(ops.contains(&5198), "expected OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX (5198)");
+    assert!(ops.contains(&5199), "expected OpRayQueryGetIntersectionInstanceIdAtLevelAMDX (5199)");
     let meta: serde_json::Value =
         serde_json::from_slice(unsafe { slice::from_raw_parts(meta_ptr, meta_len) }).unwrap();
     assert_eq!(meta["uses_multi_level_rt"], true);
     assert_eq!(meta["max_rt_levels"], 3);
     assert_eq!(meta["device_multi_level_rt_enabled"], true);
+    assert_eq!(meta["bind_plan"]["uses_multi_level_rt"], 1);
+    assert_eq!(meta["bind_plan"]["max_rt_levels"], 3);
+    // Multi-level SPV_AMDX ray-query kernels must fail closed in lower_rt_raygen (stay on ray query).
+    let mut rg_ptr = ptr::null_mut();
+    let mut rg_len = 0usize;
+    let rc_rg = garnetx_v4_lower_rt_raygen(
+        spv.as_ptr(),
+        spv.len(),
+        0,
+        &mut rg_ptr,
+        &mut rg_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_rg, GARNETX_RC_REFUSED);
+    assert!(rg_ptr.is_null());
     garnetx_free(spv_ptr, spv_len);
     garnetx_free(meta_ptr, meta_len);
+}
+
+#[test]
+fn vertex_descriptor_stage_in_translates_and_validates() {
+    assert_eq!(std::mem::size_of::<GarnetxV4CompileOptions>(), 72);
+    let vert_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define { <4 x float>, <4 x float> } @vs_main(<4 x float> %pos, <3 x float> %col) {
+entry:
+  %c0 = extractelement <3 x float> %col, i64 0
+  %c1 = extractelement <3 x float> %col, i64 1
+  %c2 = extractelement <3 x float> %col, i64 2
+  %v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %c0, i64 0
+  %v1 = insertelement <4 x float> %v0, float %c1, i64 1
+  %v2 = insertelement <4 x float> %v1, float %c2, i64 2
+  %r0 = insertvalue { <4 x float>, <4 x float> } poison, <4 x float> %pos, 0
+  %r1 = insertvalue { <4 x float>, <4 x float> } %r0, <4 x float> %v2, 1
+  ret { <4 x float>, <4 x float> } %r1
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @vs_main, !1, !2}
+!1 = !{!3, !4}
+!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!4 = !{!"air.vertex_output", !"user(col)", !"air.arg_type_name", !"float4"}
+!2 = !{!5, !6}
+!5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float3", !"air.arg_name", !"col"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let frag_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define <4 x float> @fs_main(<4 x float> %col) {
+entry:
+  ret <4 x float> %col
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @fs_main, !1, !2}
+!1 = !{!3}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!2 = !{!4}
+!4 = !{i32 0, !"air.fragment_input", !"user(col)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"col"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let vbc = assemble_ll_text(vert_ll);
+    let fbc = assemble_ll_text(frag_ll);
+    let p = GarnetxV4DeviceProfile::default_radv();
+
+    // Attribute 0 = Float4 (raw 31) in buffer 0 stride 32; Attribute 1 = UChar3Normalized (raw 8)
+    // in buffer 0 offset 16 (shader-side pulled when non-native, or native vertex fetch).
+    let layouts = [GarnetxV4VertexBufferLayout {
+        buffer_index: 0,
+        stride: 32,
+        step_function: 1, // MTLVertexStepFunctionPerVertex
+        step_rate: 1,
+    }];
+    let attrs = [
+        GarnetxV4VertexAttribute {
+            attribute_index: 0,
+            format: 31, // MTLVertexFormatFloat4
+            offset: 0,
+            buffer_index: 0,
+        },
+        GarnetxV4VertexAttribute {
+            attribute_index: 1,
+            format: 8, // MTLVertexFormatUChar3Normalized (3-component -> shader-side pull)
+            offset: 16,
+            buffer_index: 0,
+        },
+    ];
+    let vd = GarnetxV4VertexDescriptor {
+        struct_size: std::mem::size_of::<GarnetxV4VertexDescriptor>() as u32,
+        layout_count: layouts.len() as u32,
+        attribute_count: attrs.len() as u32,
+        reserved: 0,
+        layouts: layouts.as_ptr(),
+        attributes: attrs.as_ptr(),
+    };
+    let mut opts = GarnetxV4CompileOptions::default();
+    opts.color_format_count = 1;
+    opts.color_formats[0] = 80; // MTLPixelFormatBGRA8Unorm
+    opts.vertex_descriptor = &vd;
+
+    let mut vspv = ptr::null_mut();
+    let mut vlen = 0usize;
+    let mut fspv = ptr::null_mut();
+    let mut flen = 0usize;
+    let mut meta = ptr::null_mut();
+    let mut mlen = 0usize;
+    let mut err = [0i8; 512];
+    let rc = garnetx_v4_translate_render(
+        vbc.as_ptr(),
+        vbc.len(),
+        b"vs_main".as_ptr(),
+        7,
+        fbc.as_ptr(),
+        fbc.len(),
+        b"fs_main".as_ptr(),
+        7,
+        &p,
+        &opts,
+        &mut vspv,
+        &mut vlen,
+        &mut fspv,
+        &mut flen,
+        &mut meta,
+        &mut mlen,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc, GARNETX_RC_OK, "vertex descriptor render failed: {}", err_str(&err));
+    run_spirv_val(unsafe { slice::from_raw_parts(vspv, vlen) });
+    run_spirv_val(unsafe { slice::from_raw_parts(fspv, flen) });
+    let mjson: serde_json::Value =
+        serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) }).unwrap();
+    // Shader-side pulling for UChar3Normalized requests vertex buffer 0 push address or vertex binding.
+    let vstage = &mjson["bind_plan"]["stages"][0];
+    let has_pull_or_vb = !mjson["bind_plan"]["vertex_bindings"].as_array().unwrap().is_empty()
+        || vstage["push"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == 2 && e["slot_index"] == 0);
+    assert!(has_pull_or_vb, "expected vertex binding or shader-pull push field in {mjson}");
+    garnetx_free(vspv, vlen);
+    garnetx_free(fspv, flen);
+    garnetx_free(meta, mlen);
+}
+
+#[test]
+fn wave32_subgroup_f3_pins_group_non_uniform_kernel() {
+    let simd_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+declare float @air.simd_sum.f32(float)
+
+define void @simd_reduce(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %f = uitofp i32 %tid to float
+  %s = call float @air.simd_sum.f32(float %f)
+  %z = zext i32 %tid to i64
+  %p = getelementptr float, ptr addrspace(1) %out, i64 %z
+  store float %s, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @simd_reduce, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let bc = assemble_ll_text(simd_ll);
+    let p = GarnetxV4DeviceProfile::default_radv();
+    let opts = GarnetxV4CompileOptions::default();
+    let mut spv = ptr::null_mut();
+    let mut slen = 0usize;
+    let mut meta = ptr::null_mut();
+    let mut mlen = 0usize;
+    let mut err = [0i8; 512];
+    let rc = garnetx_v4_translate_stage(
+        bc.as_ptr(),
+        bc.len(),
+        ptr::null(),
+        0,
+        ptr::null(),
+        0,
+        &p,
+        &opts,
+        &mut spv,
+        &mut slen,
+        &mut meta,
+        &mut mlen,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc, GARNETX_RC_OK, "simd_reduce failed: {}", err_str(&err));
+    run_spirv_val(unsafe { slice::from_raw_parts(spv, slen) });
+    let mjson: serde_json::Value =
+        serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) }).unwrap();
+    let st = &mjson["bind_plan"]["stages"][0];
+    assert_eq!(st["required_subgroup_size"], 32, "expected Wave32 pin in {st}");
+    assert_eq!(st["require_full_subgroups"], 1, "expected full subgroups in {st}");
+    assert_eq!(st["allow_varying_subgroup_size"], 0, "VUID-02755: varying must be 0 when pinned");
+    garnetx_free(spv, slen);
+    garnetx_free(meta, mlen);
+}
+
+#[test]
+fn rt_curves_motion_and_ift_translate_via_c_abi_and_validate() {
+    let mut p = GarnetxV4DeviceProfile::default_radv();
+    p.feature_flags |= FEAT_RAY_QUERY | FEAT_ACCEL_STRUCT;
+
+    let cases: [(&str, u32, bool); 3] = [
+        (
+            r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+declare ptr addrspace(1) @air.get_null_intersection_function_table()
+declare { i32, float, i32, i32, ptr addrspace(1), float } @air.intersect.curve_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1), ptr addrspace(1), ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1)
+define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1) {
+  %t = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %r = call { i32, float, i32, i32, ptr addrspace(1), float } @air.intersect.curve_data(<3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 10.0, ptr addrspace(1) %1, ptr addrspace(1) %t, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 4, i32 -1, i32 -1, i32 0, i1 false)
+  %ty = extractvalue { i32, float, i32, i32, ptr addrspace(1), float } %r, 0
+  store i32 %ty, ptr addrspace(1) %0, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.primitive_acceleration_structure", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<>", !"air.arg_name", !"scene"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#,
+            GARNETX_V4_OPT_RT_CURVES,
+            true,
+        ),
+        (
+            r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+declare ptr addrspace(1) @air.get_null_intersection_function_table()
+declare { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } @air.intersect.triangle_data.primitive_motion(<3 x float>, <3 x float>, float, float, ptr addrspace(1), float, ptr addrspace(1), ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1)
+define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1) {
+  %t = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %r = call { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } @air.intersect.triangle_data.primitive_motion(<3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 10.0, ptr addrspace(1) %1, float 0.5, ptr addrspace(1) %t, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 1, i32 -1, i32 -1, i32 0, i1 false)
+  %ty = extractvalue { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } %r, 0
+  store i32 %ty, ptr addrspace(1) %0, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.primitive_acceleration_structure", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<>", !"air.arg_name", !"scene"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#,
+            GARNETX_V4_OPT_RT_MOTION,
+            true,
+        ),
+        (
+            r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+declare { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } @air.intersect.intersection_function_buffer.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1), ptr addrspace(1), i64, i64, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i32, i32)
+define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2) {
+  %r = call { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } @air.intersect.intersection_function_buffer.triangle_data(<3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 10.0, ptr addrspace(1) %1, ptr addrspace(1) %2, i64 64, i64 8, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 1, i32 -1, i32 -1, i32 0, i1 false, i32 0, i32 1)
+  %ty = extractvalue { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } %r, 0
+  store i32 %ty, ptr addrspace(1) %0, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.primitive_acceleration_structure", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<>", !"air.arg_name", !"scene"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"fns"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#,
+            GARNETX_V4_OPT_RT_IFT,
+            false,
+        ),
+    ];
+
+    for (ll, flag, expect_sidecar) in cases {
+        let bc = assemble_ll_text(ll);
+        let mut opts = GarnetxV4CompileOptions::default();
+        opts.flags = flag;
+        let mut spv = ptr::null_mut();
+        let mut slen = 0usize;
+        let mut meta = ptr::null_mut();
+        let mut mlen = 0usize;
+        let mut err = [0i8; 512];
+        let rc = garnetx_v4_translate_stage(
+            bc.as_ptr(),
+            bc.len(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+            &p,
+            &opts,
+            &mut spv,
+            &mut slen,
+            &mut meta,
+            &mut mlen,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc, GARNETX_RC_OK, "flag={flag} failed: {}", err_str(&err));
+        run_spirv_val(unsafe { slice::from_raw_parts(spv, slen) });
+        let mjson: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) }).unwrap();
+        if expect_sidecar {
+            let has_sc = mjson["bind_plan"]["stages"][0]["push"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == 32);
+            assert!(has_sc, "flag={flag} missing RtSidecarAddress (kind 32) in {mjson}");
+        }
+        garnetx_free(spv, slen);
+        garnetx_free(meta, mlen);
+    }
+}
+
+#[test]
+fn rt_pipeline_profile_raygen_and_stages_validate_with_spirv_val() {
+    let mut p = GarnetxV4DeviceProfile::default_radv();
+    p.feature_flags |= FEAT_RAY_QUERY | FEAT_ACCEL_STRUCT;
+
+    // 1. Single-level instanced triangle intersector -> profile TRIANGLE_SINGLE + RayGenerationKHR.
+    let tri_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+declare ptr addrspace(1) @air.get_null_intersection_function_table()
+declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @air.intersect.instancing.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1), i32, ptr addrspace(1), ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1)
+define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid) {
+  %x = uitofp i32 %tid to float
+  %o = insertelement <3 x float> <float 0.0, float 0.0, float -1.0>, float %x, i64 0
+  %t = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %r = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @air.intersect.instancing.triangle_data(<3 x float> %o, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %scene, i32 255, ptr addrspace(1) %t, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 1, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ty = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } %r, 0
+  %z = zext i32 %tid to i64
+  %q = getelementptr i32, ptr addrspace(1) %out, i64 %z
+  store i32 %ty, ptr addrspace(1) %q, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @trace_tri, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.instance_acceleration_structure", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<>", !"air.arg_name", !"scene"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let tri_bc = assemble_ll_text(tri_ll);
+    assert_eq!(
+        garnetx_v4_rt_pipeline_profile(tri_bc.as_ptr(), tri_bc.len()),
+        garnetxlate::rt_pipeline::RT_PROFILE_TRIANGLE_SINGLE
+    );
+    let mut spv = ptr::null_mut();
+    let mut slen = 0usize;
+    let mut meta = ptr::null_mut();
+    let mut mlen = 0usize;
+    let mut err = [0i8; 512];
+    let opts = GarnetxV4CompileOptions::default();
+    let rc = garnetx_v4_translate_stage(
+        tri_bc.as_ptr(),
+        tri_bc.len(),
+        ptr::null(),
+        0,
+        ptr::null(),
+        0,
+        &p,
+        &opts,
+        &mut spv,
+        &mut slen,
+        &mut meta,
+        &mut mlen,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc, GARNETX_RC_OK, "trace_tri translate failed: {}", err_str(&err));
+    let mut rg_ptr = ptr::null_mut();
+    let mut rg_len = 0usize;
+    let rc_rg = garnetx_v4_lower_rt_raygen(
+        spv,
+        slen,
+        0,
+        &mut rg_ptr,
+        &mut rg_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_rg, GARNETX_RC_OK, "lower_rt_raygen failed: {}", err_str(&err));
+    run_spirv_val(unsafe { slice::from_raw_parts(rg_ptr, rg_len) });
+    garnetx_free(rg_ptr, rg_len);
+    garnetx_free(spv, slen);
+    garnetx_free(meta, mlen);
+
+    // 2. IntersectionKHR stage (bounding_box callback) -> spirv-val!
+    let isect_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define { i1, float } @bbox_isect(<3 x float> %orig, <3 x float> %dir, float %tmin, float %tmax) {
+entry:
+  %mid = fmul float %tmax, 5.000000e-01
+  %ok = fcmp oge float %mid, %tmin
+  %r0 = insertvalue { i1, float } poison, i1 %ok, 0
+  %r1 = insertvalue { i1, float } %r0, float %mid, 1
+  ret { i1, float } %r1
+}
+!air.intersection = !{!0}
+!0 = !{ptr @bbox_isect, !1, !2}
+!1 = !{!3, !4}
+!3 = !{!"air.accept_intersection"}
+!4 = !{!"air.distance"}
+!2 = !{!5, !6, !7, !8}
+!5 = !{i32 0, !"air.origin"}
+!6 = !{i32 1, !"air.direction"}
+!7 = !{i32 2, !"air.min_distance"}
+!8 = !{i32 3, !"air.max_distance"}
+"#;
+    let isect_bc = assemble_ll_text(isect_ll);
+    let mut s_ptr = ptr::null_mut();
+    let mut s_len = 0usize;
+    let rc_is = garnetx_v4_lower_rt_stage(
+        isect_bc.as_ptr(),
+        isect_bc.len(),
+        b"bbox_isect".as_ptr(),
+        10,
+        garnetxlate::rt_pipeline::RT_STAGE_INTERSECTION,
+        &p,
+        &mut s_ptr,
+        &mut s_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_is, GARNETX_RC_OK, "lower_rt_stage(Intersection) failed: {}", err_str(&err));
+    run_spirv_val(unsafe { slice::from_raw_parts(s_ptr, s_len) });
+    garnetx_free(s_ptr, s_len);
+
+    // 3. AnyHitKHR stage (triangle callback with barycentric + front_facing) -> spirv-val!
+    let ahit_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define i1 @tri_anyhit(<2 x float> %bary, i1 %ff, i32 %prim) {
+entry:
+  %u = extractelement <2 x float> %bary, i64 0
+  %ok = fcmp ogt float %u, 2.500000e-01
+  %acc = and i1 %ok, %ff
+  ret i1 %acc
+}
+!air.intersection = !{!0}
+!0 = !{ptr @tri_anyhit, !1, !2}
+!1 = !{!3}
+!3 = !{!"air.accept_intersection"}
+!2 = !{!4, !5, !6}
+!4 = !{i32 0, !"air.barycentric_coord"}
+!5 = !{i32 1, !"air.front_facing"}
+!6 = !{i32 2, !"air.primitive_id"}
+"#;
+    let ahit_bc = assemble_ll_text(ahit_ll);
+    s_ptr = ptr::null_mut();
+    s_len = 0;
+    let rc_ah = garnetx_v4_lower_rt_stage(
+        ahit_bc.as_ptr(),
+        ahit_bc.len(),
+        b"tri_anyhit".as_ptr(),
+        10,
+        garnetxlate::rt_pipeline::RT_STAGE_ANY_HIT,
+        &p,
+        &mut s_ptr,
+        &mut s_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_ah, GARNETX_RC_OK, "lower_rt_stage(AnyHit) failed: {}", err_str(&err));
+    run_spirv_val(unsafe { slice::from_raw_parts(s_ptr, s_len) });
+    garnetx_free(s_ptr, s_len);
+
+    // 4. CallableKHR stage (visible unary T -> T) -> spirv-val!
+    let call_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define float @vis_scale(float %x) {
+entry:
+  %y = fmul float %x, 2.000000e+00
+  ret float %y
+}
+"#;
+    let call_bc = assemble_ll_text(call_ll);
+    s_ptr = ptr::null_mut();
+    s_len = 0;
+    let rc_cb = garnetx_v4_lower_rt_stage(
+        call_bc.as_ptr(),
+        call_bc.len(),
+        b"vis_scale".as_ptr(),
+        9,
+        garnetxlate::rt_pipeline::RT_STAGE_CALLABLE,
+        &p,
+        &mut s_ptr,
+        &mut s_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc_cb, GARNETX_RC_OK, "lower_rt_stage(Callable) failed: {}", err_str(&err));
+    run_spirv_val(unsafe { slice::from_raw_parts(s_ptr, s_len) });
+    garnetx_free(s_ptr, s_len);
 }
 
 #[test]

@@ -303,6 +303,14 @@ pub fn build_device(profile: &GarnetxV4DeviceProfile) -> Result<(Device, bool), 
     if (f & FEAT_RAY_QUERY) != 0 && (f & FEAT_ACCEL_STRUCT) != 0 {
         enable_feature(&mut features, &mut extensions, api, VkFeature::AccelerationStructure);
         enable_feature(&mut features, &mut extensions, api, VkFeature::RayQuery);
+        if (f & FEAT_MULTI_LEVEL_RT) != 0 {
+            enable_feature(
+                &mut features,
+                &mut extensions,
+                api,
+                VkFeature::MultiLevelAccelerationStructureAmdx,
+            );
+        }
     }
     if (f & FEAT_TESSELLATION) != 0 {
         enable_feature(&mut features, &mut extensions, api, VkFeature::TessellationShader);

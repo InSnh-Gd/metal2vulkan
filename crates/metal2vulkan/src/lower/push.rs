@@ -177,6 +177,8 @@ pub const fn shape(f: PushField) -> FieldShape {
         | PushField::ReplayRegionAddress
         | PushField::TessellationFactorAddress
         | PushField::PrivateArenaAddress => FieldShape::U64,
+        // Packed RT sidecar descriptor: [bda_lo, bda_hi, curve_hdr_off, motion_hdr_off].
+        PushField::RtSidecarAddress(_) => FieldShape::UVec4Array(1),
         // A Metal address, low word first: the same eight bytes as a `u64`, readable without
         // `shaderInt64`.
         PushField::SlotGuestBase(_) => FieldShape::UVec2,
