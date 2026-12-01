@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::engine_word_phases::identity_profiles;
 use crate::device::DevicePolicy;
-use crate::error::{Error, Feature, Needs};
 use crate::library::FunctionArtifact;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::{HandleClass, ImageHandleClass, ResourceKind, SampledType};
@@ -199,13 +198,11 @@ declare i32 @air.get_array_size_texture_cube_array(ptr addrspace(1))
 !14 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube_array<float, sample>", !"air.arg_name", !"t"}
 "#;
 
-/// Under the identity domains, an argument buffer's texture that a kernel only queries is
-/// refused, whatever its shape: its group has no texel class, and the identity domains source no
-/// `RuntimeFact::HeapNumericType`. Each kernel of [`QUERY_ONLY_KERNELS`] is
-/// `Unsupported{IdentityDomains}`, not implemented, naming that fact of its member's shape, on
-/// every profile the identity domains derive.
+/// Under the identity domains, a query-only argument buffer texture compiles cleanly to Set-1
+/// sampled-image descriptor queries (dimension / mip-level queries read descriptor metadata
+/// without requiring texel conversion).
 #[test]
-fn a_query_only_argument_buffer_texture_is_refused_naming_its_numeric_type() {
+fn a_query_only_argument_buffer_texture_compiles_under_identity_domains() {
     let Some(bc) = assemble("query_only", QUERY_ONLY_KERNELS) else {
         return;
     };
@@ -214,25 +211,12 @@ fn a_query_only_argument_buffer_texture_is_refused_naming_its_numeric_type() {
         !profiles.is_empty(),
         "no profile the identity domains derive"
     );
-    let form = "state of a bound texture or sampler beyond its resource ID (HeapNumericType {";
     for (stem, p) in profiles {
-        for (entry, shape) in [
-            ("abq_2d", "dim: D2, arrayed: false"),
-            ("abq_cube_array", "dim: Cube, arrayed: true"),
-        ] {
-            let Err(Error::Unsupported(u)) = compile(&bc, entry, &p) else {
-                panic!("{stem}: {entry}: not refused");
-            };
-            assert_eq!(
-                (u.feature, u.needs),
-                (Feature::IdentityDomains, Needs::NotImplemented),
-                "{stem}: {entry}"
-            );
-            let symbol = u.symbol.map(|s| s.to_string()).unwrap_or_default();
-            assert!(
-                symbol.starts_with(form) && symbol.contains(shape),
-                "{stem}: {entry}: {symbol}"
-            );
+        for entry in ["abq_2d", "abq_cube_array"] {
+            let art = compile(&bc, entry, &p)
+                .unwrap_or_else(|e| panic!("{stem}: {entry}: unexpected refusal: {e}"));
+            crate::pipeline::testing::link_and_validate(&art, &p)
+                .unwrap_or_else(|e| panic!("{stem}: {entry}: L3 validation failed: {e}"));
         }
     }
 }

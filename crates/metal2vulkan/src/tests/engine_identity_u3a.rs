@@ -394,3 +394,96 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
         crate::device::PointerDomain::Identity
     );
 }
+
+#[test]
+fn identity_indirect_argument_buffer_textures_samplers_and_fail_closed_mixed_group() {
+    let profiles = identity_profiles();
+    assert!(!profiles.is_empty(), "need at least one identity profile");
+    let (_, p) = &profiles[0];
+
+    // 1. Untyped multi-indexed argbuf texture + sampler graph, runtime sampler store, cube-array
+    //    face read, and query-only untyped argbuf texture all lower cleanly to Set-1 heap lookups.
+    const GRAPH_LL: &str = r#"target triple = "air64-apple-macosx"
+%Root = type { [2 x %Rec] }
+%Rec = type { ptr addrspace(1), ptr addrspace(2) }
+define void @ab_graph(ptr addrspace(2) %args, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %idx = and i32 %i, 1
+  %idx64 = zext i32 %idx to i64
+  %tp = getelementptr %Root, ptr addrspace(2) %args, i64 0, i32 0, i64 %idx64, i32 0
+  %sp = getelementptr %Root, ptr addrspace(2) %args, i64 0, i32 0, i64 %idx64, i32 1
+  %t_tok = load i64, ptr addrspace(2) %tp, align 8
+  %s_tok = load i64, ptr addrspace(2) %sp, align 8
+  %tex = inttoptr i64 %t_tok to ptr addrspace(1)
+  %smp = inttoptr i64 %s_tok to ptr addrspace(2)
+  %v = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %rgba = extractvalue { <4 x float>, i8 } %v, 0
+  %w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %tex, i32 0)
+  %wf = uitofp i32 %w to float
+  %r0 = extractelement <4 x float> %rgba, i64 0
+  %sum = fadd float %r0, %wf
+  store float %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+define void @ab_sampler_store(ptr addrspace(2) %smp, ptr addrspace(1) %out) {
+entry:
+  store ptr addrspace(2) %smp, ptr addrspace(1) %out, align 8
+  ret void
+}
+define void @ab_cube_array_read(ptr addrspace(2) %args, ptr addrspace(1) %out) {
+entry:
+  %tok = load i64, ptr addrspace(2) %args, align 8
+  %tex = inttoptr i64 %tok to ptr addrspace(1)
+  %rs = call ptr addrspace(2) @air.get_read_sampler()
+  %v = call { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %rs, <2 x i32> zeroinitializer, i32 0, i32 0, i32 0, i32 0)
+  %rgba = extractvalue { <4 x float>, i8 } %v, 0
+  store <4 x float> %rgba, ptr addrspace(1) %out, align 16
+  ret void
+}
+define void @ab_mixed_sample_write(ptr addrspace(2) %args, ptr addrspace(2) %smp) {
+entry:
+  %tok = load i64, ptr addrspace(2) %args, align 8
+  %tex = inttoptr i64 %tok to ptr addrspace(1)
+  %v = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %rgba = extractvalue { <4 x float>, i8 } %v, 0
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %tex, <2 x i32> zeroinitializer, <4 x float> %rgba, i32 0, i32 0)
+  ret void
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, i32, i32)
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
+!air.kernel = !{!0, !10, !20, !30}
+!0 = !{ptr @ab_graph, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"Root"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"float"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+!10 = !{ptr @ab_sampler_store, !1, !11}
+!11 = !{!12, !13}
+!12 = !{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}
+!13 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"ulong"}
+!20 = !{ptr @ab_cube_array_read, !1, !21}
+!21 = !{!3, !22}
+!22 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4"}
+!30 = !{ptr @ab_mixed_sample_write, !1, !31}
+!31 = !{!3, !32}
+!32 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}
+"#;
+    let Some(bc) = assemble("ab_identity_graph", GRAPH_LL) else {
+        return;
+    };
+    let inputs = LoweringInputs::new();
+    for entry in ["ab_graph", "ab_sampler_store", "ab_cube_array_read"] {
+        let art = compile_identity(&bc, entry, p, &inputs)
+            .unwrap_or_else(|e| panic!("{entry} failed: {e}"));
+        link_and_validate(&art, p).unwrap_or_else(|e| panic!("{entry} L3 failed: {e}"));
+    }
+    // Fail-closed: an untyped heap texture group mixing sample and write must be refused.
+    assert!(
+        compile_identity(&bc, "ab_mixed_sample_write", p, &inputs).is_err(),
+        "mixed sample+write on the same untyped heap texture group must fail closed"
+    );
+}

@@ -393,6 +393,7 @@ fn declare_heap(
     shape: ImageShape,
 ) -> Result<(ImageHandleClass, ImageDecl), Error> {
     let storage = h.access == ImageAccess::Storage;
+    let mut cube_as_array = false;
     let (dim, sym) = match shape.dim {
         ImageDim::D1 => (Dim::D1, SymDim::D1),
         ImageDim::D2 => (Dim::D2, SymDim::D2),
@@ -402,8 +403,8 @@ fn declare_heap(
         ImageDim::Buffer => (Dim::Buffer, SymDim::Buffer),
         // A cube group that is only sampled and queried is the sampled cube class, its members
         // held through their cube views: a size, array-size, or level-count query is the cube
-        // view's own, as a slot cube's is (an arrayed cube's size counts cubes). A cube read or
-        // written by face is addressed through a 2D-array view, which needs its own class.
+        // view's own, as a slot cube's is (an arrayed cube's size counts cubes). Under the identity
+        // domains a cube read or written by face without sampling uses the 2D-array face class.
         ImageDim::Cube if !storage && !(h.uses.read || h.uses.write || h.uses.atomic) => {
             if shape.array && !cx.profile.fields().images.cube_array {
                 return Err(Unsupported::needs(
@@ -413,6 +414,10 @@ fn declare_heap(
                 .into());
             }
             (Dim::Cube, SymDim::Cube)
+        }
+        ImageDim::Cube if crate::lower::access::identity(cx.profile) && !h.uses.sample => {
+            cube_as_array = true;
+            (Dim::D2, SymDim::D2)
         }
         ImageDim::Cube => {
             return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into())
@@ -511,9 +516,10 @@ fn declare_heap(
         );
     }
     let texel = h.texel.unwrap_or(TexelClass::Float);
+    let arrayed = shape.array || cube_as_array;
     let class = ImageHandleClass {
         dim: sym,
-        arrayed: shape.array,
+        arrayed,
         multisampled: shape.ms,
         sampled_type: texel.sampled_type(),
         depth_compare: compare,
@@ -554,7 +560,7 @@ fn declare_heap(
     }
     let decl = ImageDecl {
         dim,
-        arrayed: shape.array,
+        arrayed,
         multisampled: shape.ms,
         depth: compare,
         usage: if storage {
@@ -564,7 +570,7 @@ fn declare_heap(
         },
         format: crate::spv::ImageFormat::Unknown,
         texel,
-        cube_as_array: false,
+        cube_as_array,
         class: StorageImageClass::Identity,
         level_views: None,
         extended: None,

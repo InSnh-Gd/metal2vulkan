@@ -1889,8 +1889,13 @@ pub fn select(
 /// handles are grouped once (`memory::handles::HeapGroups`), metered by `m`.
 fn heap_group(cx: &mut SelectCx<'_>, tex: Value, m: &mut Meter) -> Result<u32, Error> {
     if cx.families.texture.heap_groups.is_none() {
-        cx.families.texture.heap_groups =
-            Some(HeapGroups::analyze(cx.entry, cx.body, cx.memory, m)?);
+        cx.families.texture.heap_groups = Some(HeapGroups::analyze_with(
+            cx.entry,
+            cx.body,
+            cx.memory,
+            crate::lower::access::identity(cx.profile),
+            m,
+        )?);
     }
     let groups = cx
         .families

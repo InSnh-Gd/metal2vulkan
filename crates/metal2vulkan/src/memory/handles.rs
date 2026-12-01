@@ -660,14 +660,15 @@ pub fn member_load(
     }
 }
 
-/// [`member_access`], with the member's identity.
-fn loaded_member(
+/// [`member_access`], with the member's identity, or `Ok(None)` when the load is through a
+/// device/constant buffer pointer whose `air.struct_type_info` member is not statically known.
+fn loaded_member_opt(
     e: &Entry,
     mp: &MemoryPlan,
     body: &Body,
     ptr: Value,
     align: u64,
-) -> Result<LoadedMember, Error> {
+) -> Result<Option<LoadedMember>, Error> {
     let space = e
         .module
         .value_ty(e.func, ptr)
@@ -679,13 +680,50 @@ fn loaded_member(
     if !matches!(space, Some(AddrSpace::Device | AddrSpace::Constant)) {
         return Err(not_implemented(Feature::Lowering(LowerFamily::Access)));
     }
-    let at = located(e, mp, body, ptr, align, 0)?;
-    Ok(LoadedMember {
+    let Ok(at) = located(e, mp, body, ptr, align, 0) else {
+        return Ok(None);
+    };
+    let Some(access) = handle_of(at.mem) else {
+        return Ok(None);
+    };
+    Ok(Some(LoadedMember {
         param: at.param,
         member: at.member,
         last: at.last,
-        access: handle_of(at.mem).ok_or_else(unknown_member)?,
-    })
+        access,
+    }))
+}
+
+/// [`member_access`], with the member's identity.
+fn loaded_member(
+    e: &Entry,
+    mp: &MemoryPlan,
+    body: &Body,
+    ptr: Value,
+    align: u64,
+) -> Result<LoadedMember, Error> {
+    loaded_member_opt(e, mp, body, ptr, align)?.ok_or_else(unknown_member)
+}
+
+/// Under the identity domains, verify a heap handle load through buffer pointer `ptr`:
+/// device/constant space is required, and if `air.struct_type_info` identifies the member its
+/// handle kind must match `expect_sampler`; untyped or dynamically indexed argument-buffer graphs
+/// are permitted directly because each member holds its 64-bit `gpuResourceID`.
+pub fn member_check_identity(
+    e: &Entry,
+    mp: &MemoryPlan,
+    body: &Body,
+    ptr: Value,
+    align: u64,
+    expect_sampler: bool,
+) -> Result<(), Error> {
+    if let Some(member) = loaded_member_opt(e, mp, body, ptr, align)? {
+        let is_sampler = matches!(member.access, MemberHandle::Sampler);
+        if is_sampler != expect_sampler {
+            return Err(not_implemented(Feature::ArgumentBufferTextures));
+        }
+    }
+    Ok(())
 }
 
 /// The refusal of a load whose argument-buffer member is not known.
@@ -1062,14 +1100,28 @@ impl HeapGroups {
     /// Metered: one work unit per instruction of the body, per heap handle, per value a handle
     /// merges, and per step of every find of the union-find ([`UnionFind`]); the working tables are
     /// charged to the ledger and returned, and the groups, which the plan keeps, stay charged.
+    #[cfg(test)]
     pub fn analyze(
         e: &Entry,
         body: &Body,
         mp: &MemoryPlan,
         m: &mut Meter,
     ) -> Result<HeapGroups, Error> {
+        Self::analyze_with(e, body, mp, false, m)
+    }
+
+    /// [`Self::analyze`]; when `identity` is true (identity binding domains), heap texture loads
+    /// from untyped or dynamically indexed argument-buffer graphs infer their `ImageAccess` from
+    /// the group's texture intrinsic uses instead of requiring `air.struct_type_info`.
+    pub fn analyze_with(
+        e: &Entry,
+        body: &Body,
+        mp: &MemoryPlan,
+        identity: bool,
+        m: &mut Meter,
+    ) -> Result<HeapGroups, Error> {
         let mut work = Working::default();
-        let groups = work.group(e, body, mp, m);
+        let groups = work.group(e, body, mp, identity, m);
         m.release(work.charged.saturating_add(work.uf.charged()));
         groups
     }
@@ -1121,6 +1173,7 @@ impl Working {
         e: &Entry,
         body: &Body,
         mp: &MemoryPlan,
+        identity: bool,
         m: &mut Meter,
     ) -> Result<HeapGroups, Error> {
         for (id, _) in body.insts.iter() {
@@ -1146,24 +1199,30 @@ impl Working {
             // A load of a member, or the integer round trip of one.
             match (member_load(e, mp, body, inst), &inst.kind) {
                 (Some((ptr, align)), _) => {
-                    let member = loaded_member(e, mp, body, ptr, align)?;
-                    let MemberHandle::Texture(access) = member.access else {
-                        return Err(not_implemented(Feature::ArgumentBufferTextures));
+                    let member = if identity {
+                        loaded_member_opt(e, mp, body, ptr, align)?
+                    } else {
+                        Some(loaded_member(e, mp, body, ptr, align)?)
                     };
-                    if let Some(s) = self.seed.get_mut(me as usize) {
-                        *s = Some(access);
-                    }
-                    // Joined with every member it may read (one, or a run of them).
-                    for index in member.member.1..=member.last {
-                        m.tick(1)?;
-                        let key = (member.param, (member.member.0, index));
-                        match self.first_load.get(&key) {
-                            Some(&o) => {
-                                push_working(&mut self.links, (me, o), &mut self.charged, m)?
-                            }
-                            None => {
-                                self.charge(map_entry_bytes::<(u32, (usize, usize)), u32>(), m)?;
-                                self.first_load.insert(key, me);
+                    if let Some(member) = member {
+                        let MemberHandle::Texture(access) = member.access else {
+                            return Err(not_implemented(Feature::ArgumentBufferTextures));
+                        };
+                        if let Some(s) = self.seed.get_mut(me as usize) {
+                            *s = Some(access);
+                        }
+                        // Joined with every member it may read (one, or a run of them).
+                        for index in member.member.1..=member.last {
+                            m.tick(1)?;
+                            let key = (member.param, (member.member.0, index));
+                            match self.first_load.get(&key) {
+                                Some(&o) => {
+                                    push_working(&mut self.links, (me, o), &mut self.charged, m)?
+                                }
+                                None => {
+                                    self.charge(map_entry_bytes::<(u32, (usize, usize)), u32>(), m)?;
+                                    self.first_load.insert(key, me);
+                                }
                             }
                         }
                     }
@@ -1240,6 +1299,10 @@ impl Working {
                 .next()
                 .map(|(k, v)| (*k, *v));
         }
+        // Under the identity domains, infer access from texture intrinsic uses for untyped groups.
+        if identity && access.iter().any(Option::is_none) {
+            infer_identity_group_access(body, &group, &mut access, m)?;
+        }
         // A group with no load merges only null handles, which the domain calls static.
         let access = access
             .into_iter()
@@ -1269,6 +1332,77 @@ impl Working {
         }
         Err(not_implemented(Feature::ArgumentBufferTextures))
     }
+}
+
+/// Under the identity domains, infer the heap array access (`Sampled` vs `Storage`) of any untyped
+/// heap texture group from its texture intrinsic uses in `body`. A group that is both sampled and
+/// written/atomic-accessed cannot share one Vulkan image descriptor class and is refused.
+fn infer_identity_group_access(
+    body: &Body,
+    group: &BTreeMap<InstId, u32>,
+    access: &mut [Option<ImageAccess>],
+    m: &mut Meter,
+) -> Result<(), Error> {
+    use crate::air::intrinsics::{Access as TexAccess, TexOp};
+    use crate::air::intrinsics::AirIntrinsic;
+    use crate::air::ir::Callee;
+
+    let mut needs_storage = vec![false; access.len()];
+    let mut needs_sampled = vec![false; access.len()];
+    for (_, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let InstKind::Call(call) = &inst.kind else {
+            continue;
+        };
+        let Callee::Air {
+            op: AirIntrinsic::Texture(t),
+            ..
+        } = call.callee
+        else {
+            continue;
+        };
+        let Some(Value::Inst(tid)) = call.args.first().copied() else {
+            continue;
+        };
+        let Some(&g) = group.get(&tid) else {
+            continue;
+        };
+        let gi = g as usize;
+        if access.get(gi).is_some_and(Option::is_some) {
+            continue;
+        }
+        if matches!(
+            t.op,
+            TexOp::Write | TexOp::Atomic(_) | TexOp::Fence | TexOp::WriteImageblockSlice
+        ) || matches!(t.access, Some(TexAccess::Write | TexAccess::ReadWrite))
+        {
+            needs_storage[gi] = true;
+        }
+        if matches!(
+            t.op,
+            TexOp::Sample { .. }
+                | TexOp::SampleGrad { .. }
+                | TexOp::Gather { .. }
+                | TexOp::CalculateLod { .. }
+        ) || matches!(t.access, Some(TexAccess::Sample))
+        {
+            needs_sampled[gi] = true;
+        }
+    }
+    for (gi, slot) in access.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        if needs_storage[gi] && needs_sampled[gi] {
+            return Err(not_implemented(Feature::ArgumentBufferTextures));
+        }
+        *slot = Some(if needs_storage[gi] {
+            ImageAccess::Storage
+        } else {
+            ImageAccess::Sampled
+        });
+    }
+    Ok(())
 }
 
 /// The handle table as a module declares it: the block's layout is the binder's 16-byte entries

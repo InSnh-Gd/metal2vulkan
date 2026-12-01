@@ -1825,7 +1825,6 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
             | RuntimeFact::SamplerCoordinates { .. }
             | RuntimeFact::SamplerReduction { .. }
             | RuntimeFact::TexelBufferRange { .. }
-            | RuntimeFact::HeapNumericType { .. }
             | RuntimeFact::StorageTextureNumericType { .. }
             | RuntimeFact::BicubicTexels { .. }
             | RuntimeFact::SparseTexture { tile_map: true, .. }
