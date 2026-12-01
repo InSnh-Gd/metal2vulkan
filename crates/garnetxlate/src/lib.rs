@@ -3086,8 +3086,54 @@ if.end:
             "divergent pull-model render failed: {}",
             unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
         );
+        let fbytes = unsafe { slice::from_raw_parts(fspv, flen) };
         check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv, vlen) });
-        check_spv_header_and_val(unsafe { slice::from_raw_parts(fspv, flen) });
+        check_spv_header_and_val(fbytes);
+
+        // At MSAA4 with `[[sample_id]]` + `interpolate_at_centroid()`, the fragment shader must
+        // run via the pixel-rate coverage loop (`BuiltIn SampleMask` = 20, no `SampleRateShading`
+        // capability = 35 and no `BuiltIn SampleId` = 18) so RADV evaluates `InterpolateAtCentroid`
+        // at true pixel centroid rather than rewriting it to per-sample interpolation.
+        let words: Vec<u32> = fbytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut has_sample_rate_cap = false;
+        let mut has_interp_cap = false;
+        let mut has_sample_id_builtin = false;
+        let mut has_sample_mask_builtin = false;
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let hdr = words[idx];
+            let wc = (hdr >> 16) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            assert!(wc >= 1 && idx + wc <= words.len(), "malformed SPIR-V word stream");
+            if op == 17 && wc >= 2 {
+                // OpCapability (SampleRateShading = 35, InterpolationFunction = 52)
+                if words[idx + 1] == 35 {
+                    has_sample_rate_cap = true;
+                } else if words[idx + 1] == 52 {
+                    has_interp_cap = true;
+                }
+            } else if op == 71 && wc >= 4 && words[idx + 2] == 11 {
+                // OpDecorate <id> BuiltIn <builtin>
+                if words[idx + 3] == 18 {
+                    has_sample_id_builtin = true;
+                } else if words[idx + 3] == 20 {
+                    has_sample_mask_builtin = true;
+                }
+            }
+            idx += wc;
+        }
+        assert!(has_interp_cap, "expected OpCapability InterpolationFunction");
+        assert!(
+            has_sample_mask_builtin,
+            "expected BuiltIn SampleMask for pixel-rate coverage loop"
+        );
+        assert!(
+            !has_sample_rate_cap && !has_sample_id_builtin,
+            "MSAA4 per-sample interpolate_at_centroid must avoid SampleRateShading/SampleId"
+        );
 
         let mj: serde_json::Value =
             serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) })
@@ -3103,5 +3149,63 @@ if.end:
         garnetx_free(vspv, vlen);
         garnetx_free(fspv, flen);
         garnetx_free(meta, mlen);
+
+        // At 1x MSAA, the same shader must NOT emit a coverage loop (`BuiltIn SampleMask` = 20).
+        opts.raster_samples = 1;
+        let (mut vspv1, mut vlen1) = (std::ptr::null_mut(), 0usize);
+        let (mut fspv1, mut flen1) = (std::ptr::null_mut(), 0usize);
+        let (mut meta1, mut mlen1) = (std::ptr::null_mut(), 0usize);
+        let rc1 = garnetx_v4_translate_render(
+            bc.as_ptr(),
+            bc.len(),
+            b"vs_pull".as_ptr(),
+            7,
+            bc.as_ptr(),
+            bc.len(),
+            b"fs_pull".as_ptr(),
+            7,
+            &prof,
+            &opts,
+            &mut vspv1,
+            &mut vlen1,
+            &mut fspv1,
+            &mut flen1,
+            &mut meta1,
+            &mut mlen1,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc1,
+            GARNETX_RC_OK,
+            "1x pull-model render failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        let fbytes1 = unsafe { slice::from_raw_parts(fspv1, flen1) };
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv1, vlen1) });
+        check_spv_header_and_val(fbytes1);
+        let words1: Vec<u32> = fbytes1
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut idx1 = 5usize;
+        let mut has_sample_mask_1x = false;
+        while idx1 < words1.len() {
+            let hdr = words1[idx1];
+            let wc = (hdr >> 16) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            assert!(wc >= 1 && idx1 + wc <= words1.len());
+            if op == 71 && wc >= 4 && words1[idx1 + 2] == 11 && words1[idx1 + 3] == 20 {
+                has_sample_mask_1x = true;
+            }
+            idx1 += wc;
+        }
+        assert!(
+            !has_sample_mask_1x,
+            "1x MSAA pull-model fragment must not emit BuiltIn SampleMask coverage loop"
+        );
+        garnetx_free(vspv1, vlen1);
+        garnetx_free(fspv1, flen1);
+        garnetx_free(meta1, mlen1);
     }
 }

@@ -775,7 +775,9 @@ fn sample_invocations(
     // hold the rest. The function runs once per pixel instead, compiled for the pipeline, and its
     // body once per covered sample, without sample shading; one the loop does not fit is refused
     // for the reason its interface records.
-    if io.builtins.contains(&StageBuiltin::SampleMaskIn) {
+    if io.builtins.contains(&StageBuiltin::SampleMaskIn)
+        || io.coverage_loop == CoverageLoop::Unlooped
+    {
         match io.coverage_loop {
             CoverageLoop::Looped => return Ok(()),
             CoverageLoop::Unlooped => return Err(Error::NeedsInput(RuntimeInput::Multisampled)),

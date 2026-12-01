@@ -951,6 +951,19 @@ pub fn sample_id(cx: &mut SelectCx<'_>) -> usize {
     )
 }
 
+/// Plan the fragment's `SampleMask` input for the per-sample coverage loop when the shader does
+/// not declare `[[sample_mask]]` itself (e.g. a per-sample shader calling
+/// `interpolate_at_centroid()`).
+pub fn sample_mask_in(cx: &mut SelectCx<'_>) -> usize {
+    plan::builtin(
+        &mut cx.families.stage_io,
+        crate::spv::BuiltIn::SampleMask,
+        IoDir::Input,
+        Shape::U32Array(1),
+        crate::pipeline::stage_io::StageBuiltin::SampleMaskIn,
+    )
+}
+
 /// The global [`declare`] declared for planned object `i`.
 pub fn object_global(cx: &mut EmitCx<'_>, i: usize) -> BResult<GlobalId> {
     global(cx, i)

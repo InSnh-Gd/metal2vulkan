@@ -124,7 +124,7 @@ pub(super) fn select(
     ) {
         return Err(cx.invariant("an interpolation function of no interpolant"));
     }
-    let divergent = is_divergent(cx.body, at);
+    let divergent = is_divergent(cx.body, at) || super::loops_samples(cx);
     let operand = |cx: &mut SelectCx<'_>| {
         let v = *args
             .get(1)

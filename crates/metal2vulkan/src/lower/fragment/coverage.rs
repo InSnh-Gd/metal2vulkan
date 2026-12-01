@@ -61,7 +61,10 @@
 use crate::air::abi::{
     Builtin, Interpolation as AirInterp, ParamRole, Sampling as AirSampling, Stage as AirStage,
 };
-use crate::air::ir::{ArgIdx, Body, Value};
+use crate::air::intrinsics::{
+    AirIntrinsic, Fragment as AirFragment, Interpolate, InterpolateAt, LlvmIntrinsic,
+};
+use crate::air::ir::{ArgIdx, Body, Callee, InstKind, Value};
 use crate::device::requirements::VkFeature;
 use crate::error::{Error, InternalError, InternalKind};
 use crate::lower::arith::legal::form_on;
@@ -141,10 +144,57 @@ pub(crate) fn per_sample(cx: &SelectCx<'_>) -> bool {
     })
 }
 
+/// Whether the body calls `interpolate_at_centroid()` on a pull-model interpolant.
+fn interpolant_centroid(body: &Body) -> bool {
+    body.insts.values().any(|inst| {
+        matches!(
+            &inst.kind,
+            InstKind::Call(call)
+                if matches!(
+                    call.callee,
+                    Callee::Air {
+                        op: AirIntrinsic::Interpolate(Interpolate {
+                            at: InterpolateAt::Centroid,
+                            ..
+                        }),
+                        ..
+                    }
+                )
+        )
+    })
+}
+
+/// Whether the body contains instructions that would refuse the coverage loop in `finish`
+/// (discards, derivatives, quad/subgroup ops, barriers, or implicit-LOD texture ops).
+fn has_body_blockers(body: &Body) -> bool {
+    body.insts.values().any(|inst| match &inst.kind {
+        InstKind::Call(call) => match &call.callee {
+            Callee::Air { op, .. } => matches!(
+                op,
+                AirIntrinsic::Fragment(AirFragment::Discard)
+                    | AirIntrinsic::Derivative(_)
+                    | AirIntrinsic::Group(_)
+                    | AirIntrinsic::IsUniform(_)
+                    | AirIntrinsic::SimdMatrix(_)
+                    | AirIntrinsic::Sync(_)
+                    | AirIntrinsic::AsyncCopy(_)
+                    | AirIntrinsic::Texture(_)
+            ),
+            Callee::Llvm { op, .. } => matches!(op, LlvmIntrinsic::Agx(_)),
+            Callee::Direct(_)
+            | Callee::Indirect { .. }
+            | Callee::UnknownIntrinsic(_)
+            | Callee::Unbound { .. } => true,
+        },
+        _ => false,
+    })
+}
+
 /// Plan the loop over the covered samples before the stage interface (`fragment::plan_entry`):
-/// a fragment function that reads `[[sample_mask]]` and runs once per covered sample on Metal (it
-/// reads `[[sample_id]]` or a sample-qualified varying) loops, compiled for a multisampled
-/// pipeline, unless its interface already shows why it cannot.
+/// a fragment function that reads `[[sample_mask]]` (or calls `interpolate_at_centroid()` without
+/// loop blockers) and runs once per covered sample on Metal (it reads `[[sample_id]]` or a
+/// sample-qualified varying) loops, compiled for a multisampled pipeline, unless its interface
+/// already shows why it cannot.
 pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if cx.stage != Stage::Fragment {
         return Ok(());
@@ -168,7 +218,8 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         )
     });
     let centroid = cx.inputs.multisampled && varying(cx, AirSampling::Centroid);
-    if !mask && !centroid {
+    let interp_centroid = interpolant_centroid(body);
+    if !mask && !centroid && !interp_centroid {
         return Ok(());
     }
     let sample_id = used(&|r| matches!(r, ParamRole::Builtin(Builtin::SampleId)));
@@ -178,14 +229,12 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     let per_sample = sample_id || sample_varying;
     // A multisampled read of the coverage, or of a centroid varying at the pixel, meets no split
     // of a clipped primitive, where Metal's can (the module docs).
-    if cx.inputs.multisampled && (mask || !per_sample) {
+    if cx.inputs.multisampled && (mask || (centroid && !per_sample)) {
         cx.precision.insert(PrecisionNote::ClippedCoverageSplit);
     }
-    if !mask {
-        return Ok(());
-    }
     if !per_sample {
-        // Metal runs it once per pixel, which reads the pixel's coverage as Vulkan's does.
+        // Metal runs it once per pixel, which reads the pixel's coverage and centroid as Vulkan's
+        // does.
         return Ok(());
     }
     let p = cx.profile.fields();
@@ -204,12 +253,26 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         Some(CoverageLoopRefusal::EarlyFragmentTests)
     } else if attachments {
         Some(CoverageLoopRefusal::Attachments)
-    } else if sample_varying && !interpolation {
+    } else if (sample_varying || interp_centroid) && !interpolation {
         Some(CoverageLoopRefusal::InterpolationFunctions)
     } else {
         None
     };
+    if !mask {
+        // Without `[[sample_mask]]`, a per-sample shader calling `interpolate_at_centroid()`
+        // opts into the pixel-rate coverage loop only when it fits cleanly (no blockers), so
+        // Vulkan `InterpolateAtCentroid` evaluates at true pixel centroid instead of sample
+        // shading's per-sample location; shaders with blockers keep sample-rate shading without
+        // introducing any new refusal.
+        if !interp_centroid || refusal.is_some() || has_body_blockers(body) {
+            return Ok(());
+        }
+    }
     let looped = cx.inputs.multisampled && refusal.is_none();
+    if looped && !mask {
+        cx.precision.insert(PrecisionNote::ClippedCoverageSplit);
+        crate::lower::stage_io::sample_mask_in(cx);
+    }
     // Each pass's outputs land on every sample the passes keep, the last pass's (the module docs).
     if looped && !e.ep.outputs.is_empty() {
         cx.precision.insert(PrecisionNote::LoopedSampleOutputs);
