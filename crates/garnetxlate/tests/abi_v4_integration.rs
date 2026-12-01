@@ -120,6 +120,40 @@ fn compute_stage_translates_and_validates_with_spirv_val() {
     assert_eq!(meta["push_window"], 256);
     assert!(meta["stages"][0]["specialization"]["constants"].is_array());
     assert!(meta["interface"]["push"].is_array());
+    assert_eq!(meta["bind_plan"]["uses_bindless_heap"], 1);
+    assert!(meta["bind_plan"]["stages"][0]["push"].is_array());
+    assert!(meta["bind_plan"]["stages"][0]["spec"].is_array());
+
+    // Verify GARNETX_V4_OPT_WIDE_BUFFERS translates cleanly and emits zero Set-0 buffer bindings.
+    let mut wopts = GarnetxV4CompileOptions::default();
+    wopts.flags = garnetxlate::GARNETX_V4_OPT_WIDE_BUFFERS;
+    let mut wspv_ptr = ptr::null_mut();
+    let mut wspv_len = 0usize;
+    let mut wmeta_ptr = ptr::null_mut();
+    let mut wmeta_len = 0usize;
+    let wrc = garnetx_v4_translate_stage(
+        bitcode.as_ptr(),
+        bitcode.len(),
+        entry.as_ptr(),
+        entry.len(),
+        ptr::null(),
+        0,
+        &profile,
+        &wopts,
+        &mut wspv_ptr,
+        &mut wspv_len,
+        &mut wmeta_ptr,
+        &mut wmeta_len,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(wrc, GARNETX_RC_OK, "wide translate_stage failed: {}", err_str(&err));
+    run_spirv_val(unsafe { slice::from_raw_parts(wspv_ptr, wspv_len) });
+    let wmeta: serde_json::Value =
+        serde_json::from_slice(unsafe { slice::from_raw_parts(wmeta_ptr, wmeta_len) }).unwrap();
+    assert_eq!(wmeta["bind_plan"]["set0"].as_array().unwrap().len(), 0);
+    garnetx_free(wspv_ptr, wspv_len);
+    garnetx_free(wmeta_ptr, wmeta_len);
 
     // Exercise dynamic SpecKey specialization via garnetx_v4_specialize_spirv.
     let mut ids = Vec::new();
@@ -279,6 +313,8 @@ fn render_pipeline_translates_and_validates_with_spirv_val() {
     assert_eq!(rmeta["abi_version"], 4);
     assert_eq!(rmeta["kind"], "render");
     assert_eq!(rmeta["stages"].as_array().unwrap().len(), 2);
+    assert_eq!(rmeta["bind_plan"]["stages"].as_array().unwrap().len(), 2);
+    assert!(rmeta["bind_plan"]["push_range_size"].as_u64().unwrap() > 0);
     garnetx_free(vspv_ptr, vspv_len);
     garnetx_free(fspv_ptr, fspv_len);
     garnetx_free(meta_ptr, meta_len);

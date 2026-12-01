@@ -859,20 +859,45 @@ pub(super) fn array_word(
     word.ok_or_else(|| cx.fail("a sampler array without samplers"))
 }
 
+/// Source of a sampled image inside each arm of a sparse residency branch.
+#[derive(Clone, Copy)]
+enum SparseSource {
+    Binding(Binding),
+    Identity { image: SValue, sampler: SValue },
+}
+
+impl SparseSource {
+    fn sampled_image(self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+        match self {
+            SparseSource::Binding(b) => b.sampled_image(fb),
+            SparseSource::Identity { image, sampler } => fb.sampled_image(image, sampler),
+        }
+    }
+}
+
 /// Where a sampling operation observes its residency on a slot with a sparse arm: the slot's
-/// `SparseTexture` specialization, and the combined binding, whose sampled image each arm makes (a
-/// sampled image is consumed in the block that makes it).
-fn sparse_arm(cx: &mut EmitCx<'_>, s: &Sampling) -> BResult<Option<(SValue, Binding)>> {
+/// `SparseTexture` specialization, and the combined binding (or identity image+sampler pair),
+/// whose sampled image each arm makes (a sampled image is consumed in the block that makes it).
+fn sparse_arm(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+) -> BResult<Option<(SValue, SparseSource)>> {
     let Source::Combined(key) = s.source else {
         return Ok(None);
     };
     let Some(spec) = sparse_spec(cx, key.texture, s.residency) else {
         return Ok(None);
     };
+    if cx.plan.families.access.identity {
+        let (image, i) = identity_image(cx, fb, key)?;
+        let sampler = identity_sampler(cx, fb, key.sampler, i.use_)?;
+        return Ok(Some((spec, SparseSource::Identity { image, sampler })));
+    }
     let Some(&(binding, _)) = cx.decl.families.sampler.combined.get(&key) else {
         return Err(cx.fail(format!("combined binding {key:?} is not declared")));
     };
-    Ok(Some((spec, binding)))
+    Ok(Some((spec, SparseSource::Binding(binding))))
 }
 
 /// The value of sampling strategy `s` in the open block; `grads` are the gradients of a rule-2
@@ -1085,7 +1110,7 @@ pub(super) fn sampled_value(
         let x = query_level(cx, fb, si, *min)?;
         return live_or_zero(fb, live, x);
     }
-    let arm = sparse_arm(cx, s)?;
+    let arm = sparse_arm(cx, fb, s)?;
     // A tile map answers a pixel sampler's fetch and a sample or gather with Metal's footprint:
     // selection gives a slot whose observed samples or gathers it does not answer no tile-map arm.
     let tiled = match s.source {
@@ -1099,7 +1124,9 @@ pub(super) fn sampled_value(
     // Metal's footprint: the device's plain sample or gather, and the word of exactly the texels
     // Metal counts, through the slot's sparse arm or tile map.
     let exact = match (arm, s.footprint, tiled) {
-        (Some((spec, binding)), Some(fp), Some(map)) => Some((spec, binding, fp, map)),
+        (Some((spec, SparseSource::Binding(binding))), Some(fp), Some(map)) => {
+            Some((spec, binding, fp, map))
+        }
         (Some(_), Some(_), None) => {
             return Err(cx.fail("Metal's footprint on a slot without a tile map"))
         }
@@ -2103,7 +2130,7 @@ fn pixel_fetch(
     si: SValue,
     image: super::CombinedImage,
     offset: Option<&Offset>,
-    arm: Option<(SValue, Binding)>,
+    arm: Option<(SValue, SparseSource)>,
 ) -> BResult<(SValue, Option<SValue>)> {
     let img = fb.image(si)?;
     let zero = fb.u32_const(0)?;

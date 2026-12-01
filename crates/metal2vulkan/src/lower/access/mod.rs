@@ -1234,9 +1234,14 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
         // argument's alignment (`LoweringInputs::word_bound_buffers`): a view's `uvec4` and
         // `uvec2` units take the bind offset to be a multiple of that alignment (`memory::leaf`).
         let binds = bound && !shared && !cx.inputs.word_bound_buffers.contains(&plan.slot);
+        if cx.families.access.dynamic.slots.contains(&i) {
+            // Wide (64-bit BDA) slots address arbitrary 64-bit byte offsets past 2 GiB/4 GiB
+            // directly and do not depend on a 32-bit window displacement.
+            lowering.push(Some(SlotLowering::Psb { start: 0 }));
+            continue;
+        }
         if replay
             || (identity(p) && !binds)
-            || cx.families.access.dynamic.slots.contains(&i)
             || cx.families.access.typed_slots.contains(&i)
         {
             lowering.push(Some(psb_lowering(window)?));

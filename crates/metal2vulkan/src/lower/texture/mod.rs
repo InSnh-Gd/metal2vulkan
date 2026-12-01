@@ -1206,6 +1206,35 @@ pub fn declare(
             }
             d.images.insert(*index, (g, decl.declare(mb)?));
         }
+        for (index, s) in &plan.families.texture.slots {
+            if s.sparse_arm || s.sparse_writes {
+                let b = mb.ty(SType::Bool)?;
+                let c = mb.spec(
+                    crate::pipeline::sym::SpecKey::SparseTexture(s.slot),
+                    b,
+                    ConstBits(0),
+                )?;
+                d.sparse.insert(*index, mb.const_value(c)?);
+            }
+            if s.swizzle {
+                let u32_ = mb.ty(SType::Int {
+                    width: 32,
+                    signed: false,
+                })?;
+                let c = mb.spec(
+                    crate::pipeline::sym::SpecKey::TextureSwizzle(s.slot),
+                    u32_,
+                    ConstBits(u64::from(
+                        crate::metal::TextureSwizzleChannels::DEFAULT_WORD,
+                    )),
+                )?;
+                d.swizzle.insert(*index, mb.const_value(c)?);
+            }
+            if s.constant_lanes {
+                let lanes = lane_constants(mb, s.slot)?;
+                d.constant_lanes.insert(*index, lanes);
+            }
+        }
         // And each sampled slot's class (`sampler::IdentitySampling`), which no read declares.
         for i in plan.families.sampler.identity.values() {
             if let std::collections::btree_map::Entry::Vacant(e) = d.heap.entry(i.class) {

@@ -1172,9 +1172,9 @@ fn declare_slot(
             .storage_images
             .get(&s.slot)
             .is_some_and(|c| c.x_channel);
-    // Under the identity domains a storage cube's element is already the 2D-array view of its
-    // faces ([`identity_class`]): no binder chooses its view.
-    if cube_as_array && !(storage && crate::lower::access::identity(cx.profile)) {
+    // Under the identity domains a cube-as-array slot's element is already the 2D-array view of
+    // its faces ([`identity_class`]): no binder chooses its view.
+    if cube_as_array && !crate::lower::access::identity(cx.profile) {
         facts.push(RuntimeFact::ImageViewShape { slot: s.slot });
     }
     // Under the identity domains the runtime makes no texture buffer past
@@ -1453,7 +1453,10 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         }
         let buffer = s.shape.is_some_and(|x| x.dim == ImageDim::Buffer);
         let atomic = s.uses.atomic;
-        let tile_map = !s.uses.untiled_residency && !atomic && s.shape.is_some_and(tiled_shape);
+        let tile_map = !identity
+            && !s.uses.untiled_residency
+            && !atomic
+            && s.shape.is_some_and(tiled_shape);
         let sparse_arm = residency && !tile_map && !s.uses.plain_residency && !buffer && !atomic;
         if tile_map {
             counts.storage_buffers = counts.storage_buffers.saturating_add(1);
@@ -1548,12 +1551,7 @@ impl SlotPlan {
     /// residency, constant lanes and offset bases each read a constant or a binding the slot does
     /// not have there yet.
     pub(crate) fn identity_lowered(&self) -> bool {
-        let state = self.sparse_arm
-            || self.tile_map
-            || self.sparse_writes
-            || self.swizzle
-            || self.constant_lanes
-            || self.offset_base;
+        let state = self.tile_map || self.offset_base;
         !state
             && self
                 .decl
@@ -1584,9 +1582,7 @@ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
     let srgb = storage
         && decl.class == StorageImageClass::SrgbEncode
         && decl.format == crate::spv::ImageFormat::Unknown;
-    let plain = !(decl.cube_as_array && !storage)
-        && decl.extended.is_none()
-        && !decl.x_channel
+    let plain = !decl.x_channel
         && decl.parts.is_none()
         && (decl.class == StorageImageClass::Identity || srgb);
     let dim = match decl.dim {

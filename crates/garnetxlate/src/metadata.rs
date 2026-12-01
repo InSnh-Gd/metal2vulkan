@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Structured ABI v4 pipeline metadata serialization for GarnetMetal.
 
-use metal2vulkan::device::Device;
+use metal2vulkan::device::{Device, DeviceProfile};
 use metal2vulkan::library::CompiledFunction;
 use metal2vulkan::pipeline::{
-    ComputePipeline, ComputePipelineMetalInfo, GraphicsState, PipelineInterface, PipelineLayout,
-    PrecisionNote, PushField, RenderPipeline, RuntimeDependency, RuntimeFact, SlotInterface,
-    SlotRef, SpecializationLayout, Stage, StageModule, VertexInputState,
+    Axis, BindingSource, ComputePipeline, ComputePipelineMetalInfo, GraphicsState,
+    PipelineInterface, PipelineLayout, PrecisionNote, PushField, PushLoc, RenderPipeline,
+    RuntimeDependency, RuntimeFact, SlotClass, SlotInterface, SlotRef, SpecKey,
+    SpecializationLayout, Stage, StageModule, VertexInputState, VertexStride,
 };
 use metal2vulkan::vk;
 use serde::Serialize;
@@ -29,6 +30,34 @@ fn stage_label(stage: vk::ShaderStage) -> &'static str {
     }
 }
 
+fn stage_id(stage: Stage) -> u32 {
+    match stage {
+        Stage::Vertex => 0,
+        Stage::Fragment => 1,
+        Stage::Kernel => 2,
+        Stage::Object => 3,
+        Stage::Mesh => 4,
+        _ => 2,
+    }
+}
+
+fn vk_stage_to_id(stage: vk::ShaderStage) -> u32 {
+    match stage {
+        vk::ShaderStage::VERTEX => 0,
+        vk::ShaderStage::FRAGMENT => 1,
+        vk::ShaderStage::COMPUTE => 2,
+        _ => 2,
+    }
+}
+
+fn slot_class_id(class: SlotClass) -> u32 {
+    match class {
+        SlotClass::Buffer => 0,
+        SlotClass::Texture => 1,
+        SlotClass::Sampler => 2,
+    }
+}
+
 fn extract_private_arena_slot_bytes(deps: &[RuntimeDependency]) -> u32 {
     for dep in deps {
         if let RuntimeFact::PrivateArena { slot_bytes } = dep.fact {
@@ -43,6 +72,376 @@ fn interface_needs_zero_address(interface: &PipelineInterface) -> bool {
         .push
         .iter()
         .any(|p| p.fields.iter().any(|f| matches!(f.field, PushField::ZeroAddress)))
+}
+
+#[derive(Serialize)]
+pub struct BindSet0EntryV4 {
+    pub binding: u32,
+    pub vk_type: u32,
+    pub count: u32,
+    pub stage_mask: u32,
+    pub source_kind: u32,
+    pub slot_stage: u32,
+    pub slot_index: u32,
+}
+
+#[derive(Serialize)]
+pub struct BindSpecEntryV4 {
+    pub id: u32,
+    pub kind: u32,
+    pub index: u32,
+    pub default_val: u32,
+}
+
+#[derive(Serialize)]
+pub struct BindPushEntryV4 {
+    pub kind: u32,
+    pub slot_stage: u32,
+    pub slot_class: u32,
+    pub slot_index: u32,
+    pub in_arg_table: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+#[derive(Serialize)]
+pub struct BindConstexprSamplerV4 {
+    pub set1_binding: u32,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mipmap_mode: u32,
+    pub addr_u: u32,
+    pub addr_v: u32,
+    pub addr_w: u32,
+    pub border_color: u32,
+    pub compare_enable: u32,
+    pub compare_op: u32,
+    pub reduction_mode: u32,
+    pub max_anisotropy: f32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub mip_lod_bias: f32,
+}
+
+#[derive(Serialize)]
+pub struct BindStagePlanV4 {
+    pub stage: u32,
+    pub vk_stage: u32,
+    pub entry: String,
+    pub required_subgroup_size: u32,
+    pub argument_table_size: u32,
+    pub has_tail_word: u32,
+    pub tail_word: u32,
+    pub push_offset: u32,
+    pub push_size: u32,
+    pub spec: Vec<BindSpecEntryV4>,
+    pub push: Vec<BindPushEntryV4>,
+}
+
+#[derive(Serialize)]
+pub struct BindVertexBindingV4 {
+    pub binding: u32,
+    pub buffer_index: u32,
+    pub stride: u32,
+    pub per_instance: u32,
+    pub dynamic_stride: u32,
+}
+
+#[derive(Serialize)]
+pub struct BindVertexAttrV4 {
+    pub location: u32,
+    pub binding: u32,
+    pub vk_format: u32,
+    pub offset: u32,
+}
+
+#[derive(Serialize)]
+pub struct BindPlanV4 {
+    pub push_window: u32,
+    pub push_range_offset: u32,
+    pub push_range_size: u32,
+    pub push_stage_mask: u32,
+    pub uses_bindless_heap: u32,
+    pub binds_kernel_buffers: u32,
+    pub private_arena_slot_bytes: u32,
+    pub needs_zero_address: u32,
+    pub set0: Vec<BindSet0EntryV4>,
+    pub constexpr_samplers: Vec<BindConstexprSamplerV4>,
+    pub stages: Vec<BindStagePlanV4>,
+    pub vertex_bindings: Vec<BindVertexBindingV4>,
+    pub vertex_attributes: Vec<BindVertexAttrV4>,
+}
+
+fn encode_spec_key(key: SpecKey, default_val: u64) -> (u32, u32, u32) {
+    let def = default_val as u32;
+    match key {
+        SpecKey::LocalSize(Axis::X) => (0, 0, def),
+        SpecKey::LocalSize(Axis::Y) => (1, 0, def),
+        SpecKey::LocalSize(Axis::Z) => (2, 0, def),
+        SpecKey::FlatLocalSize => (3, 0, def),
+        SpecKey::DeepThreadgroup => (4, 0, def),
+        SpecKey::WorkgroupSize(Axis::X) => (5, 0, def),
+        SpecKey::WorkgroupSize(Axis::Y) => (6, 0, def),
+        SpecKey::WorkgroupSize(Axis::Z) => (7, 0, def),
+        SpecKey::MultiRegion => (8, 0, def),
+        SpecKey::TgLength(i) => (9, i, def),
+        SpecKey::SampleCount => (10, 0, def),
+        SpecKey::AmplificationCount => (11, 0, def),
+        SpecKey::SparseTexture(s) => (12, s.index, def),
+        SpecKey::TextureSwizzle(s) => (13, s.index, def),
+        SpecKey::ConstantLanes(s) => (14, s.index, def),
+        SpecKey::SamplerMinLevel(s) => (15, s.index, def),
+        _ => (16, 0, def),
+    }
+}
+
+fn encode_push_field(
+    field: PushField,
+    profile: &DeviceProfile,
+    constexpr_samplers: &mut Vec<BindConstexprSamplerV4>,
+) -> (u32, u32, u32, u32) {
+    match field {
+        PushField::ArgumentTableAddress => (1, 0, 0, 0),
+        PushField::SlotGuestBase(s) => (2, stage_id(s.stage), slot_class_id(s.class), s.index),
+        PushField::SlotBounds(s) => (3, stage_id(s.stage), slot_class_id(s.class), s.index),
+        PushField::SlotBindOffset(s) => (4, stage_id(s.stage), slot_class_id(s.class), s.index),
+        PushField::ZeroAddress => (5, 0, 0, 0),
+        PushField::PrivateArenaAddress => (6, 0, 0, 0),
+        PushField::DispatchRegion => (7, 0, 0, 0),
+        PushField::StageInRegion => (8, 0, 0, 0),
+        PushField::TextureLevels(s) => (9, stage_id(s.stage), slot_class_id(s.class), s.index),
+        PushField::TextureLevelBase(s) => (10, stage_id(s.stage), slot_class_id(s.class), s.index),
+        PushField::TextureIntegerChannels(s) => {
+            (11, stage_id(s.stage), slot_class_id(s.class), s.index)
+        }
+        PushField::BicubicTexels(s) => (12, stage_id(s.stage), slot_class_id(s.class), s.index),
+        PushField::ConstexprSampler(cs) => {
+            let su = cs.sampler_use();
+            let set1_binding = if su.compare {
+                3u32
+            } else if su.integer_texture {
+                4u32
+            } else {
+                2u32
+            };
+            let idx = constexpr_samplers.len() as u32;
+            let desc = cs.constexpr_sampler(profile).ok().flatten();
+            let entry = if let Some(d) = desc {
+                BindConstexprSamplerV4 {
+                    set1_binding,
+                    mag_filter: d.mag_filter.as_raw() as u32,
+                    min_filter: d.min_filter.as_raw() as u32,
+                    mipmap_mode: d.mipmap_mode.as_raw() as u32,
+                    addr_u: d.address_mode_u.as_raw() as u32,
+                    addr_v: d.address_mode_v.as_raw() as u32,
+                    addr_w: d.address_mode_w.as_raw() as u32,
+                    border_color: d.border_color.as_raw() as u32,
+                    compare_enable: u32::from(d.compare.is_some()),
+                    compare_op: d.compare.map_or(0, |c| c.as_raw() as u32),
+                    reduction_mode: d.reduction.as_raw() as u32,
+                    max_anisotropy: d.max_anisotropy.unwrap_or(1.0),
+                    min_lod: d.min_lod,
+                    max_lod: d.max_lod,
+                    mip_lod_bias: d.mip_lod_bias,
+                }
+            } else {
+                BindConstexprSamplerV4 {
+                    set1_binding,
+                    mag_filter: 0,
+                    min_filter: 0,
+                    mipmap_mode: 0,
+                    addr_u: 2,
+                    addr_v: 2,
+                    addr_w: 2,
+                    border_color: 0,
+                    compare_enable: u32::from(su.compare),
+                    compare_op: 0,
+                    reduction_mode: 0,
+                    max_anisotropy: 1.0,
+                    min_lod: 0.0,
+                    max_lod: 1000.0,
+                    mip_lod_bias: 0.0,
+                }
+            };
+            constexpr_samplers.push(entry);
+            (13, 0, set1_binding, idx)
+        }
+        PushField::VertexBufferStride(b) => (14, 0, 0, b),
+        PushField::ViewportCount => (15, 0, 0, 0),
+        PushField::RenderTargetArrayLength => (16, 0, 0, 0),
+        PushField::StencilBit => (17, 0, 0, 0),
+        PushField::AlphaTestReference => (18, 0, 0, 0),
+        PushField::FetchedColor { color, .. } => (19, 1, 1, color),
+        PushField::InstanceCount(s) => (20, stage_id(s.stage), slot_class_id(s.class), s.index),
+        PushField::StageInStride(b) => (21, 2, 0, b),
+        PushField::IndirectRange => (22, 0, 0, 0),
+        PushField::IndirectSequence => (23, 0, 0, 0),
+        PushField::IndirectBase => (24, 0, 0, 0),
+        PushField::BaseVertexInstance => (25, 0, 0, 0),
+        PushField::AmplificationId => (26, 0, 0, 0),
+        PushField::AmplificationLayerOffset => (27, 0, 0, 0),
+        PushField::AmplificationViewportOffset => (28, 0, 0, 0),
+        PushField::DepthClampRange => (29, 0, 0, 0),
+        PushField::HalfBlendColor => (30, 0, 0, 0),
+        PushField::TailWord => (31, 0, 0, 0),
+        _ => (0, 0, 0, 0),
+    }
+}
+
+fn build_bind_plan(
+    profile: &DeviceProfile,
+    stages: &[&StageModule],
+    layout: &PipelineLayout,
+    interface: &PipelineInterface,
+    deps: &[RuntimeDependency],
+    vertex_input: Option<&VertexInputState>,
+) -> BindPlanV4 {
+    let mut push_min = u32::MAX;
+    let mut push_max = 0u32;
+    let mut push_stage_mask = 0u32;
+    for r in &layout.push_constants {
+        if r.size > 0 {
+            push_min = push_min.min(r.offset);
+            push_max = push_max.max(r.offset.saturating_add(r.size));
+            push_stage_mask |= r.stages.as_raw();
+        }
+    }
+    let (push_range_offset, push_range_size) = if push_max > push_min {
+        (push_min, push_max - push_min)
+    } else {
+        (0, 0)
+    };
+    let uses_bindless_heap = u32::from(layout.sets.iter().any(|s| s.set == 1));
+    let mut set0 = Vec::new();
+    if let Some(s0) = layout.sets.iter().find(|s| s.set == 0) {
+        for b in &s0.bindings {
+            let (source_kind, slot_stage, slot_index) = match b.source {
+                BindingSource::Buffer(s) => (1, stage_id(s.stage), s.index),
+                BindingSource::AccelerationStructure { slot, .. } => {
+                    (2, stage_id(slot.stage), slot.index)
+                }
+                BindingSource::InputAttachment(idx) => (3, 1, idx),
+                _ => (4, 0, 0),
+            };
+            set0.push(BindSet0EntryV4 {
+                binding: b.binding,
+                vk_type: b.ty.as_raw() as u32,
+                count: b.count,
+                stage_mask: b.stages.as_raw(),
+                source_kind,
+                slot_stage,
+                slot_index,
+            });
+        }
+    }
+
+    let mut constexpr_samplers = Vec::new();
+    let mut stage_plans = Vec::with_capacity(stages.len());
+    for sm in stages {
+        let sid = vk_stage_to_id(sm.stage);
+        let spec: Vec<BindSpecEntryV4> = sm
+            .specialization
+            .constants
+            .iter()
+            .map(|c| {
+                let (kind, index, default_val) = encode_spec_key(c.key, c.default);
+                BindSpecEntryV4 {
+                    id: c.id,
+                    kind,
+                    index,
+                    default_val,
+                }
+            })
+            .collect();
+        let placement = interface.push.iter().find(|p| stage_id(p.stage) == sid);
+        let mut push_entries = Vec::new();
+        let (arg_tbl_size, has_tail_word, tail_word, push_offset, push_size) =
+            if let Some(p) = placement {
+                for f in &p.fields {
+                    let (kind, slot_stage, slot_class, slot_index) =
+                        encode_push_field(f.field, profile, &mut constexpr_samplers);
+                    let (in_arg_table, offset) = match f.loc {
+                        PushLoc::Push { offset } => (0, offset),
+                        PushLoc::ArgumentTable { offset } => (1, offset),
+                        _ => (0, 0),
+                    };
+                    push_entries.push(BindPushEntryV4 {
+                        kind,
+                        slot_stage,
+                        slot_class,
+                        slot_index,
+                        in_arg_table,
+                        offset,
+                        size: f.size,
+                    });
+                }
+                let (po, ps) = p.push_range.unwrap_or((0, 0));
+                (
+                    p.argument_table_size,
+                    u32::from(p.tail_word.is_some()),
+                    p.tail_word.unwrap_or(0),
+                    po,
+                    ps,
+                )
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+        stage_plans.push(BindStagePlanV4 {
+            stage: sid,
+            vk_stage: sm.stage.as_raw(),
+            entry: sm.entry_point.clone(),
+            required_subgroup_size: sm.required_subgroup_size.unwrap_or(0),
+            argument_table_size: arg_tbl_size,
+            has_tail_word,
+            tail_word,
+            push_offset,
+            push_size,
+            spec,
+            push: push_entries,
+        });
+    }
+
+    let mut vertex_bindings = Vec::new();
+    let mut vertex_attributes = Vec::new();
+    if let Some(vi) = vertex_input {
+        for b in &vi.bindings {
+            let (stride, dynamic_stride) = match b.stride {
+                VertexStride::Static(s) => (s, 0),
+                VertexStride::PerBind => (0, 1),
+            };
+            vertex_bindings.push(BindVertexBindingV4 {
+                binding: b.binding,
+                buffer_index: b.buffer_index,
+                stride,
+                per_instance: u32::from(b.input_rate == vk::VertexInputRate::INSTANCE),
+                dynamic_stride,
+            });
+        }
+        for a in &vi.attributes {
+            vertex_attributes.push(BindVertexAttrV4 {
+                location: a.location,
+                binding: a.binding,
+                vk_format: a.format.as_raw() as u32,
+                offset: a.offset,
+            });
+        }
+    }
+
+    BindPlanV4 {
+        push_window: profile.push_window(),
+        push_range_offset,
+        push_range_size,
+        push_stage_mask,
+        uses_bindless_heap,
+        binds_kernel_buffers: u32::from(profile.binds_kernel_buffers()),
+        private_arena_slot_bytes: extract_private_arena_slot_bytes(deps),
+        needs_zero_address: u32::from(interface_needs_zero_address(interface)),
+        set0,
+        constexpr_samplers,
+        stages: stage_plans,
+        vertex_bindings,
+        vertex_attributes,
+    }
 }
 
 #[derive(Serialize)]
@@ -80,6 +479,7 @@ pub struct PipelineMetaV4<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graphics: Option<&'a GraphicsState>,
     pub variant_bits: u32,
+    pub bind_plan: BindPlanV4,
 }
 
 #[derive(Serialize)]
@@ -130,6 +530,14 @@ pub fn serialize_compute_meta(
     device_multi_level_rt: bool,
 ) -> Result<Vec<u8>, String> {
     let profile = device.profile();
+    let bind_plan = build_bind_plan(
+        profile,
+        &[&pipeline.stage],
+        &pipeline.layout,
+        &pipeline.interface,
+        &pipeline.dependencies,
+        None,
+    );
     let meta = PipelineMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "compute",
@@ -149,6 +557,7 @@ pub fn serialize_compute_meta(
         vertex_input: None,
         graphics: None,
         variant_bits: pipeline.variant_bits,
+        bind_plan,
     };
     serde_json::to_vec(&meta).map_err(|e| e.to_string())
 }
@@ -160,6 +569,15 @@ pub fn serialize_render_meta(
     device_multi_level_rt: bool,
 ) -> Result<Vec<u8>, String> {
     let profile = device.profile();
+    let stage_refs: Vec<&StageModule> = pipeline.stages.iter().collect();
+    let bind_plan = build_bind_plan(
+        profile,
+        &stage_refs,
+        &pipeline.layout,
+        &pipeline.interface,
+        &pipeline.dependencies,
+        Some(&pipeline.vertex_input),
+    );
     let meta = PipelineMetaV4 {
         abi_version: GARNETX_ABI_VERSION,
         kind: "render",
@@ -179,6 +597,7 @@ pub fn serialize_render_meta(
         vertex_input: Some(&pipeline.vertex_input),
         graphics: Some(&pipeline.graphics),
         variant_bits: pipeline.variant_bits,
+        bind_plan,
     };
     serde_json::to_vec(&meta).map_err(|e| e.to_string())
 }

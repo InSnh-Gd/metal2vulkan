@@ -60,6 +60,7 @@ extern "C" {
 /* GarnetxV4CompileOptions::flags bits */
 #define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)
 #define GARNETX_V4_OPT_STANDALONE_STAGE  (1u << 1)
+#define GARNETX_V4_OPT_WIDE_BUFFERS      (1u << 2)
 
 typedef struct GarnetxV4LinkedModule {
     const uint8_t *symbol;

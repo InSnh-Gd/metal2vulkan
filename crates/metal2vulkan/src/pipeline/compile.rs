@@ -2984,7 +2984,7 @@ fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Anal
         (&linked, &r.dynamic.key()),
     );
     let memory = m.weighted(crate::pipeline::compile::weights::MEMORY, |m| {
-        crate::memory::plan::analyze_memory(&spec, p, m)
+        crate::memory::plan::analyze_memory_with_wide_slots(&spec, p, &inputs.psb_slots, m)
     })?;
     let unbound = unbound::unbound(&spec, &memory);
     Ok(Analyzed {

@@ -37,6 +37,7 @@ pub const GARNETX_RC_BAD_ARGS: i32 = 3;
 
 pub const GARNETX_V4_OPT_OPENCL_MODE: u32 = 1 << 0;
 pub const GARNETX_V4_OPT_STANDALONE_STAGE: u32 = 1 << 1;
+pub const GARNETX_V4_OPT_WIDE_BUFFERS: u32 = 1 << 2;
 
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LINKED_MODULES: usize = 128;
@@ -248,7 +249,11 @@ fn select_function(library: &Library, name: Option<&str>) -> Result<Function, (i
     for (idx, info) in library.functions().enumerate() {
         if matches!(
             info.stage,
-            FunctionStage::Kernel | FunctionStage::Vertex | FunctionStage::Fragment
+            FunctionStage::Kernel
+                | FunctionStage::Vertex
+                | FunctionStage::Fragment
+                | FunctionStage::Object
+                | FunctionStage::Mesh
         ) {
             if first_idx.is_none() {
                 first_idx = Some(idx as u32);
@@ -399,11 +404,15 @@ pub extern "C" fn garnetx_v4_translate_stage(
         };
 
         let standalone_forced = (options.flags & GARNETX_V4_OPT_STANDALONE_STAGE) != 0;
+        let wide_buffers = (options.flags & GARNETX_V4_OPT_WIDE_BUFFERS) != 0;
         if stage == FunctionStage::Kernel && !standalone_forced {
             let mut desc = if !linked_slice.is_empty() {
                 let mut lf = LinkedFunctions::new();
-                let mut all_in_library = true;
+                let mut all_in_library = !wide_buffers;
                 for (i, lm) in linked_slice.iter().enumerate() {
+                    if !all_in_library {
+                        break;
+                    }
                     let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
                         .ok_or_else(|| {
                             (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol"))
@@ -422,7 +431,7 @@ pub extern "C" fn garnetx_v4_translate_stage(
                     fdesc.linked = lf;
                     ComputePipelineDescriptor::new(StageSource::Function(fdesc))
                 } else {
-                    // Bare AIR bitcode linked modules (e.g. visible helpers outside a metallib table).
+                    // Bare AIR bitcode linked modules (or explicit wide >2 GiB buffer compilation).
                     let constants = FunctionConstantValues::defaults();
                     let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
                     let mut linked_bufs: Vec<(&str, &[u8])> = Vec::with_capacity(linked_slice.len());
@@ -443,11 +452,37 @@ pub extern "C" fn garnetx_v4_translate_stage(
                     if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
                         inputs.open_cl_mode = true;
                     }
+                    if wide_buffers {
+                        for idx in 0..31u32 {
+                            inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
+                                stage: metal2vulkan::pipeline::Stage::Kernel,
+                                class: metal2vulkan::pipeline::SlotClass::Buffer,
+                                index: idx,
+                            });
+                        }
+                    }
                     let (compiled_res, _) =
                         device.profile().compile_entry(&entry_desc, &inputs, &budget);
                     let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
                     ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
                 }
+            } else if wide_buffers {
+                let entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
+                let mut inputs = LoweringInputs::new();
+                if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
+                    inputs.open_cl_mode = true;
+                }
+                for idx in 0..31u32 {
+                    inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
+                        stage: metal2vulkan::pipeline::Stage::Kernel,
+                        class: metal2vulkan::pipeline::SlotClass::Buffer,
+                        index: idx,
+                    });
+                }
+                let (compiled_res, _) =
+                    device.profile().compile_entry(&entry_desc, &inputs, &budget);
+                let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
             } else {
                 ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(func)))
             };
@@ -488,6 +523,25 @@ pub extern "C" fn garnetx_v4_translate_stage(
         let mut inputs = LoweringInputs::new();
         if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
             inputs.open_cl_mode = true;
+        }
+        if wide_buffers {
+            let pstage = match stage {
+                FunctionStage::Vertex => Some(metal2vulkan::pipeline::Stage::Vertex),
+                FunctionStage::Fragment => Some(metal2vulkan::pipeline::Stage::Fragment),
+                FunctionStage::Kernel => Some(metal2vulkan::pipeline::Stage::Kernel),
+                FunctionStage::Object => Some(metal2vulkan::pipeline::Stage::Object),
+                FunctionStage::Mesh => Some(metal2vulkan::pipeline::Stage::Mesh),
+                _ => None,
+            };
+            if let Some(st) = pstage {
+                for idx in 0..31u32 {
+                    inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
+                        stage: st,
+                        class: metal2vulkan::pipeline::SlotClass::Buffer,
+                        index: idx,
+                    });
+                }
+            }
         }
         let dev_profile = device.profile();
         let (compiled_res, _report) = dev_profile.compile_entry(&entry_desc, &inputs, &budget);

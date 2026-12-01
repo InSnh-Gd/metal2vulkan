@@ -668,9 +668,22 @@ fn round_up(value: u64, align: u64) -> Option<u64> {
 /// Every table the analysis builds is charged to the ledger before it is reserved. The working
 /// tables die with the analysis, so on return the ledger holds exactly the plan's
 /// [`MemoryPlan::retained_bytes`], and after a refusal nothing.
+#[allow(dead_code)]
 pub fn analyze_memory(e: &Entry, p: &DeviceProfile, m: &mut Meter) -> Result<MemoryPlan, Error> {
+    let empty = BTreeSet::new();
+    analyze_memory_with_wide_slots(e, p, &empty, m)
+}
+
+/// [`analyze_memory`] with an optional set of buffer slots forced to 64-bit device-address
+/// wide pointers under `PointerDomain::Identity` (for single buffers exceeding 2 GiB).
+pub(crate) fn analyze_memory_with_wide_slots(
+    e: &Entry,
+    p: &DeviceProfile,
+    wide_slots: &BTreeSet<SlotRef>,
+    m: &mut Meter,
+) -> Result<MemoryPlan, Error> {
     let before = m.ledger();
-    let result = analyze(e, p, m);
+    let result = analyze(e, p, wide_slots, m);
     let spent = usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(usize::MAX);
     m.release(spent);
     let plan = result?;
@@ -678,7 +691,12 @@ pub fn analyze_memory(e: &Entry, p: &DeviceProfile, m: &mut Meter) -> Result<Mem
     Ok(plan)
 }
 
-fn analyze(e: &Entry, p: &DeviceProfile, m: &mut Meter) -> Result<MemoryPlan, Error> {
+fn analyze(
+    e: &Entry,
+    p: &DeviceProfile,
+    wide_slots: &BTreeSet<SlotRef>,
+    m: &mut Meter,
+) -> Result<MemoryPlan, Error> {
     let layouts = TypeLayouts::new(&e.layout, e.module.types(), m)?;
     let words = p.fields().pointer_domain == PointerDomain::Identity;
     let prov = provenance::analyze(e, &layouts, words, m)?;
@@ -695,6 +713,7 @@ fn analyze(e: &Entry, p: &DeviceProfile, m: &mut Meter) -> Result<MemoryPlan, Er
         prov,
         addressed,
         p,
+        wide_slots,
     }
     .plan(m)
 }
@@ -728,6 +747,8 @@ struct Planner<'a> {
     addressed: bool,
     /// The profile, whose held forms decide which allocas a typed object can hold.
     p: &'a DeviceProfile,
+    /// Buffer slots forced to 64-bit wide addressing under `PointerDomain::Identity`.
+    wide_slots: &'a BTreeSet<SlotRef>,
 }
 
 /// Where an aggregate constant's parts lie in its bytes ([`Planner::parts_at`]).
@@ -969,6 +990,242 @@ impl Planner<'_> {
     /// stored or converted address is `SlotGuestBase` plus its displacement. A constant global's
     /// address has no guest address to escape as (the blob is no resident allocation), so it stays
     /// out and its stored pointer is refused. A working table charged to the ledger.
+    /// Under the identity domains, buffer parameter roots that require 64-bit addressing past
+    /// the 2 GiB signed 32-bit static-offset cap: slots explicitly requested in `wide_slots`
+    /// (`LoweringInputs::psb_slots`), roots whose proven byte offset range leaves `[-2^31, 2^31)`,
+    /// or roots indexed by a genuine 64-bit GEP index (not a zero/sign extension of a <=32-bit
+    /// integer). Roots merged with constant-blob globals stay static because wide pointers do not
+    /// address the constant blob.
+    fn wide_buffer_roots(&self, m: &mut Meter) -> Result<Vec<[Root; 2]>, Error> {
+        let mut out = Vec::new();
+        if !self.addressed || !crate::lower::access::identity(self.p) {
+            return Ok(out);
+        }
+        const MIN_S32: i64 = -(1i64 << 31);
+        const MAX_S32: i64 = (1i64 << 31) - 1;
+        let stage = super::static_root::stage_of(self.e);
+        // Map plain accessed buffer parameters (excluding buffer tables) to their SlotRef.
+        let mut param_slots: BTreeMap<u32, SlotRef> = BTreeMap::new();
+        for b in &self.e.ep.params {
+            let (arg, _) = match &b.role {
+                ParamRole::Buffer(arg) => (arg, false),
+                ParamRole::ArgumentBuffer(arg) => (arg, true),
+                _ => continue,
+            };
+            if self.prov.abi.buffer_table(b.param).is_some() {
+                continue;
+            }
+            if !self.uses(Root::Param(b.param)).referenced {
+                continue;
+            }
+            let (AbiInt::Const(index), AbiInt::Const(1)) = (arg.location.index, arg.location.count)
+            else {
+                continue;
+            };
+            param_slots.insert(
+                b.param,
+                SlotRef {
+                    stage,
+                    class: SlotClass::Buffer,
+                    index,
+                },
+            );
+        }
+        if param_slots.is_empty() {
+            return Ok(out);
+        }
+        // Any parameter root sharing a root set with a non-slot root (e.g. a constant-blob global)
+        // cannot be widened because `root_sets` refuses non-slot roots in a wide root set.
+        let mut blocked: BTreeSet<u32> = BTreeSet::new();
+        for id in self.buffer_root_sets() {
+            let roots = self.prov.sets.get(id);
+            let bad = roots.iter().any(|r| {
+                !matches!(
+                    r,
+                    Root::Null | Root::Dynamic | Root::Param(_) | Root::BufferElement { .. }
+                )
+            });
+            if bad {
+                for r in roots {
+                    if let Root::Param(p) = *r {
+                        blocked.insert(p);
+                    }
+                }
+            }
+        }
+        let mut promote: BTreeSet<u32> = BTreeSet::new();
+        // 1. Explicit >2 GiB opt-in via `LoweringInputs::psb_slots`.
+        for (&param, &slot) in &param_slots {
+            if self.wide_slots.contains(&slot) && !blocked.contains(&param) {
+                promote.insert(param);
+            }
+        }
+        // 2. Proven constant/span offsets leaving signed 32-bit [-2 GiB, +2 GiB).
+        for (v, f) in &self.prov.facts {
+            m.tick(1)?;
+            let OffsetRange::Span { lo, hi } = f.range else {
+                continue;
+            };
+            if lo >= MIN_S32 && hi <= MAX_S32 {
+                continue;
+            }
+            let Some(val) = self.prov.values.value(*v) else {
+                continue;
+            };
+            let is_buf = self
+                .e
+                .module
+                .value_ty(self.e.func, val)
+                .and_then(|t| self.e.module.types().get(t))
+                .is_some_and(|t| {
+                    matches!(
+                        t,
+                        Type::Ptr {
+                            space: AddrSpace::Device | AddrSpace::Constant,
+                            ..
+                        }
+                    )
+                });
+            if !is_buf {
+                continue;
+            }
+            for &r in self.prov.sets.get(f.roots) {
+                if let Root::Param(p) = r {
+                    if param_slots.contains_key(&p) && !blocked.contains(&p) {
+                        promote.insert(p);
+                    }
+                }
+            }
+        }
+        // 3. Genuine 64-bit dynamic GEP indices (not constants in s32 range, not zext/sext <=32b).
+        if let Some(body) = self
+            .e
+            .module
+            .func(self.e.func)
+            .and_then(|f| f.body.as_ref())
+        {
+            let types = self.e.module.types();
+            let is_narrow = |v: Value| -> bool {
+                let mut stack = vec![v];
+                let mut seen: BTreeSet<crate::air::ir::InstId> = BTreeSet::new();
+                let mut steps = 0usize;
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > 64 {
+                        return false;
+                    }
+                    match cur {
+                        Value::Const(c) => match self.e.module.consts().get(c).map(|k| &k.value) {
+                            Some(Const::Int(u)) => {
+                                let s = *u as i64;
+                                if !(MIN_S32..=MAX_S32).contains(&s) {
+                                    return false;
+                                }
+                            }
+                            Some(Const::Null) | Some(Const::Undef) | Some(Const::Poison) => {}
+                            _ => return false,
+                        },
+                        Value::Arg(_) => {
+                            let w = self
+                                .e
+                                .module
+                                .value_ty(self.e.func, cur)
+                                .and_then(|t| types.get(t));
+                            if !matches!(w, Some(Type::Int(1..=32))) {
+                                return false;
+                            }
+                        }
+                        Value::Inst(id) => {
+                            if !seen.insert(id) {
+                                continue;
+                            }
+                            let Some(inst) = body.insts.get(id) else {
+                                return false;
+                            };
+                            if matches!(types.get(inst.ty), Some(Type::Int(1..=32))) {
+                                continue;
+                            }
+                            match &inst.kind {
+                                InstKind::Cast {
+                                    op: crate::air::ir::CastOp::ZExt | crate::air::ir::CastOp::SExt,
+                                    v: inner,
+                                } if matches!(
+                                    self.e
+                                        .module
+                                        .value_ty(self.e.func, *inner)
+                                        .and_then(|t| types.get(t)),
+                                    Some(Type::Int(1..=32))
+                                ) => {}
+                                InstKind::Phi { incoming, .. } => {
+                                    for &(val, _) in incoming {
+                                        stack.push(val);
+                                    }
+                                }
+                                InstKind::Select { t, f, .. } => {
+                                    stack.push(*t);
+                                    stack.push(*f);
+                                }
+                                InstKind::BinOp { op, a, b, .. }
+                                    if matches!(
+                                        op,
+                                        crate::air::ir::BinOp::Add
+                                            | crate::air::ir::BinOp::Sub
+                                            | crate::air::ir::BinOp::Mul
+                                            | crate::air::ir::BinOp::UDiv
+                                            | crate::air::ir::BinOp::SDiv
+                                            | crate::air::ir::BinOp::URem
+                                            | crate::air::ir::BinOp::SRem
+                                            | crate::air::ir::BinOp::And
+                                            | crate::air::ir::BinOp::Or
+                                            | crate::air::ir::BinOp::Xor
+                                            | crate::air::ir::BinOp::Shl
+                                            | crate::air::ir::BinOp::LShr
+                                            | crate::air::ir::BinOp::AShr
+                                    ) =>
+                                {
+                                    stack.push(*a);
+                                    stack.push(*b);
+                                }
+                                _ => return false,
+                            }
+                        }
+                    }
+                }
+                true
+            };
+            for (_, inst) in body.insts.iter() {
+                m.tick(1)?;
+                let InstKind::Gep { base, indices, .. } = &inst.kind else {
+                    continue;
+                };
+                if indices.iter().all(|&ix| is_narrow(ix)) {
+                    continue;
+                }
+                let Some(vid) = self.prov.values.id(*base) else {
+                    continue;
+                };
+                let Ok(idx) = self.prov.facts.binary_search_by_key(&vid, |(id, _)| *id) else {
+                    continue;
+                };
+                let Some((_, f)) = self.prov.facts.get(idx) else {
+                    continue;
+                };
+                for &r in self.prov.sets.get(f.roots) {
+                    if let Root::Param(p) = r {
+                        if param_slots.contains_key(&p) && !blocked.contains(&p) {
+                            promote.insert(p);
+                        }
+                    }
+                }
+            }
+        }
+        for p in promote {
+            grow(&mut out, 1, m)?;
+            out.push([Root::Param(p), Root::Dynamic]);
+        }
+        Ok(out)
+    }
+
     fn escaping_roots(&self, m: &mut Meter) -> Result<Vec<[Root; 2]>, Error> {
         let mut out = Vec::new();
         if !self.addressed || crate::lower::access::identity(self.p) {
@@ -2104,12 +2361,16 @@ impl Planner<'_> {
         // Each distinct set is joined once, so the union-find reads the roots of the interned
         // sets, not of every pointer.
         let escaping = self.escaping_roots(m)?;
-        let wide_roots = if dynamic || !escaping.is_empty() {
+        let wide_buf = self.wide_buffer_roots(m)?;
+        let wide_roots = if dynamic || !escaping.is_empty() || !wide_buf.is_empty() {
             let mut charged = 0;
             let distinct = self.distinct_buffer_root_sets(&mut charged, m);
             let wide = distinct.and_then(|distinct| {
                 let sets = distinct.iter().map(|id| self.prov.sets.get(*id));
-                let joined = escaping.iter().map(|pair| pair.as_slice());
+                let joined = escaping
+                    .iter()
+                    .chain(wide_buf.iter())
+                    .map(|pair| pair.as_slice());
                 super::roots::wide_roots(sets.chain(joined), m)
             });
             m.release(charged);

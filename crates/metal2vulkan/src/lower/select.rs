@@ -1824,17 +1824,13 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
         RuntimeFact::StorageTextureFormat { .. }
             | RuntimeFact::SamplerCoordinates { .. }
             | RuntimeFact::SamplerReduction { .. }
-            | RuntimeFact::ImageViewShape { .. }
             | RuntimeFact::TexelBufferRange { .. }
             | RuntimeFact::HeapNumericType { .. }
             | RuntimeFact::StorageTextureNumericType { .. }
             | RuntimeFact::BicubicTexels { .. }
-            | RuntimeFact::SparseTexture { .. }
+            | RuntimeFact::SparseTexture { tile_map: true, .. }
             | RuntimeFact::SrgbTexture { .. }
             | RuntimeFact::OpenClLineTexture { .. }
-            | RuntimeFact::SparseTextureWrites { .. }
-            | RuntimeFact::TextureSwizzle { .. }
-            | RuntimeFact::ConstantLanes { .. }
             | RuntimeFact::ConstexprSampled { .. }
             | RuntimeFact::CubicSampler { .. }
             | RuntimeFact::CubicArgumentSampler { .. }
@@ -1898,9 +1894,13 @@ pub(crate) const BICUBIC_LINE_FORM: &str = "a bicubic filter of a 1D texture";
 /// program reaches it, which [`identity_admits`]'s refusal names (diagnostics only); `None` where
 /// it holds none.
 fn identity_refusal(plan: &Plan) -> Option<String> {
-    if !matches!(plan.stage, Stage::Kernel | Stage::Vertex | Stage::Fragment) {
+    if !matches!(
+        plan.stage,
+        Stage::Kernel | Stage::Vertex | Stage::Fragment | Stage::Object | Stage::Mesh
+    ) {
         return Some(
-            "a function of a stage other than a kernel, vertex or fragment function".to_owned(),
+            "a function of a stage other than a kernel, vertex, fragment, object or mesh function"
+                .to_owned(),
         );
     }
     // A kernel on a device that binds its buffer arguments reaches each storage view at its
@@ -2020,8 +2020,8 @@ fn identity_refusal(plan: &Plan) -> Option<String> {
             BICUBIC_LINE_FORM,
         ),
         (
-            (sampled.slots.values()).any(|r| r.min_level || r.emulated),
-            "a sampler argument whose minimum level or emulated filter the function specializes",
+            (sampled.slots.values()).any(|r| r.emulated),
+            "a sampler argument whose emulated filter the function specializes",
         ),
     ];
     if let Some((_, form)) = refused.iter().find(|(refused, _)| *refused) {
