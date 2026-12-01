@@ -342,6 +342,9 @@ mod serde_round_trips {
             absent_varyings: BTreeSet::from([VaryingKey::user(b"generated(5colorDv4_f)")]),
             folded_groups: true,
             partial_threadgroups: true,
+            rt_curves: true,
+            rt_motion: true,
+            rt_ift: true,
             extended_range: BTreeMap::from([(
                 slot(Stage::Fragment, SlotClass::Texture, 2),
                 crate::metal::format::ExtendedRange::Bgr10 { srgb: false },

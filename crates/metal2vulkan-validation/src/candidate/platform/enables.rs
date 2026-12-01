@@ -168,6 +168,32 @@ unsafe impl vk::TaggedStructure for DepthClampControlFeatures {
 // SAFETY: the registry lists `VkPhysicalDeviceFeatures2` and `VkDeviceCreateInfo` in the
 // structure's `structextends`.
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for DepthClampControlFeatures {}
+
+/// `VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX` (sType 1000648000).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct MultiLevelAccelerationStructureAmdxFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    multi_level_acceleration_structure: vk::Bool32,
+}
+
+impl Default for MultiLevelAccelerationStructureAmdxFeatures {
+    fn default() -> Self {
+        MultiLevelAccelerationStructureAmdxFeatures {
+            s_type: <Self as vk::TaggedStructure>::STRUCTURE_TYPE,
+            p_next: std::ptr::null_mut(),
+            multi_level_acceleration_structure: vk::FALSE,
+        }
+    }
+}
+
+unsafe impl vk::TaggedStructure for MultiLevelAccelerationStructureAmdxFeatures {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_648_000);
+}
+
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for MultiLevelAccelerationStructureAmdxFeatures {}
+unsafe impl vk::ExtendsDeviceCreateInfo for MultiLevelAccelerationStructureAmdxFeatures {}
 // SAFETY: as above.
 unsafe impl vk::ExtendsDeviceCreateInfo for DepthClampControlFeatures {}
 
@@ -227,6 +253,8 @@ pub(super) enum Structure {
     RayQuery,
     /// `VkPhysicalDeviceAccelerationStructureFeaturesKHR`.
     Acceleration,
+    /// `VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX`.
+    MultiLevelAmdx,
     /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`.
     ExtendedDynamicState,
     /// `VkPhysicalDeviceExtendedDynamicState2FeaturesEXT`.
@@ -246,7 +274,7 @@ pub(super) enum Structure {
 
 impl Structure {
     /// Every extension structure, in chain order.
-    const EXTENSIONS: [Structure; 45] = [
+    const EXTENSIONS: [Structure; 46] = [
         Structure::SubgroupSizeControl,
         Structure::Demote,
         Structure::Terminate,
@@ -284,6 +312,7 @@ impl Structure {
         Structure::AstcHdr,
         Structure::RayQuery,
         Structure::Acceleration,
+        Structure::MultiLevelAmdx,
         Structure::ExtendedDynamicState,
         Structure::ExtendedDynamicState2,
         Structure::ExtendedDynamicState3,
@@ -347,6 +376,7 @@ impl Structure {
             Structure::AstcHdr => &[c"VK_EXT_texture_compression_astc_hdr"],
             Structure::RayQuery => &[c"VK_KHR_ray_query"],
             Structure::Acceleration => &[c"VK_KHR_acceleration_structure"],
+            Structure::MultiLevelAmdx => &[c"VK_AMDX_multi_level_acceleration_structure"],
             Structure::ExtendedDynamicState => &[c"VK_EXT_extended_dynamic_state"],
             Structure::ExtendedDynamicState2 => &[c"VK_EXT_extended_dynamic_state2"],
             Structure::ExtendedDynamicState3 => &[c"VK_EXT_extended_dynamic_state3"],
@@ -374,6 +404,10 @@ impl Structure {
                 c"VK_KHR_deferred_host_operations",
             ],
             Structure::Acceleration => &[c"VK_KHR_deferred_host_operations"],
+            Structure::MultiLevelAmdx => &[
+                c"VK_KHR_acceleration_structure",
+                c"VK_KHR_deferred_host_operations",
+            ],
             Structure::QuadControl => &[c"VK_KHR_shader_maximal_reconvergence"],
             _ => &[],
         }
@@ -564,6 +598,7 @@ pub(super) struct FeatureChain {
     pub(super) astc_hdr: vk::PhysicalDeviceTextureCompressionASTCHDRFeatures<'static>,
     pub(super) ray_query: vk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
     pub(super) acceleration_structure: vk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
+    pub(super) multi_level_amdx: MultiLevelAccelerationStructureAmdxFeatures,
     pub(super) extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
     pub(super) extended_dynamic_state2: vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>,
     pub(super) extended_dynamic_state3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
@@ -619,6 +654,7 @@ macro_rules! link_extensions {
             AstcHdr => astc_hdr,
             RayQuery => ray_query,
             Acceleration => acceleration_structure,
+            MultiLevelAmdx => multi_level_amdx,
             ExtendedDynamicState => extended_dynamic_state,
             ExtendedDynamicState2 => extended_dynamic_state2,
             ExtendedDynamicState3 => extended_dynamic_state3,
@@ -686,6 +722,7 @@ impl FeatureChain {
             astc_hdr,
             ray_query,
             acceleration_structure,
+            multi_level_amdx,
             extended_dynamic_state,
             extended_dynamic_state2,
             extended_dynamic_state3,
@@ -1117,6 +1154,8 @@ members! {
         registry = "textureCompressionASTC_HDR";
     RayQuery.ray_query.ray_query => Some(F::RayQuery);
     Acceleration.acceleration_structure.acceleration_structure => Some(F::AccelerationStructure);
+    MultiLevelAmdx.multi_level_amdx.multi_level_acceleration_structure =>
+        Some(F::MultiLevelAccelerationStructureAmdx);
     ExtendedDynamicState.extended_dynamic_state.extended_dynamic_state =>
         Some(F::ExtendedDynamicState);
     ExtendedDynamicState2.extended_dynamic_state2.extended_dynamic_state2 =>
@@ -1261,6 +1300,10 @@ const EXTENSIONS: &[ExtensionName] = {
         e(
             c"VK_KHR_acceleration_structure",
             Some(X::KhrAccelerationStructure),
+        ),
+        e(
+            c"VK_AMDX_multi_level_acceleration_structure",
+            Some(X::AmdxMultiLevelAccelerationStructure),
         ),
         e(
             c"VK_KHR_deferred_host_operations",

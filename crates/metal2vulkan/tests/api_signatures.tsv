@@ -538,6 +538,7 @@ enum	metal2vulkan-air::intrinsics::SimdMatrix	#[derive(Clone, Copy, Debug, Parti
 enum	metal2vulkan-air::intrinsics::Sync	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum Sync
 enum	metal2vulkan-air::intrinsics::Template	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Template
 enum	metal2vulkan-air::intrinsics::Tensor	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum Tensor
+enum	metal2vulkan-air::intrinsics::TensorElem	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum TensorElem
 enum	metal2vulkan-air::intrinsics::TexOp	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum TexOp
 enum	metal2vulkan-air::intrinsics::TexRole	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum TexRole
 enum	metal2vulkan-air::intrinsics::ThreadScope	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum ThreadScope
@@ -2489,6 +2490,9 @@ field	metal2vulkan::pipeline::LoweringInputs.rotated_blends	pub rotated_blends: 
 field	metal2vulkan::pipeline::LoweringInputs.rotated_colors	pub rotated_colors: BTreeSet<u32>
 field	metal2vulkan::pipeline::LoweringInputs.rotated_factors	pub rotated_factors: BTreeMap<u32, [FactorLane; 4]>
 field	metal2vulkan::pipeline::LoweringInputs.rotated_weights	pub rotated_weights: bool
+field	metal2vulkan::pipeline::LoweringInputs.rt_curves	pub rt_curves: bool
+field	metal2vulkan::pipeline::LoweringInputs.rt_ift	pub rt_ift: bool
+field	metal2vulkan::pipeline::LoweringInputs.rt_motion	pub rt_motion: bool
 field	metal2vulkan::pipeline::LoweringInputs.sample_mask	pub sample_mask: Option<[u32; 4]>
 field	metal2vulkan::pipeline::LoweringInputs.signed_color_attachments	pub signed_color_attachments: BTreeSet<u32>
 field	metal2vulkan::pipeline::LoweringInputs.srgb_storage	pub srgb_storage: BTreeSet<SlotRef>
@@ -5577,6 +5581,7 @@ method	metal2vulkan-air::bitcode::EnumAttrs::is_empty	pub fn is_empty(&self) -> 
 method	metal2vulkan-air::bitcode::EnumAttrs::kinds	pub fn kinds(self) -> impl Iterator<Item = u32>
 method	metal2vulkan-air::bitcode::EnumAttrs::remove	pub fn remove(&mut self, kind: u32)
 method	metal2vulkan-air::bitcode::EnumAttrs::union	pub fn union(self, other: EnumAttrs) -> EnumAttrs
+method	metal2vulkan-air::bitcode::PointeeTable::build	pub fn build(t: &ModuleTables, m: &mut Meter) -> Result<PointeeTable, Error>
 method	metal2vulkan-air::bitcode::PointeeTable::is_empty	pub fn is_empty(&self) -> bool
 method	metal2vulkan-air::bitcode::PointeeTable::param	pub fn param(&self, func: FuncId, index: usize) -> Option<TypeId>
 method	metal2vulkan-air::bitcode::PointeeTable::params	pub fn params(&self, func: FuncId) -> Option<&[Option<TypeId>]>
@@ -6315,6 +6320,7 @@ method	metal2vulkan::device::DeviceProfile::addressed_needs	pub fn addressed_nee
 method	metal2vulkan::device::DeviceProfile::binds_kernel_buffers	pub fn binds_kernel_buffers(&self) -> bool
 method	metal2vulkan::device::DeviceProfile::buffer_base_alignment	pub fn buffer_base_alignment(&self) -> u64
 method	metal2vulkan::device::DeviceProfile::check	pub fn check(&self, req: &Requirements) -> Result<(), Capability>
+method	metal2vulkan::device::DeviceProfile::compile_decoded_standalone	pub fn compile_decoded_standalone(&self, decoded: &crate::air::Decoded, entry: &str, budget: &Budget) -> Result<(StandaloneModule, BTreeMap<Vec<u8>, (u32, u32)>), Error>
 method	metal2vulkan::device::DeviceProfile::compile_entry	pub fn compile_entry(&self, d: &EntryDescriptor<'_>, inputs: &LoweringInputs, budget: &Budget) -> (Result<CompiledFunction, Error>, CompileReport)
 method	metal2vulkan::device::DeviceProfile::descriptors	pub fn descriptors(&self) -> &DescriptorCaps
 method	metal2vulkan::device::DeviceProfile::device_drops_texel_writes	pub fn device_drops_texel_writes(&self, texel_buffer: bool) -> bool
@@ -8082,8 +8088,24 @@ variant	metal2vulkan-air::intrinsics::Template::Air	Air(AirIntrinsic)
 variant	metal2vulkan-air::intrinsics::Template::Llvm	Llvm(LlvmIntrinsic)
 variant	metal2vulkan-air::intrinsics::Tensor::DescriptorSize	DescriptorSize
 variant	metal2vulkan-air::intrinsics::Tensor::Extent	Extent { trailing: bool }
+variant	metal2vulkan-air::intrinsics::Tensor::GlobalDataPtr	GlobalDataPtr { signed: bool, wide_index: bool, space: AddrSpace }
+variant	metal2vulkan-air::intrinsics::Tensor::GlobalExtent	GlobalExtent { wide_index: bool, trailing: bool, two_arg: bool }
+variant	metal2vulkan-air::intrinsics::Tensor::GlobalRead	GlobalRead { elem: TensorElem }
+variant	metal2vulkan-air::intrinsics::Tensor::GlobalStride	GlobalStride { wide_index: bool, trailing: bool, two_arg: bool }
+variant	metal2vulkan-air::intrinsics::Tensor::GlobalWrite	GlobalWrite { elem: TensorElem }
 variant	metal2vulkan-air::intrinsics::Tensor::InitStrided	InitStrided { data: AddrSpace, trailing: bool }
 variant	metal2vulkan-air::intrinsics::Tensor::Slice	Slice
+variant	metal2vulkan-air::intrinsics::TensorElem::BF16	BF16
+variant	metal2vulkan-air::intrinsics::TensorElem::F16	F16
+variant	metal2vulkan-air::intrinsics::TensorElem::F32	F32
+variant	metal2vulkan-air::intrinsics::TensorElem::I16	I16
+variant	metal2vulkan-air::intrinsics::TensorElem::I32	I32
+variant	metal2vulkan-air::intrinsics::TensorElem::I4	I4
+variant	metal2vulkan-air::intrinsics::TensorElem::I8	I8
+variant	metal2vulkan-air::intrinsics::TensorElem::U16	U16
+variant	metal2vulkan-air::intrinsics::TensorElem::U32	U32
+variant	metal2vulkan-air::intrinsics::TensorElem::U4	U4
+variant	metal2vulkan-air::intrinsics::TensorElem::U8	U8
 variant	metal2vulkan-air::intrinsics::TexOp::Atomic	Atomic(AtomicOp)
 variant	metal2vulkan-air::intrinsics::TexOp::BlockRead	BlockRead
 variant	metal2vulkan-air::intrinsics::TexOp::CalculateLod	CalculateLod { clamped: bool }
@@ -8929,6 +8951,7 @@ variant	metal2vulkan::device::SimdClass::LaneArithmetic	LaneArithmetic
 variant	metal2vulkan::device::SimdClass::Matrix	Matrix
 variant	metal2vulkan::device::SimdClass::None	None
 variant	metal2vulkan::device::SimdClass::Quad	Quad
+variant	metal2vulkan::device::SpirvExtension::AmdxMultiLevelAccelerationStructure	AmdxMultiLevelAccelerationStructure
 variant	metal2vulkan::device::SpirvExtension::ExtDemoteToHelperInvocation	ExtDemoteToHelperInvocation
 variant	metal2vulkan::device::SpirvExtension::ExtDescriptorIndexing	ExtDescriptorIndexing
 variant	metal2vulkan::device::SpirvExtension::ExtFloat8	ExtFloat8
@@ -8971,6 +8994,7 @@ variant	metal2vulkan::device::Tier::Emulated	Emulated
 variant	metal2vulkan::device::Tier::Linear	Linear
 variant	metal2vulkan::device::Tier::NoSubgroup	NoSubgroup
 variant	metal2vulkan::device::Tier::PartialFragment	PartialFragment
+variant	metal2vulkan::device::VkExtension::AmdxMultiLevelAccelerationStructure	AmdxMultiLevelAccelerationStructure
 variant	metal2vulkan::device::VkExtension::Ext4444Formats	Ext4444Formats
 variant	metal2vulkan::device::VkExtension::ExtAttachmentFeedbackLoopLayout	ExtAttachmentFeedbackLoopLayout
 variant	metal2vulkan::device::VkExtension::ExtBorderColorSwizzle	ExtBorderColorSwizzle
@@ -9086,6 +9110,7 @@ variant	metal2vulkan::device::VkFeature::Maintenance8	Maintenance8
 variant	metal2vulkan::device::VkFeature::MeshShader	MeshShader
 variant	metal2vulkan::device::VkFeature::MultiDraw	MultiDraw
 variant	metal2vulkan::device::VkFeature::MultiDrawIndirect	MultiDrawIndirect
+variant	metal2vulkan::device::VkFeature::MultiLevelAccelerationStructureAmdx	MultiLevelAccelerationStructureAmdx
 variant	metal2vulkan::device::VkFeature::MultiViewport	MultiViewport
 variant	metal2vulkan::device::VkFeature::MultisampleArrayImage	MultisampleArrayImage
 variant	metal2vulkan::device::VkFeature::Multiview	Multiview
@@ -9937,6 +9962,7 @@ variant	metal2vulkan::pipeline::PushField::PrivateArenaAddress	PrivateArenaAddre
 variant	metal2vulkan::pipeline::PushField::RenderTargetArrayLength	RenderTargetArrayLength
 variant	metal2vulkan::pipeline::PushField::ReplayRegionAddress	ReplayRegionAddress
 variant	metal2vulkan::pipeline::PushField::RootTableAddress	RootTableAddress
+variant	metal2vulkan::pipeline::PushField::RtSidecarAddress	RtSidecarAddress(SlotRef)
 variant	metal2vulkan::pipeline::PushField::SlotBindOffset	SlotBindOffset(SlotRef)
 variant	metal2vulkan::pipeline::PushField::SlotBounds	SlotBounds(SlotRef)
 variant	metal2vulkan::pipeline::PushField::SlotGuestBase	SlotGuestBase(SlotRef)

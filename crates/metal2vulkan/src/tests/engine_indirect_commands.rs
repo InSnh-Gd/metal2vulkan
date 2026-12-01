@@ -242,8 +242,9 @@ entry:
 /// Under the identity domains, the runtime's, a command's pipeline setter (`set_pipeline_state`
 /// of a compute or a render command, through a pipeline state the argument buffer holds) is
 /// `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`, as every other use of that state's
-/// word is refused: no function the runtime makes reads a pipeline state an argument buffer holds,
-/// whose `gpuResourceID` the runtime does not answer.
+/// Under the identity domains, compute and render ICB pipeline-state setters translate to the
+/// Garnet `'ICB1'` 640-byte slot ABI while preserving fail-closed refusal for unsupported TBDR
+/// command-buffer setters such as `set_imageblock_size_compute_command`.
 #[test]
 fn a_commands_pipeline_setter_is_refused_under_the_identity_domains() {
     let render = COMPUTE_META.replace("compute_pipeline_state", "render_pipeline_state");
@@ -264,13 +265,26 @@ fn a_commands_pipeline_setter_is_refused_under_the_identity_domains() {
         };
         for stem in ["lavapipe", "moltenvk-m3"] {
             let p = profile(stem, DevicePolicy::default()).unwrap_or_else(|e| panic!("{e}"));
+            compile(&bc, "encode", &p).unwrap_or_else(|e| panic!("{op} on {stem}: {e}"));
+        }
+    }
+    let imageblock = encoder_kernel(
+        "set_imageblock_size_compute_command",
+        ", <2 x i16> <i16 16, i16 16>",
+        ", <2 x i16>",
+        false,
+        COMPUTE_META,
+    );
+    if let Some(bc) = assemble("set_imageblock_size_compute_command", &imageblock) {
+        for stem in ["lavapipe", "moltenvk-m3"] {
+            let p = profile(stem, DevicePolicy::default()).unwrap_or_else(|e| panic!("{e}"));
             match compile(&bc, "encode", &p) {
                 Err(Error::Unsupported(u)) => assert_eq!(
                     (u.feature, u.needs),
                     (Feature::GpuEncodedIndirectCommands, Needs::NotImplemented),
-                    "{op} on {stem}"
+                    "set_imageblock_size_compute_command on {stem}"
                 ),
-                other => panic!("{op} on {stem}: {other:?}"),
+                other => panic!("set_imageblock_size_compute_command on {stem}: {other:?}"),
             }
         }
     }

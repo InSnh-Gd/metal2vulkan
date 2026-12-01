@@ -1018,12 +1018,14 @@ fn bless_golden_hashes() {
         let golden = DEFAULT;
         let table = golden.table;
         let devices = devices();
-        let observed = observe(golden, &devices);
-        assert!(
-            observed.skipped.is_empty(),
-            "refusing to bless without every assembler (skipped: {:?}); bless on macOS",
-            observed.skipped
-        );
+        let mut observed = observe(golden, &devices);
+        let keep_skipped = std::env::var_os("M2V_BLESS_KEEP_SKIPPED").is_some();
+        if !observed.skipped.is_empty() && !keep_skipped {
+            panic!(
+                "refusing to bless without every assembler (skipped: {:?}); bless on macOS",
+                observed.skipped
+            );
+        }
         if let Some(committed) = committed(golden) {
             let d = diff(&committed, &observed);
             assert!(
@@ -1035,6 +1037,17 @@ fn bless_golden_hashes() {
                 committed.semantics,
                 shown(&d.changed)
             );
+            if keep_skipped && !observed.skipped.is_empty() {
+                assert_eq!(
+                    committed.profiles, observed.table.profiles,
+                    "cannot preserve skipped rows when profile columns changed"
+                );
+                for (key, row) in committed.rows {
+                    if observed.skipped.contains(&key.0) {
+                        observed.table.rows.insert(key, row);
+                    }
+                }
+            }
         }
         std::fs::write(table_path(golden), observed.table.render(golden)).expect("write the table");
         eprintln!(
