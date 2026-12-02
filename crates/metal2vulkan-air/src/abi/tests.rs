@@ -3163,6 +3163,85 @@ fn opengl_glsl_air_metadata_decodes() {
     }
 }
 
+/// `libGLDPlugin` links Apple's `GLDBuiltins.metal` helper modules into OpenGL GLSL AIR (leaving
+/// multiple `!air.version` / `!air.language_version` nodes and appended compile options) and emits
+/// `air.center` alongside `air.flat` on `flat in` fragment inputs. All decode cleanly for OpenGL
+/// modules while pure Metal modules retain strict single-TU and interpolation checks.
+#[test]
+fn opengl_glsl_multi_tu_metadata_and_center_flat_decode() {
+    let build_frag = |opengl: bool| {
+        let mut b = ModuleBuilder::new();
+        let f32t = b.float();
+        let f4 = b.vector(f32t, 4);
+        let rt_ty = b.struct_ty(&[f4]);
+        let fs = entry_fn(&mut b, "__main", rt_ty, &[f4]);
+        let out = node(&mut b, &[S("air.render_target"), I(0), I(0)]);
+        let outs = node(&mut b, &[N(out)]);
+        let inp = node(
+            &mut b,
+            &[
+                I(0),
+                S("air.fragment_input"),
+                S("user(slot8)"),
+                S("air.center"),
+                S("air.flat"),
+                S("air.arg_type_name"),
+                S("float4"),
+            ],
+        );
+        let ins = node(&mut b, &[N(inp)]);
+        let e = node(&mut b, &[F(fs), N(outs), N(ins)]);
+        b.named_md("air.fragment", &[e]);
+        let v1 = node(&mut b, &[I(2), I(3), I(0)]);
+        let v2 = node(&mut b, &[I(2), I(8), I(0)]);
+        let l1 = node(
+            &mut b,
+            &[S(if opengl { "OpenGL GLSL" } else { "Metal" }), I(1), I(0), I(0)],
+        );
+        let l2 = node(&mut b, &[S("Metal"), I(4), I(0), I(0)]);
+        let o1 = node(&mut b, &[S("air.compile.framebuffer_fetch_disable")]);
+        let o2 = node(&mut b, &[S("air.compile.framebuffer_fetch_enable")]);
+        if opengl {
+            b.named_md("air.version", &[v1, v2]);
+            b.named_md("air.language_version", &[l1, l2]);
+            b.named_md("air.compile_options", &[o1, o2]);
+            b.named_md("gld.plugin_info", &[]);
+        } else {
+            b.named_md("air.version", &[v1]);
+            b.named_md("air.language_version", &[l1]);
+            b.named_md("air.compile_options", &[o1]);
+        }
+        let m = b.finish().unwrap();
+        decode(&m, &PointeeTable::default(), &mut meter())
+    };
+
+    let abi = build_frag(true).expect("OpenGL multi-TU + air.center/air.flat must decode");
+    assert_eq!(
+        abi.air_version,
+        Some(Version {
+            major: 2,
+            minor: 3,
+            patch: 0
+        })
+    );
+    assert_eq!(
+        abi.language,
+        Some(LanguageVersion(Version {
+            major: 1,
+            minor: 0,
+            patch: 0
+        }))
+    );
+    assert_eq!(abi.compile.framebuffer_fetch, Some(false));
+    let ParamRole::FragmentInput(v) = &abi.entries[0].params[0].role else {
+        panic!("expected FragmentInput");
+    };
+    assert_eq!(v.interpolation, Interpolation::Flat);
+
+    // Pure Metal modules still refuse `air.center` + `air.flat` and multi-node version lists.
+    expect_abi(build_frag(false), AbiError::BadValue);
+}
+
 /// What `-gline-tables-only` and `-frecord-sources` add to a module (Xcode's
 /// `MTL_ENABLE_DEBUG_INFO`): the compile units, the two debug-info module flags and, in an unlinked
 /// `.air`, the command line, the working directory and the recorded sources. The module decodes to

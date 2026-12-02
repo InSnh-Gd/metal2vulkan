@@ -1472,6 +1472,7 @@ fn translate_render_core(
 ) -> Result<(), (i32, String)> {
     let (vfn, vcd) = vert_mod.select_and_decode(vname, budget)?;
     let mut caps = vcd.caps.clone();
+    let mut is_opengl = air_inspect::is_opengl_glsl_module(&vcd.decoded.module);
     let vsrc = build_render_stage_source(vfn, &vcd, vlinked_entries, device, budget)?;
     let mut desc = RenderPipelineDescriptor::new(vsrc);
     if let Some(vd) = vertex_desc {
@@ -1481,10 +1482,14 @@ fn translate_render_core(
     if let Some(fmod) = frag_mod {
         let (ffn, fcd) = fmod.select_and_decode(fname, budget)?;
         caps.merge(&fcd.caps);
+        is_opengl |= air_inspect::is_opengl_glsl_module(&fcd.decoded.module);
         let fsrc = build_render_stage_source(ffn, &fcd, flinked_entries, device, budget)?;
         desc.fragment = Some(fsrc);
     } else {
         desc.rasterization_enabled = false;
+    }
+    if is_opengl {
+        desc.private.open_gl_mode_enabled = true;
     }
 
     for idx in 0..options.color_format_count as usize {

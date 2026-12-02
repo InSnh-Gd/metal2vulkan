@@ -1208,6 +1208,63 @@ fn locations_follow_the_stage_io_contract() {
     }
 }
 
+/// Under OpenGL mode, a vertex output with more components of the same numeric class and source
+/// bit width (e.g. `float4` -> `float2`, as emitted by AppleMetalOpenGLRenderer's passthrough
+/// vertex shader) matches validly in Vulkan 1.4, while pure Metal mode refuses it and cross-class
+/// or missing-producer mismatches stay refused in both modes.
+#[test]
+fn opengl_mode_allows_wider_same_class_varying_while_metal_refuses() {
+    let p = profile("lavapipe");
+    let f4 = io_ty(IoNumeric::Float, 4);
+    let f2 = io_ty(IoNumeric::Float, 2);
+    let u1 = io_ty(IoNumeric::Uint, 1);
+    let vs = io_stage(
+        Stage::Vertex,
+        stage_io(
+            vec![],
+            vec![varying("slot8", f4, None), varying("slot9", f4, None)],
+        ),
+    );
+    let fs_narrow = io_stage(
+        Stage::Fragment,
+        stage_io(
+            vec![varying("slot8", f2, SMOOTH), varying("slot9", f4, SMOOTH)],
+            vec![color(0, 0, f4)],
+        ),
+    );
+    assert_eq!(
+        link(&[&vs, &fs_narrow], &render(), &p).unwrap_err(),
+        Error::Unsupported(Unsupported::not_representable(Feature::UnmatchedVarying))
+    );
+    let gl_linked = crate::pipeline::link::link_with_opengl(&[&vs, &fs_narrow], &render(), true, &p)
+        .expect("OpenGL mode links float4 -> float2 varying");
+    assert_eq!(gl_linked.table.locations[&key("slot8")], (0, 0));
+    assert_eq!(gl_linked.table.locations[&key("slot9")], (1, 0));
+    for a in [&vs, &fs_narrow] {
+        let words = crate::pipeline::relocate::relocate(a, &gl_linked).expect("relocate");
+        let opts = crate::spirv::testing::ValOptions::for_requirements(&a.requirements);
+        crate::spirv::testing::spirv_val_with(
+            &words,
+            crate::spirv::testing::TargetEnv::Vulkan1_2,
+            opts,
+        )
+        .unwrap_or_else(|e| panic!("spirv-val: {e}"));
+    }
+
+    // Cross-class (float4 -> uint1) and missing producer remain fail-closed even in OpenGL mode.
+    for bad in [
+        varying("slot8", u1, Some(Interpolation::Flat)),
+        varying("missing", f2, SMOOTH),
+    ] {
+        let fs_bad = io_stage(Stage::Fragment, stage_io(vec![bad], vec![color(0, 0, f4)]));
+        assert_eq!(
+            crate::pipeline::link::link_with_opengl(&[&vs, &fs_bad], &render(), true, &p)
+                .unwrap_err(),
+            Error::Unsupported(Unsupported::not_representable(Feature::UnmatchedVarying))
+        );
+    }
+}
+
 /// The raw viewport index is a varying of its own key, numbered with the vertex outputs and read
 /// flat; a fragment function reads it exactly behind a vertex function that writes the index
 /// (`ViewportIndex`). One compiled for the other kind of vertex function, which reads the builtin

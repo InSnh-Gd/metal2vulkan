@@ -322,6 +322,15 @@ pub fn link(
     inputs: &LinkInputs,
     p: &DeviceProfile,
 ) -> Result<Linked, Error> {
+    link_with_opengl(stages, inputs, false, p)
+}
+
+pub(crate) fn link_with_opengl(
+    stages: &[&FunctionArtifact],
+    inputs: &LinkInputs,
+    open_gl_mode: bool,
+    p: &DeviceProfile,
+) -> Result<Linked, Error> {
     let ifaces: Vec<&StageInterface> = stages.iter().map(|a| &a.interface).collect();
     check_stages(&ifaces, inputs)?;
     check_push_base(&ifaces)?;
@@ -403,7 +412,7 @@ pub fn link(
         None => None,
     };
     let specialization = specialize(&ifaces, &mut table)?;
-    table.locations = varyings::assign(stages, p)?;
+    table.locations = varyings::assign(stages, open_gl_mode, p)?;
     let mut interface = pipeline_interface(&ifaces);
     // The address form's control stage states its push fields as the vertex stage's.
     if let Some(placement) = control.and_then(|(plan, offset)| plan.placement(offset)) {

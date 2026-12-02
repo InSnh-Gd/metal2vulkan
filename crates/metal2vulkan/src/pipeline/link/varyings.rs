@@ -322,7 +322,11 @@ struct Varying<'a> {
 }
 
 /// The location and component of every key of `stages`' interfaces (see the module docs).
-pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locations, Error> {
+pub fn assign(
+    stages: &[&FunctionArtifact],
+    open_gl_mode: bool,
+    p: &DeviceProfile,
+) -> Result<Locations, Error> {
     let mut vertex: Option<&StageIo> = None;
     let mut fragment: Option<&StageIo> = None;
     let mut mesh: Option<&StageIo> = None;
@@ -396,7 +400,7 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
             }
         }
     }
-    let varyings = varyings(vertex, fragment)?;
+    let varyings = varyings(vertex, fragment, open_gl_mode)?;
     let dense: Vec<(u32, u32)> = (0..varyings.len()).map(|i| (i as u32, 0)).collect();
     let placed = match check_limits(&varyings, &dense, vertex.is_some(), p) {
         Ok(()) => dense,
@@ -428,6 +432,7 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
 fn varyings<'a>(
     vertex: Option<&'a StageIo>,
     fragment: Option<&'a StageIo>,
+    open_gl_mode: bool,
 ) -> Result<Vec<Varying<'a>>, Error> {
     let interpolation = |x: &crate::pipeline::stage_io::IoVariable| match &x.role {
         IoRole::Varying { interpolation, .. } => *interpolation,
@@ -464,8 +469,17 @@ fn varyings<'a>(
     let mut out = Vec::with_capacity(v.outputs.len());
     let mut matched = BTreeSet::new();
     for x in &v.outputs {
+        // Under OpenGL mode, AppleMetalOpenGLRenderer's passthrough vertex shader emits vec4 slots
+        // for narrower same-class fragment inputs (e.g. float4 -> float2), valid in Vulkan 1.4.
+        let type_matches = |read_ty: IoType| {
+            read_ty == x.ty
+                || (open_gl_mode
+                    && read_ty.numeric == x.ty.numeric
+                    && read_ty.source_bits == x.ty.source_bits
+                    && read_ty.components <= x.ty.components)
+        };
         let read = match reads.get(&x.key) {
-            Some((ty, interp)) if *ty == x.ty => {
+            Some((ty, interp)) if type_matches(*ty) => {
                 matched.insert(&x.key);
                 *interp
             }

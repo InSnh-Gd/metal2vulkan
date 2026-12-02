@@ -1770,3 +1770,179 @@ define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid)
     garnetx_free(base_spv, base_len);
     garnetx_free(meta_ptr, meta_len);
 }
+
+fn assemble_inline_ll(ll_src: &str) -> Vec<u8> {
+    let mut child = Command::new("llvm-as")
+        .args(["-o", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("llvm-as must be on PATH");
+    child.stdin.as_mut().unwrap().write_all(ll_src.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "llvm-as failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn opengl_glir_wider_varying_flat_center_multi_tu_and_inspect_reflection() {
+    let vs_ll = r##"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx"
+
+define { <4 x float>, <4 x float>, <4 x float> } @__main(i32 %vid, ptr addrspace(2) %ubo, ptr addrspace(1) %tbo) {
+entry:
+  %u = load <4 x float>, ptr addrspace(2) %ubo, align 16
+  %r0 = insertvalue { <4 x float>, <4 x float>, <4 x float> } undef, <4 x float> %u, 0
+  %r1 = insertvalue { <4 x float>, <4 x float>, <4 x float> } %r0, <4 x float> %u, 1
+  %r2 = insertvalue { <4 x float>, <4 x float>, <4 x float> } %r1, <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, 2
+  ret { <4 x float>, <4 x float>, <4 x float> } %r2
+}
+
+!air.vertex = !{!0}
+!air.version = !{!10}
+!air.language_version = !{!11}
+!air.compile_options = !{!12, !13, !14, !15}
+!gld.plugin_info = !{}
+
+!0 = !{ptr @__main, !1, !5}
+!1 = !{!2, !3, !4}
+!2 = !{!"air.vertex_output", !"user(slot8)", !"air.arg_type_name", !"float4", !"air.arg_name", !"user(slot8)"}
+!3 = !{!"air.vertex_output", !"user(slot9)", !"air.arg_type_name", !"float4", !"air.arg_name", !"user(slot9)"}
+!4 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"#air_position"}
+!5 = !{!6, !7, !8}
+!6 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint"}
+!7 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 80, !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"uchar", !"air.arg_name", !"vs_ubo_0"}
+!8 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture_buffer<int, read>", !"air.arg_name", !"vs_tex_0"}
+!10 = !{i32 2, i32 3, i32 0}
+!11 = !{!"OpenGL GLSL", i32 1, i32 0, i32 0}
+!12 = !{!"air.compile.fast_math_enable"}
+!13 = !{!"air.compile.denorms_disable"}
+!14 = !{!"air.compile.native_double_disable"}
+!15 = !{!"air.compile.framebuffer_fetch_disable"}
+"##;
+
+    let fs_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx"
+
+define { <4 x float> } @__main(<2 x float> %uv, <4 x float> %col, ptr addrspace(1) %tex, ptr addrspace(2) %smp, ptr addrspace(2) %ub) {
+entry:
+  %u0 = extractelement <2 x float> %uv, i32 0
+  %c0 = insertelement <4 x float> %col, float %u0, i32 0
+  %r = insertvalue { <4 x float> } undef, <4 x float> %c0, 0
+  ret { <4 x float> } %r
+}
+
+!air.fragment = !{!0}
+!air.version = !{!9, !10}
+!air.language_version = !{!11, !12}
+!air.compile_options = !{!13, !14, !15, !16, !17}
+!gld.plugin_info = !{}
+
+!0 = !{ptr @__main, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6, !7, !8}
+!4 = !{i32 0, !"air.fragment_input", !"user(slot8)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"user(slot8)"}
+!5 = !{i32 1, !"air.fragment_input", !"user(slot9)", !"air.center", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"user(slot9)"}
+!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d<float, sample>", !"air.arg_name", !"fs_tex_0"}
+!7 = !{i32 3, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"fs_smp_0"}
+!8 = !{i32 4, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"fs_uniform_buffer"}
+!9 = !{i32 2, i32 3, i32 0}
+!10 = !{i32 2, i32 8, i32 0}
+!11 = !{!"OpenGL GLSL", i32 1, i32 0, i32 0}
+!12 = !{!"Metal", i32 4, i32 0, i32 0}
+!13 = !{!"air.compile.fast_math_enable"}
+!14 = !{!"air.compile.denorms_disable"}
+!15 = !{!"air.compile.native_double_disable"}
+!16 = !{!"air.compile.framebuffer_fetch_disable"}
+!17 = !{!"air.compile.framebuffer_fetch_enable"}
+"#;
+
+    let vs_bc = assemble_inline_ll(vs_ll);
+    let fs_bc = assemble_inline_ll(fs_ll);
+
+    let prof = GarnetxV4DeviceProfile::default_radv();
+    let mut opts = GarnetxV4CompileOptions::default();
+    opts.raster_samples = 1;
+    opts.color_format_count = 1;
+    opts.color_formats[0] = 70; // RGBA8Unorm
+
+    let mut vspv = ptr::null_mut();
+    let mut vlen = 0usize;
+    let mut fspv = ptr::null_mut();
+    let mut flen = 0usize;
+    let mut meta = ptr::null_mut();
+    let mut mlen = 0usize;
+    let mut err = [0i8; 512];
+
+    let rc = garnetx_v4_translate_render(
+        vs_bc.as_ptr(),
+        vs_bc.len(),
+        b"__main".as_ptr(),
+        6,
+        fs_bc.as_ptr(),
+        fs_bc.len(),
+        b"__main".as_ptr(),
+        6,
+        &prof,
+        &opts,
+        &mut vspv,
+        &mut vlen,
+        &mut fspv,
+        &mut flen,
+        &mut meta,
+        &mut mlen,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert_eq!(rc, GARNETX_RC_OK, "OpenGL __main/__main render translate failed: {}", err_str(&err));
+    let vbytes = unsafe { slice::from_raw_parts(vspv, vlen) };
+    let fbytes = unsafe { slice::from_raw_parts(fspv, flen) };
+    run_spirv_val(vbytes);
+    run_spirv_val(fbytes);
+    garnetx_free(vspv, vlen);
+    garnetx_free(fspv, flen);
+    garnetx_free(meta, mlen);
+
+    // Inspect both stages and verify reflection argument metadata for AppleMetalOpenGLRenderer.
+    for (bc, want_names) in [
+        (&vs_bc, vec!["vs_ubo_0", "vs_tex_0"]),
+        (&fs_bc, vec!["fs_tex_0", "fs_smp_0", "fs_uniform_buffer"]),
+    ] {
+        let mut jp = ptr::null_mut();
+        let mut jl = 0usize;
+        err.fill(0);
+        let irc = garnetx_v4_inspect_air(
+            bc.as_ptr(),
+            bc.len(),
+            &mut jp,
+            &mut jl,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(irc, GARNETX_RC_OK, "inspect_air failed: {}", err_str(&err));
+        let jbytes = unsafe { slice::from_raw_parts(jp, jl) };
+        let val: serde_json::Value = serde_json::from_slice(jbytes).expect("valid inspect JSON");
+        let args = val["entries"][0]["arguments"].as_array().expect("arguments array");
+        let names: Vec<&str> = args.iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!(names, want_names);
+        if want_names.contains(&"vs_tex_0") {
+            assert_eq!(args[1]["texture_type"], "texture_buffer");
+            assert_eq!(args[1]["texture_data_type"], "int");
+            assert_eq!(args[1]["is_depth_texture"], false);
+        }
+        if want_names.contains(&"fs_tex_0") {
+            assert_eq!(args[0]["texture_type"], "2d");
+            assert_eq!(args[0]["texture_data_type"], "float");
+            assert_eq!(args[0]["is_depth_texture"], true);
+        }
+        garnetx_free(jp, jl);
+    }
+}

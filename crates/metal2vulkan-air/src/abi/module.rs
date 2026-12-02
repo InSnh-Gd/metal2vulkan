@@ -115,31 +115,75 @@ pub(super) fn decode(
         structs: Vec::new(),
         producer: None,
     };
+    let is_opengl = lists.iter().any(|&(k, _)| k == Named::GldPluginInfo)
+        || lists.iter().any(|&(k, ops)| {
+            k == Named::LanguageVersion
+                && ops.first().is_some_and(|&id| {
+                    Ops::node(m, id, Site::module())
+                        .and_then(|mut n| n.string(Some("air.language_version")))
+                        .is_ok_and(|lang| matches!(lang, b"OpenGL GLSL" | b"OpenGL ES GLSL"))
+                })
+        });
     let mut cx = Cx {
         m,
         meter,
         structs: Structs::default(),
         pointees,
         layouts,
+        is_opengl,
     };
     for &(kind, ops) in &lists {
         let site = Site::module();
         match kind {
-            Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
-            Named::LanguageVersion => {
-                let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
-                let lang = n.string(Some("air.language_version"))?;
-                if !matches!(lang, b"Metal" | b"OpenGL GLSL" | b"OpenGL ES GLSL") {
-                    return Err(site.err(AbiError::BadValue, Some("air.language_version")));
+            Named::Version => {
+                if is_opengl && !ops.is_empty() {
+                    // libGLDPlugin links Metal helper modules (GLDBuiltins, cl_math) into OpenGL AIR,
+                    // leaving one !air.version node per linked TU; validate all and keep the primary.
+                    let mut primary = None;
+                    for &id in ops {
+                        cx.meter.tick(1)?;
+                        let v = version(m, id, &site)?;
+                        if primary.is_none() {
+                            primary = Some(v);
+                        }
+                    }
+                    abi.air_version = primary;
+                } else {
+                    abi.air_version = Some(version(m, single(ops, &site)?, &site)?);
                 }
-                abi.language = Some(LanguageVersion(Version {
-                    major: n.u32(None)?,
-                    minor: n.u32(None)?,
-                    patch: n.u32(None)?,
-                }));
-                n.finish()?;
             }
-            Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
+            Named::LanguageVersion => {
+                let ids: &[MdId] = if is_opengl && !ops.is_empty() {
+                    ops
+                } else {
+                    std::slice::from_ref(ops.first().ok_or_else(|| site.err(AbiError::BadValue, None))?)
+                };
+                if !is_opengl && ops.len() != 1 {
+                    return Err(site.err(AbiError::BadValue, None));
+                }
+                let mut primary = None;
+                for &id in ids {
+                    cx.meter.tick(1)?;
+                    let mut n = Ops::node(m, id, site.clone())?;
+                    let lang = n.string(Some("air.language_version"))?;
+                    if !matches!(lang, b"Metal" | b"OpenGL GLSL" | b"OpenGL ES GLSL") {
+                        return Err(site.err(AbiError::BadValue, Some("air.language_version")));
+                    }
+                    let lv = LanguageVersion(Version {
+                        major: n.u32(None)?,
+                        minor: n.u32(None)?,
+                        patch: n.u32(None)?,
+                    });
+                    n.finish()?;
+                    if primary.is_none() {
+                        primary = Some(lv);
+                    }
+                }
+                abi.language = primary;
+            }
+            Named::CompileOptions => {
+                abi.compile = compile_options(m, ops, is_opengl, &site, cx.meter)?;
+            }
             Named::ModuleFlags => abi.limits = module_flags(m, ops, &site, cx.meter)?,
             Named::Ident => {
                 // Only the first producer is kept, so only it is allocated and charged.
@@ -333,6 +377,7 @@ fn version(m: &Module, id: MdId, site: &Site) -> Result<Version, Error> {
 fn compile_options(
     m: &Module,
     ops: &[MdId],
+    is_opengl: bool,
     site: &Site,
     meter: &mut Meter,
 ) -> Result<CompileOptions, Error> {
@@ -356,6 +401,11 @@ fn compile_options(
             _ => return Err(site.unknown(key, saw_str(option))),
         };
         if slot.is_some_and(|stated| stated != value) {
+            // Linked OpenGL builtin helper TUs (GLDBuiltins.metal) append their own compile
+            // options after the primary GLSL shader's; preserve the primary shader's setting.
+            if is_opengl {
+                continue;
+            }
             return Err(site.err(AbiError::BadValue, key));
         }
         *slot = Some(value);

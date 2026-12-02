@@ -50,7 +50,7 @@ use crate::pipeline::descriptor::{
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::graphics::GraphicsState;
 use crate::pipeline::link::tessellation::{note_evaluation_stage, synthesized_stages};
-use crate::pipeline::link::{link, LinkInputs, Linked, RenderLinkInputs};
+use crate::pipeline::link::{link, link_with_opengl, LinkInputs, Linked, RenderLinkInputs};
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::stage_io::{IoRole, StageBuiltin, StageInFetch};
 use crate::pipeline::sym::{Stage, VaryingKey};
@@ -839,7 +839,12 @@ impl Device {
         }
         let compiled: Vec<&CompiledFunction> = std::iter::once(&vertex).chain(&fragment).collect();
         let artifacts: Vec<&FunctionArtifact> = compiled.iter().map(|c| c.artifact()).collect();
-        let linked = link(&artifacts, &LinkInputs::render_variant(d, v), p)?;
+        let linked = link_with_opengl(
+            &artifacts,
+            &LinkInputs::render_variant(d, v),
+            d.private.open_gl_mode_enabled,
+            p,
+        )?;
         let mut stages = Vec::with_capacity(compiled.len());
         for (i, c) in compiled.iter().enumerate() {
             stages.push(stage_module(c, &linked, i)?);
