@@ -70,6 +70,7 @@ extern "C" {
 #define GARNETX_V4_OPT_RT_CURVES         (1u << 3)
 #define GARNETX_V4_OPT_RT_MOTION         (1u << 4)
 #define GARNETX_V4_OPT_RT_IFT            (1u << 5)
+#define GARNETX_V4_OPT_NO_FOLD_MATMUL2D  (1u << 6)
 
 /* RT pipeline profile bits (garnetx_v4_rt_pipeline_profile) */
 #define GARNETX_V4_RT_PROFILE_TRIANGLE_SINGLE    (1u << 0)
@@ -120,6 +121,15 @@ typedef struct GarnetxV4LinkedModule {
     const uint8_t *air;
     size_t air_len;
 } GarnetxV4LinkedModule;
+
+/* Opaque, immutable, thread-safe cached parsed/decoded AIR or .metallib module handle. */
+typedef struct GarnetxV4Module GarnetxV4Module;
+
+typedef struct GarnetxV4LinkedHandle {
+    const uint8_t *symbol;
+    size_t symbol_len;
+    const GarnetxV4Module *module;
+} GarnetxV4LinkedHandle;
 
 typedef struct GarnetxV4DeviceProfile {
     uint32_t struct_size;
@@ -318,6 +328,53 @@ int garnetx_v4_lower_rt_stage(
     const GarnetxV4DeviceProfile *profile,
     uint8_t **out_spv,
     size_t *out_spv_len,
+    char *err,
+    size_t err_len);
+
+/* Additive ABI v4 opaque cached module handle API (thread-safe across concurrent translates). */
+int garnetx_v4_module_create(
+    const uint8_t *air,
+    size_t air_len,
+    GarnetxV4Module **out_module,
+    char *err,
+    size_t err_len);
+
+void garnetx_v4_module_destroy(GarnetxV4Module *module);
+
+int garnetx_v4_translate_stage_modules(
+    const GarnetxV4Module *module,
+    const uint8_t *entry_name,
+    size_t entry_name_len,
+    const GarnetxV4LinkedHandle *linked,
+    size_t nlinked,
+    const GarnetxV4DeviceProfile *profile,
+    const GarnetxV4CompileOptions *opts,
+    uint8_t **out_spv,
+    size_t *out_spv_len,
+    uint8_t **out_meta,
+    size_t *out_meta_len,
+    char *err,
+    size_t err_len);
+
+int garnetx_v4_translate_render_modules(
+    const GarnetxV4Module *vert_module,
+    const uint8_t *vert_name,
+    size_t vert_name_len,
+    const GarnetxV4LinkedHandle *vert_linked,
+    size_t nvert_linked,
+    const GarnetxV4Module *frag_module,
+    const uint8_t *frag_name,
+    size_t frag_name_len,
+    const GarnetxV4LinkedHandle *frag_linked,
+    size_t nfrag_linked,
+    const GarnetxV4DeviceProfile *profile,
+    const GarnetxV4CompileOptions *opts,
+    uint8_t **out_vert_spv,
+    size_t *out_vert_spv_len,
+    uint8_t **out_frag_spv,
+    size_t *out_frag_spv_len,
+    uint8_t **out_meta,
+    size_t *out_meta_len,
     char *err,
     size_t err_len);
 

@@ -6087,6 +6087,7 @@ method	metal2vulkan-runtime::Library::bytes	pub fn bytes(&self) -> &[u8]
 method	metal2vulkan-runtime::Library::content_hash	pub fn content_hash(&self) -> &Hash256
 method	metal2vulkan-runtime::Library::dependencies	pub fn dependencies(&self) -> impl Iterator<Item = &str>
 method	metal2vulkan-runtime::Library::from_air	pub fn from_air(bytes: &[u8]) -> Result<Library, Error>
+method	metal2vulkan-runtime::Library::from_decoded	pub fn from_decoded(bytes: &[u8], hash: Hash256, decoded: Arc<crate::air::Decoded>) -> Result<Library, Error>
 method	metal2vulkan-runtime::Library::from_metallib	pub fn from_metallib(bytes: &[u8]) -> Result<Library, Error>
 method	metal2vulkan-runtime::Library::function	pub fn function(&self, name: &str) -> Result<Function, Error>
 method	metal2vulkan-runtime::Library::function_at	pub fn function_at(&self, index: u32) -> Result<Function, Error>
@@ -6421,6 +6422,7 @@ method	metal2vulkan::library::DynamicLibrary::library	pub fn library(&self) -> &
 method	metal2vulkan::library::DynamicLibrary::loaded	pub fn loaded(library: Library) -> Result<DynamicLibrary, Error>
 method	metal2vulkan::library::DynamicLibrary::new	pub fn new(library: Library, budget: &Budget) -> Result<DynamicLibrary, Error>
 method	metal2vulkan::library::Function::argument_buffer_layout	pub fn argument_buffer_layout(&self, index: u32, constants: &FunctionConstantValues, budget: &Budget) -> Result<ArgumentBufferLayout, ArgumentLayoutError>
+method	metal2vulkan::library::Function::bitcode_bytes	pub fn bitcode_bytes(&self) -> Result<&[u8], Error>
 method	metal2vulkan::library::Function::function_constants_dictionary	pub fn function_constants_dictionary(&self) -> Result<BTreeMap<String, ReflectedConstant>, Error>
 method	metal2vulkan::library::Function::index	pub fn index(&self) -> u32
 method	metal2vulkan::library::Function::info	pub fn info(&self) -> FunctionInfo<'_>
@@ -6428,6 +6430,7 @@ method	metal2vulkan::library::Function::library	pub fn library(&self) -> &Librar
 method	metal2vulkan::library::Function::properties	pub fn properties(&self, budget: &Budget) -> Result<FunctionProperties, Error>
 method	metal2vulkan::library::Function::reflection	pub fn reflection(&self, budget: &Budget) -> Result<Option<FunctionReflection>, Error>
 method	metal2vulkan::library::Function::specialized_properties	pub fn specialized_properties(&self, constants: &FunctionConstantValues, budget: &Budget) -> Result<FunctionProperties, Error>
+method	metal2vulkan::library::Function::with_predecoded	pub fn with_predecoded(mut self, decoded: Arc<crate::air::Decoded>) -> Function
 method	metal2vulkan::library::FunctionCompileKey::digest	pub const fn digest(&self) -> &Hash256
 method	metal2vulkan::library::FunctionCompileKey::new	pub const fn new(hash: Hash256) -> FunctionCompileKey
 method	metal2vulkan::library::FunctionConstantValue::new	pub fn new(ty: metal::DataType, bytes: impl Into<Box<[u8]>>) -> FunctionConstantValue
@@ -6440,6 +6443,7 @@ method	metal2vulkan::library::Library::bytes	pub fn bytes(&self) -> &[u8]
 method	metal2vulkan::library::Library::content_hash	pub fn content_hash(&self) -> &Hash256
 method	metal2vulkan::library::Library::dependencies	pub fn dependencies(&self) -> impl Iterator<Item = &str>
 method	metal2vulkan::library::Library::from_air	pub fn from_air(bytes: &[u8]) -> Result<Library, Error>
+method	metal2vulkan::library::Library::from_decoded	pub fn from_decoded(bytes: &[u8], hash: Hash256, decoded: Arc<crate::air::Decoded>) -> Result<Library, Error>
 method	metal2vulkan::library::Library::from_metallib	pub fn from_metallib(bytes: &[u8]) -> Result<Library, Error>
 method	metal2vulkan::library::Library::function	pub fn function(&self, name: &str) -> Result<Function, Error>
 method	metal2vulkan::library::Library::function_at	pub fn function_at(&self, index: u32) -> Result<Function, Error>
@@ -6518,6 +6522,8 @@ method	metal2vulkan::pipeline::DynamicLibraries::new	pub fn new() -> DynamicLibr
 method	metal2vulkan::pipeline::DynamicLibraries::with_loaded	pub fn with_loaded(mut self, install_name: impl Into<String>, library: DynamicLibrary) -> DynamicLibraries
 method	metal2vulkan::pipeline::DynamicLibraries::with_preloaded	pub fn with_preloaded(mut self, library: DynamicLibrary) -> DynamicLibraries
 method	metal2vulkan::pipeline::EntryDescriptor::new	pub fn new(bitcode: &'a [u8], entry: EntryRef<'a>) -> EntryDescriptor<'a>
+method	metal2vulkan::pipeline::EntryDescriptor::with_air_hash	pub fn with_air_hash(mut self, hash: crate::cache::Hash256) -> EntryDescriptor<'a>
+method	metal2vulkan::pipeline::EntryDescriptor::with_predecoded	pub fn with_predecoded(mut self, decoded: &'a crate::air::Decoded) -> EntryDescriptor<'a>
 method	metal2vulkan::pipeline::ExtendedRangeColor::new	pub fn new(form: metal::format::ExtendedRange, blended: bool) -> ExtendedRangeColor
 method	metal2vulkan::pipeline::ExtendedRangeColor::with_rounding	pub fn with_rounding(self, rounding: metal::TextureWriteRoundingMode) -> ExtendedRangeColor
 method	metal2vulkan::pipeline::FunctionDescriptor::needs_specialization	pub fn needs_specialization(&self, budget: &Budget, entries: &StageEntries) -> Result<bool, Error>
@@ -6557,6 +6563,8 @@ method	metal2vulkan::pipeline::LinkedFunctions::with_function	pub fn with_functi
 method	metal2vulkan::pipeline::LinkedFunctions::with_private_function	pub fn with_private_function(mut self, f: impl Into<LinkedFunction>) -> LinkedFunctions
 method	metal2vulkan::pipeline::LinkedList::resolves_references	pub fn resolves_references(self) -> bool
 method	metal2vulkan::pipeline::LinkedSource::new	pub fn new(name: &'a str, bitcode: &'a [u8], constants: &'a FunctionConstantValues) -> LinkedSource<'a>
+method	metal2vulkan::pipeline::LinkedSource::new_predecoded	pub fn new_predecoded(name: &'a str, bitcode: &'a [u8], air_hash: Hash256, decoded: &'a air::Decoded, constants: &'a FunctionConstantValues) -> LinkedSource<'a>
+method	metal2vulkan::pipeline::LinkedSource::with_predecoded	pub fn with_predecoded(mut self, decoded: &'a air::Decoded) -> LinkedSource<'a>
 method	metal2vulkan::pipeline::LinkedSource::with_specialized	pub fn with_specialized(mut self, specialized: bool) -> LinkedSource<'a>
 method	metal2vulkan::pipeline::LinkedSource::with_specialized_name	pub fn with_specialized_name(mut self, name: &'a str) -> LinkedSource<'a>
 method	metal2vulkan::pipeline::LoweringInputs::kernel_variant	pub fn kernel_variant(&self, variant: KernelVariant) -> LoweringInputs

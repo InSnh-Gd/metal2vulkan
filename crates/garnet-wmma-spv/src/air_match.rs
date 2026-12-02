@@ -87,6 +87,17 @@ pub fn match_air_bytes(bytes: &[u8], entry: Option<&str>) -> Result<MatchedKerne
     match_module(&tables.parts, entry)
 }
 
+/// Fast O(functions) check whether decoded AIR declares any `matmul2d` implementation symbol.
+/// Lets callers skip full `match_module` analysis in nanoseconds on non-matmul2d shaders.
+pub fn has_matmul2d_decl(parts: &ModuleParts) -> bool {
+    parts.funcs.iter().any(|(_, f)| {
+        parts
+            .symbols
+            .get(f.name)
+            .is_some_and(|s| s.starts_with(PREFIX))
+    })
+}
+
 /// Match a pure F1/F2 `matmul2d` kernel in decoded `ModuleParts`.
 pub fn match_module(parts: &ModuleParts, entry: Option<&str>) -> Result<MatchedKernel, Refuse> {
     let kernel_meta = find_kernel_meta(parts, entry)?;

@@ -9,7 +9,7 @@ use metal2vulkan_air::intrinsics::{AirIntrinsic, Instancing, IntersectRole};
 use metal2vulkan_air::ir::{Callee, Const, InstKind, Value};
 use serde::Serialize;
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AirCapabilitySummary {
     pub uses_ray_query: bool,
     pub uses_multi_level_rt: bool,
@@ -19,6 +19,19 @@ pub struct AirCapabilitySummary {
     pub uses_mesh: bool,
     pub uses_object: bool,
     pub uses_tessellation: bool,
+}
+
+impl AirCapabilitySummary {
+    pub fn merge(&mut self, other: &AirCapabilitySummary) {
+        self.uses_ray_query |= other.uses_ray_query;
+        self.uses_multi_level_rt |= other.uses_multi_level_rt;
+        self.max_rt_levels = self.max_rt_levels.max(other.max_rt_levels);
+        self.uses_curves |= other.uses_curves;
+        self.uses_motion |= other.uses_motion;
+        self.uses_mesh |= other.uses_mesh;
+        self.uses_object |= other.uses_object;
+        self.uses_tessellation |= other.uses_tessellation;
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,35 +62,17 @@ fn stage_name(stage: &AbiStage) -> &'static str {
     }
 }
 
-fn scan_module_bytes(
-    bytes: &[u8],
-    caps: &mut AirCapabilitySummary,
-    entries: &mut Vec<AirEntryInfo>,
-) -> Result<(), String> {
-    let budget = Budget::standard();
-    let mut meter = Meter::new(&budget);
-    let decoded = bitcode::decode(bytes, &mut meter).map_err(|e| e.to_string())?;
-    let hash = hex_digest(&container::sha256(bytes));
+/// Scan capability flags from an already-decoded AIR module without re-decoding or hashing.
+pub fn scan_decoded_caps(decoded: &bitcode::Decoded, caps: &mut AirCapabilitySummary) {
     let parts = decoded.module.parts();
 
     for entry in &decoded.abi.entries {
-        let name = parts
-            .funcs
-            .get(entry.func)
-            .and_then(|f| decoded.module.symbols().get(f.name))
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
         match &entry.stage {
             AbiStage::Mesh { .. } => caps.uses_mesh = true,
             AbiStage::Object { .. } => caps.uses_object = true,
             AbiStage::Vertex { patch } if patch.is_some() => caps.uses_tessellation = true,
             _ => {}
         }
-        entries.push(AirEntryInfo {
-            name,
-            stage: stage_name(&entry.stage),
-            air_hash: hash.clone(),
-        });
     }
 
     for (_, func) in parts.funcs.iter() {
@@ -120,6 +115,41 @@ fn scan_module_bytes(
             }
         }
     }
+}
+
+/// Extract [`AirCapabilitySummary`] directly from an already-decoded AIR module (single-pass).
+pub fn summarize_decoded(decoded: &bitcode::Decoded) -> AirCapabilitySummary {
+    let mut caps = AirCapabilitySummary::default();
+    scan_decoded_caps(decoded, &mut caps);
+    caps
+}
+
+fn scan_module_bytes(
+    bytes: &[u8],
+    caps: &mut AirCapabilitySummary,
+    entries: &mut Vec<AirEntryInfo>,
+) -> Result<(), String> {
+    let budget = Budget::standard();
+    let mut meter = Meter::new(&budget);
+    let decoded = bitcode::decode(bytes, &mut meter).map_err(|e| e.to_string())?;
+    let hash = hex_digest(&container::sha256(bytes));
+    let parts = decoded.module.parts();
+
+    for entry in &decoded.abi.entries {
+        let name = parts
+            .funcs
+            .get(entry.func)
+            .and_then(|f| decoded.module.symbols().get(f.name))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        entries.push(AirEntryInfo {
+            name,
+            stage: stage_name(&entry.stage),
+            air_hash: hash.clone(),
+        });
+    }
+
+    scan_decoded_caps(&decoded, caps);
     Ok(())
 }
 

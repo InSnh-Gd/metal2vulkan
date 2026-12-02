@@ -311,6 +311,7 @@ pub struct StageInputs {
 pub struct LinkedSource<'a> {
     pub(crate) key: LinkedKey<'a>,
     pub(crate) bitcode: &'a [u8],
+    pub(crate) predecoded: Option<&'a air::Decoded>,
 }
 
 impl<'a> LinkedSource<'a> {
@@ -332,7 +333,38 @@ impl<'a> LinkedSource<'a> {
                 constants,
             },
             bitcode,
+            predecoded: None,
         }
+    }
+
+    /// Like [`LinkedSource::new`], supplying an already-computed `air_hash` and pre-decoded
+    /// [`crate::air::Decoded`] module so linking reuses it without re-hashing or re-decoding.
+    pub fn new_predecoded(
+        name: &'a str,
+        bitcode: &'a [u8],
+        air_hash: Hash256,
+        decoded: &'a air::Decoded,
+        constants: &'a FunctionConstantValues,
+    ) -> LinkedSource<'a> {
+        LinkedSource {
+            key: LinkedKey {
+                list: LinkedList::Functions,
+                name,
+                specialized_name: None,
+                specialized: !constants.is_empty(),
+                air_hash,
+                constants,
+            },
+            bitcode,
+            predecoded: Some(decoded),
+        }
+    }
+
+    /// Attach a pre-decoded [`crate::air::Decoded`] module so linking reuses it instead of
+    /// decoding `bitcode` again.
+    pub fn with_predecoded(mut self, decoded: &'a air::Decoded) -> LinkedSource<'a> {
+        self.predecoded = Some(decoded);
+        self
     }
 
     /// This function made under the specialized name `name` (`specializedName`), which it links
@@ -380,6 +412,7 @@ fn linked_sources(linked: &LinkedFunctions) -> Result<Vec<LinkedSource<'_>>, Err
             Ok(LinkedSource {
                 key,
                 bitcode: f.function.bitcode()?,
+                predecoded: f.function.predecoded(),
             })
         })
         .collect()
@@ -1708,6 +1741,10 @@ fn with_request_shared<'k, T>(
     let air_hash = f.info().air_hash;
     let dynamic = dynamic_order(f, linked, libraries);
     let linked = linked_sources(linked)?;
+    let shared = match (shared, f.predecoded()) {
+        (Shared::Nothing | Shared::Decode(_), Some(d)) => Shared::Predecoded(d),
+        _ => shared,
+    };
     let r = match &source {
         FunctionSource::Metallib(lf) => Request {
             bitcode: lf.bitcode,
@@ -2113,17 +2150,26 @@ pub(crate) fn linked_modules(
             let at = match out.iter().position(|(h, _)| *h == key.air_hash) {
                 Some(at) => at,
                 None => {
-                    let code = match air::decode(s.bitcode, m) {
-                        Ok(air::Decoded { module, abi, .. }) => {
-                            refs(&abi, &mut queue, m)?;
-                            Ok(LinkedCode { module, abi })
+                    let code = match s.predecoded {
+                        Some(decoded) => {
+                            refs(&decoded.abi, &mut queue, m)?;
+                            Ok(LinkedCode {
+                                module: decoded.module.clone(),
+                                abi: decoded.abi.clone(),
+                            })
                         }
-                        Err(
-                            e @ (air::error::Error::Budget(_)
-                            | air::error::Error::Cancelled
-                            | air::error::Error::Internal(_)),
-                        ) => return Err(e.into()),
-                        Err(e) => Err(e),
+                        None => match air::decode(s.bitcode, m) {
+                            Ok(air::Decoded { module, abi, .. }) => {
+                                refs(&abi, &mut queue, m)?;
+                                Ok(LinkedCode { module, abi })
+                            }
+                            Err(
+                                e @ (air::error::Error::Budget(_)
+                                | air::error::Error::Cancelled
+                                | air::error::Error::Internal(_)),
+                            ) => return Err(e.into()),
+                            Err(e) => Err(e),
+                        },
                     };
                     let functions = Vec::new();
                     out.push((key.air_hash, LinkedModule { functions, code }));
@@ -2166,22 +2212,36 @@ pub(crate) fn linked_modules(
         }
         let at = match out.iter().position(|(h, _)| *h == key.air_hash) {
             Some(at) => at,
-            None => match air::decode(s.bitcode, m) {
-                Ok(air::Decoded { module, abi, .. }) => {
-                    if abi.static_samplers.is_empty() {
+            None => match s.predecoded {
+                Some(decoded) => {
+                    if decoded.abi.static_samplers.is_empty() {
                         continue;
                     }
-                    let code = Ok(LinkedCode { module, abi });
+                    let code = Ok(LinkedCode {
+                        module: decoded.module.clone(),
+                        abi: decoded.abi.clone(),
+                    });
                     let functions = Vec::new();
                     out.push((key.air_hash, LinkedModule { functions, code }));
                     out.len() - 1
                 }
-                Err(
-                    e @ (air::error::Error::Budget(_)
-                    | air::error::Error::Cancelled
-                    | air::error::Error::Internal(_)),
-                ) => return Err(e.into()),
-                Err(_) => continue,
+                None => match air::decode(s.bitcode, m) {
+                    Ok(air::Decoded { module, abi, .. }) => {
+                        if abi.static_samplers.is_empty() {
+                            continue;
+                        }
+                        let code = Ok(LinkedCode { module, abi });
+                        let functions = Vec::new();
+                        out.push((key.air_hash, LinkedModule { functions, code }));
+                        out.len() - 1
+                    }
+                    Err(
+                        e @ (air::error::Error::Budget(_)
+                        | air::error::Error::Cancelled
+                        | air::error::Error::Internal(_)),
+                    ) => return Err(e.into()),
+                    Err(_) => continue,
+                },
             },
         };
         let Some((_, l)) = out.get_mut(at) else {

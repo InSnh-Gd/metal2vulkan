@@ -11,6 +11,7 @@ use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use metal2vulkan::bind::SamplerDescriptor;
@@ -49,6 +50,7 @@ pub const GARNETX_V4_OPT_WIDE_BUFFERS: u32 = 1 << 2;
 pub const GARNETX_V4_OPT_RT_CURVES: u32 = 1 << 3;
 pub const GARNETX_V4_OPT_RT_MOTION: u32 = 1 << 4;
 pub const GARNETX_V4_OPT_RT_IFT: u32 = 1 << 5;
+pub const GARNETX_V4_OPT_NO_FOLD_MATMUL2D: u32 = 1 << 6;
 
 pub const GARNETX_V4_MAX_VERTEX_LAYOUTS: u32 = 31;
 pub const GARNETX_V4_MAX_VERTEX_ATTRIBUTES: u32 = 31;
@@ -56,6 +58,10 @@ pub const GARNETX_V4_STRIDE_DYNAMIC: u32 = u32::MAX;
 
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LINKED_MODULES: usize = 128;
+/// Default wall-clock budget per translation when `GarnetxV4CompileOptions::timeout_ms == 0`.
+/// Gives large shaders headroom under background QoS throttling while keeping hang protection
+/// fail-closed alongside deterministic work and memory caps.
+const DEFAULT_TIMEOUT_MS: u32 = 45_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +101,19 @@ pub struct GarnetxV4LinkedModule {
     pub air_len: usize,
 }
 
+/// Opaque, immutable, thread-safe handle to a parsed/decoded AIR or `.metallib` module.
+pub struct GarnetxV4Module {
+    inner: Arc<CachedModule>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GarnetxV4LinkedHandle {
+    pub symbol: *const u8,
+    pub symbol_len: usize,
+    pub module: *const GarnetxV4Module,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GarnetxV4CompileOptions {
@@ -117,7 +136,7 @@ impl Default for GarnetxV4CompileOptions {
             version: GARNETX_ABI_VERSION,
             flags: 0,
             raster_samples: 0,
-            timeout_ms: 20_000,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
             color_format_count: 0,
             color_formats: [0; 8],
             depth_format: 0,
@@ -161,7 +180,7 @@ impl GarnetxV4CompileOptions {
 
     fn budget(&self) -> Budget {
         let ms = if self.timeout_ms == 0 {
-            20_000
+            DEFAULT_TIMEOUT_MS
         } else {
             self.timeout_ms
         };
@@ -473,6 +492,664 @@ pub extern "C" fn garnetx_v4_inspect_air(
     })
 }
 
+#[derive(Clone)]
+struct CachedDecoded {
+    decoded: Arc<metal2vulkan_air::Decoded>,
+    caps: air_inspect::AirCapabilitySummary,
+    has_matmul2d_decl: bool,
+}
+
+struct CachedModule {
+    library: Library,
+    /// Bare AIR module (bitcode wrapper or raw bitcode): decoded once at creation.
+    whole: Option<CachedDecoded>,
+    /// Multi-function `.metallib`: lazily decoded per function index (lock-free on hit).
+    slots: Box<[OnceLock<CachedDecoded>]>,
+}
+
+// Compile-time assertion that GarnetxV4Module is safe to share across concurrent worker threads.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<GarnetxV4Module>();
+};
+
+impl CachedModule {
+    fn parse(bytes: &[u8], budget: &Budget) -> Result<Self, (i32, String)> {
+        let parsed = metal2vulkan_air::container::parse(bytes)
+            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+        match parsed {
+            metal2vulkan_air::container::Library::Metallib(_) => {
+                let library =
+                    Library::from_metallib(bytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                let slots = (0..library.len() as usize)
+                    .map(|_| OnceLock::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                Ok(Self {
+                    library,
+                    whole: None,
+                    slots,
+                })
+            }
+            metal2vulkan_air::container::Library::Module(module) => {
+                let mut meter = metal2vulkan_air::budget::Meter::new(budget);
+                let decoded = Arc::new(
+                    metal2vulkan_air::decode(bytes, &mut meter)
+                        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?,
+                );
+                let library = Library::from_decoded(bytes, module.hash, Arc::clone(&decoded))
+                    .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                let caps = air_inspect::summarize_decoded(&decoded);
+                let has_matmul2d_decl =
+                    garnet_wmma_spv::air_match::has_matmul2d_decl(decoded.module.parts());
+                Ok(Self {
+                    library,
+                    whole: Some(CachedDecoded {
+                        decoded,
+                        caps,
+                        has_matmul2d_decl,
+                    }),
+                    slots: Box::new([]),
+                })
+            }
+        }
+    }
+
+    fn decoded_for_function(
+        &self,
+        func: &Function,
+        budget: &Budget,
+    ) -> Result<CachedDecoded, (i32, String)> {
+        if let Some(cd) = &self.whole {
+            return Ok(cd.clone());
+        }
+        let idx = func.index() as usize;
+        let slot = self.slots.get(idx).ok_or_else(|| {
+            (
+                GARNETX_RC_REFUSED,
+                format!("function index {idx} out of range"),
+            )
+        })?;
+        if let Some(cd) = slot.get() {
+            return Ok(cd.clone());
+        }
+        let bc = func
+            .bitcode_bytes()
+            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+        let mut meter = metal2vulkan_air::budget::Meter::new(budget);
+        let decoded = Arc::new(
+            metal2vulkan_air::decode(bc, &mut meter)
+                .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?,
+        );
+        let caps = air_inspect::summarize_decoded(&decoded);
+        let has_matmul2d_decl =
+            garnet_wmma_spv::air_match::has_matmul2d_decl(decoded.module.parts());
+        let cd = CachedDecoded {
+            decoded,
+            caps,
+            has_matmul2d_decl,
+        };
+        let _ = slot.set(cd.clone());
+        Ok(cd)
+    }
+
+    fn select_and_decode(
+        &self,
+        name: Option<&str>,
+        budget: &Budget,
+    ) -> Result<(Function, CachedDecoded), (i32, String)> {
+        let func = select_function(&self.library, name)?;
+        let cd = self.decoded_for_function(&func, budget)?;
+        let func = if self.whole.is_some() {
+            func
+        } else {
+            func.with_predecoded(Arc::clone(&cd.decoded))
+        };
+        Ok((func, cd))
+    }
+}
+
+enum CowCached<'a> {
+    Borrowed(&'a CachedModule),
+    Owned(CachedModule),
+}
+
+impl<'a> CowCached<'a> {
+    fn as_ref(&self) -> &CachedModule {
+        match self {
+            CowCached::Borrowed(m) => m,
+            CowCached::Owned(m) => m,
+        }
+    }
+}
+
+enum LinkedEntry<'a> {
+    Parsed(&'a str, CowCached<'a>),
+    RawFallback(&'a str, &'a [u8]),
+}
+
+fn resolve_raw_linked<'a>(
+    linked_slice: &'a [GarnetxV4LinkedModule],
+    budget: &Budget,
+) -> Result<Vec<LinkedEntry<'a>>, (i32, String)> {
+    let mut out = Vec::with_capacity(linked_slice.len());
+    for (i, lm) in linked_slice.iter().enumerate() {
+        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
+            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
+        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
+        match CachedModule::parse(lbytes, budget) {
+            Ok(cm) => out.push(LinkedEntry::Parsed(sym, CowCached::Owned(cm))),
+            Err(_) => out.push(LinkedEntry::RawFallback(sym, lbytes)),
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_handle_linked<'a>(
+    linked_slice: &'a [GarnetxV4LinkedHandle],
+) -> Result<Vec<LinkedEntry<'a>>, (i32, String)> {
+    let mut out = Vec::with_capacity(linked_slice.len());
+    for (i, lm) in linked_slice.iter().enumerate() {
+        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
+            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
+        if lm.module.is_null() {
+            return Err((
+                GARNETX_RC_BAD_ARGS,
+                format!("linked[{i}] has null module handle"),
+            ));
+        }
+        let m = unsafe { &*lm.module };
+        out.push(LinkedEntry::Parsed(sym, CowCached::Borrowed(&m.inner)));
+    }
+    Ok(out)
+}
+
+fn attach_predecoded_if_needed(
+    cm: &CachedModule,
+    lfn: Function,
+    budget: &Budget,
+) -> Result<Function, (i32, String)> {
+    if cm.whole.is_some() {
+        Ok(lfn)
+    } else {
+        let cd = cm.decoded_for_function(&lfn, budget)?;
+        Ok(lfn.with_predecoded(cd.decoded))
+    }
+}
+
+fn populate_linked_library_resolved(
+    linked_entries: &[LinkedEntry<'_>],
+    budget: &Budget,
+) -> Result<Option<(LinkedFunctions, DynamicLibraries)>, (i32, String)> {
+    let mut lf = LinkedFunctions::new();
+    let mut dlibs = DynamicLibraries::new();
+    let mut seen_fns = std::collections::BTreeSet::new();
+    for entry in linked_entries {
+        let LinkedEntry::Parsed(sym, cow) = entry else {
+            return Ok(None);
+        };
+        let cm = cow.as_ref();
+        if let Ok(lfn) = cm.library.function(sym) {
+            if seen_fns.insert((*sym).to_owned()) {
+                lf.functions
+                    .push(LinkedFunction::new(attach_predecoded_if_needed(cm, lfn, budget)?));
+            }
+            continue;
+        }
+        if let Some(stripped) = sym.strip_prefix("binfn:") {
+            if let Ok(lfn) = cm.library.function(stripped) {
+                if seen_fns.insert(stripped.to_owned()) {
+                    lf.functions.push(LinkedFunction::new(attach_predecoded_if_needed(
+                        cm, lfn, budget,
+                    )?));
+                }
+                continue;
+            }
+        }
+        let mut matched = false;
+        if let Ok(d) = DynamicLibrary::loaded(cm.library.clone()) {
+            dlibs.preloaded.push(d);
+            matched = true;
+        }
+        for (idx, info) in cm.library.functions().enumerate() {
+            if matches!(
+                info.stage,
+                FunctionStage::Visible | FunctionStage::Exported
+            ) {
+                if seen_fns.insert(info.name.to_owned()) {
+                    if let Ok(lfn) = cm.library.function_at(idx as u32) {
+                        lf.functions.push(LinkedFunction::new(attach_predecoded_if_needed(
+                            cm, lfn, budget,
+                        )?));
+                    }
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            return Ok(None);
+        }
+    }
+    Ok(Some((lf, dlibs)))
+}
+
+struct ExpandedLinked<'a> {
+    name: String,
+    bitcode: &'a [u8],
+    air_hash: Option<metal2vulkan::cache::Hash256>,
+    decoded: Option<Arc<metal2vulkan_air::Decoded>>,
+}
+
+fn expand_linked_sources_resolved<'a>(
+    linked_entries: &'a [LinkedEntry<'a>],
+    budget: &Budget,
+) -> Result<Vec<ExpandedLinked<'a>>, (i32, String)> {
+    let mut out = Vec::with_capacity(linked_entries.len());
+    let mut seen = std::collections::BTreeSet::new();
+
+    for entry in linked_entries {
+        match entry {
+            LinkedEntry::RawFallback(sym, lbytes) => {
+                if seen.insert((*sym).to_owned()) {
+                    out.push(ExpandedLinked {
+                        name: (*sym).to_owned(),
+                        bitcode: lbytes,
+                        air_hash: None,
+                        decoded: None,
+                    });
+                }
+            }
+            LinkedEntry::Parsed(sym, cow) => {
+                let cm = cow.as_ref();
+                let mut added = false;
+                let mut push_fn = |name: String, lfn: Function| -> Result<(), (i32, String)> {
+                    if seen.insert(name.clone()) {
+                        let air_hash = lfn.info().air_hash;
+                        let bitcode = cm
+                            .library
+                            .bytes()
+                            .get(0..cm.library.bytes().len())
+                            .unwrap_or(&[]);
+                        let bc = match lfn.bitcode_bytes() {
+                            Ok(slice) => {
+                                let start = (slice.as_ptr() as usize)
+                                    .wrapping_sub(bitcode.as_ptr() as usize);
+                                bitcode.get(start..start + slice.len()).unwrap_or(bitcode)
+                            }
+                            Err(_) => bitcode,
+                        };
+                        let cd = cm.decoded_for_function(&lfn, budget)?;
+                        out.push(ExpandedLinked {
+                            name,
+                            bitcode: bc,
+                            air_hash: Some(air_hash),
+                            decoded: Some(cd.decoded),
+                        });
+                    }
+                    Ok(())
+                };
+
+                if let Ok(lfn) = cm.library.function(sym) {
+                    push_fn((*sym).to_owned(), lfn)?;
+                    added = true;
+                } else if let Some(stripped) = sym.strip_prefix("binfn:") {
+                    if let Ok(lfn) = cm.library.function(stripped) {
+                        push_fn(stripped.to_owned(), lfn)?;
+                        added = true;
+                    }
+                } else {
+                    for (idx, info) in cm.library.functions().enumerate() {
+                        if matches!(
+                            info.stage,
+                            FunctionStage::Visible | FunctionStage::Exported
+                        ) {
+                            let fname = info.name.to_owned();
+                            if let Ok(lfn) = cm.library.function_at(idx as u32) {
+                                push_fn(fname, lfn)?;
+                                added = true;
+                            }
+                        }
+                    }
+                }
+                if !added && seen.insert((*sym).to_owned()) {
+                    out.push(ExpandedLinked {
+                        name: (*sym).to_owned(),
+                        bitcode: cm.library.bytes(),
+                        air_hash: Some(*cm.library.content_hash()),
+                        decoded: cm.whole.as_ref().map(|w| Arc::clone(&w.decoded)),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn push_expanded_linked<'a>(
+    entry_desc: &mut EntryDescriptor<'a>,
+    expanded: &'a [ExpandedLinked<'a>],
+    constants: &'a FunctionConstantValues,
+) {
+    for item in expanded {
+        let src = match (&item.decoded, item.air_hash) {
+            (Some(d), Some(hash)) => {
+                LinkedSource::new_predecoded(item.name.as_str(), item.bitcode, hash, d, constants)
+            }
+            (Some(d), None) => {
+                LinkedSource::new(item.name.as_str(), item.bitcode, constants).with_predecoded(d)
+            }
+            (None, _) => LinkedSource::new(item.name.as_str(), item.bitcode, constants),
+        };
+        entry_desc.linked.push(src);
+    }
+}
+
+fn try_emit_matmul2d_from_decoded(
+    decoded: &metal2vulkan_air::Decoded,
+    entry: Option<&str>,
+    prof: &GarnetxV4DeviceProfile,
+) -> Result<(Vec<u8>, Vec<u8>), (i32, String)> {
+    check_matmul2d_profile(prof, None)?;
+    let matched = garnet_wmma_spv::air_match::match_module(decoded.module.parts(), entry)
+        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    emit_matched_matmul2d(&matched, prof)
+}
+
+fn emit_matched_matmul2d(
+    matched: &garnet_wmma_spv::air_match::MatchedKernel,
+    prof: &GarnetxV4DeviceProfile,
+) -> Result<(Vec<u8>, Vec<u8>), (i32, String)> {
+    check_matmul2d_profile(prof, Some(matched.spec.ty))?;
+
+    let local_x = matched.spec.tile.local_size()[0];
+    if prof.max_compute_workgroup_invocations > 0
+        && local_x > prof.max_compute_workgroup_invocations
+    {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!(
+                "local_size.x {local_x} exceeds max_compute_workgroup_invocations {}",
+                prof.max_compute_workgroup_invocations
+            ),
+        ));
+    }
+    if prof.max_compute_workgroup_size_x > 0 && local_x > prof.max_compute_workgroup_size_x {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!(
+                "local_size.x {local_x} exceeds max_compute_workgroup_size_x {}",
+                prof.max_compute_workgroup_size_x
+            ),
+        ));
+    }
+    let lds_alloc = (matched.spec.tile.lds_a_uvec2() + matched.spec.tile.lds_b_uvec2()) * 8;
+    if prof.max_compute_shared_memory_size > 0 && lds_alloc > prof.max_compute_shared_memory_size {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!(
+                "shared memory {lds_alloc} B exceeds max_compute_shared_memory_size {} B",
+                prof.max_compute_shared_memory_size
+            ),
+        ));
+    }
+
+    let emitted =
+        garnet_wmma_spv::emit(&matched.spec).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    let spv = emitted.to_bytes();
+    let meta = metadata::serialize_wmma_meta(&matched.spec, &emitted, prof)
+        .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+    Ok((spv, meta))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_stage_core(
+    entry_mod: &CachedModule,
+    name: Option<&str>,
+    linked_entries: &[LinkedEntry<'_>],
+    device: &Device,
+    device_ml_rt: device_profile::GarnetProfileExtras,
+    raw_profile: &GarnetxV4DeviceProfile,
+    options: &GarnetxV4CompileOptions,
+    budget: &Budget,
+    out_spv: *mut *mut u8,
+    out_spv_len: *mut usize,
+    out_meta: *mut *mut u8,
+    out_meta_len: *mut usize,
+) -> Result<(), (i32, String)> {
+    let (func, entry_cd) = entry_mod.select_and_decode(name, budget)?;
+    let func_name = func.info().name.to_owned();
+    let func_hash = func.info().air_hash;
+    let stage = func.info().stage;
+
+    let standalone_forced = (options.flags & GARNETX_V4_OPT_STANDALONE_STAGE) != 0;
+    let wide_buffers = (options.flags & GARNETX_V4_OPT_WIDE_BUFFERS) != 0;
+    let open_cl = (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0;
+    let no_fold_matmul2d = (options.flags & GARNETX_V4_OPT_NO_FOLD_MATMUL2D) != 0;
+    let rt_curves =
+        (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0 && entry_cd.caps.uses_ray_query;
+    let rt_motion =
+        (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0 && entry_cd.caps.uses_ray_query;
+    let rt_ift = (options.flags & GARNETX_V4_OPT_RT_IFT) != 0 && entry_cd.caps.uses_ray_query;
+    let custom_inputs = wide_buffers || rt_curves || rt_motion || rt_ift;
+
+    // Folded Metal 4 matmul2d WMMA fast path on the already-decoded module.
+    if stage == FunctionStage::Kernel
+        && !standalone_forced
+        && !wide_buffers
+        && !open_cl
+        && !no_fold_matmul2d
+        && options.raster_samples == 0
+        && linked_entries.is_empty()
+        && entry_cd.has_matmul2d_decl
+        && check_matmul2d_profile(raw_profile, None).is_ok()
+    {
+        if let Ok((spv, meta)) =
+            try_emit_matmul2d_from_decoded(&entry_cd.decoded, Some(&func_name), raw_profile)
+        {
+            alloc_out_buffer(spv, out_spv, out_spv_len);
+            alloc_out_buffer(meta, out_meta, out_meta_len);
+            return Ok(());
+        }
+    }
+
+    if stage == FunctionStage::Kernel && !standalone_forced {
+        let mut desc = if !linked_entries.is_empty() {
+            if !custom_inputs {
+                if let Some((lf, dlibs)) = populate_linked_library_resolved(linked_entries, budget)?
+                {
+                    let mut fdesc = FunctionDescriptor::new(func);
+                    fdesc.linked = lf;
+                    fdesc.libraries = dlibs;
+                    ComputePipelineDescriptor::new(StageSource::Function(fdesc))
+                } else {
+                    let constants = FunctionConstantValues::defaults();
+                    let func_bc = func
+                        .bitcode_bytes()
+                        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                    let mut entry_desc = EntryDescriptor::new(func_bc, EntryRef::Name(&func_name))
+                        .with_predecoded(&entry_cd.decoded)
+                        .with_air_hash(func_hash);
+                    let expanded = expand_linked_sources_resolved(linked_entries, budget)?;
+                    push_expanded_linked(&mut entry_desc, &expanded, &constants);
+                    let mut inputs = LoweringInputs::new();
+                    inputs.open_cl_mode = open_cl;
+                    let (compiled_res, _) =
+                        device.profile().compile_entry(&entry_desc, &inputs, budget);
+                    let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                    ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
+                }
+            } else {
+                let constants = FunctionConstantValues::defaults();
+                let func_bc = func
+                    .bitcode_bytes()
+                    .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                let mut entry_desc = EntryDescriptor::new(func_bc, EntryRef::Name(&func_name))
+                    .with_predecoded(&entry_cd.decoded)
+                    .with_air_hash(func_hash);
+                let expanded = expand_linked_sources_resolved(linked_entries, budget)?;
+                push_expanded_linked(&mut entry_desc, &expanded, &constants);
+                let mut inputs = LoweringInputs::new();
+                inputs.open_cl_mode = open_cl;
+                inputs.rt_curves = rt_curves;
+                inputs.rt_motion = rt_motion;
+                inputs.rt_ift = rt_ift;
+                if wide_buffers {
+                    for idx in 0..31u32 {
+                        inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
+                            stage: metal2vulkan::pipeline::Stage::Kernel,
+                            class: metal2vulkan::pipeline::SlotClass::Buffer,
+                            index: idx,
+                        });
+                    }
+                }
+                let (compiled_res, _) =
+                    device.profile().compile_entry(&entry_desc, &inputs, budget);
+                let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
+            }
+        } else if custom_inputs {
+            let func_bc = func
+                .bitcode_bytes()
+                .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+            let entry_desc = EntryDescriptor::new(func_bc, EntryRef::Name(&func_name))
+                .with_predecoded(&entry_cd.decoded)
+                .with_air_hash(func_hash);
+            let mut inputs = LoweringInputs::new();
+            inputs.open_cl_mode = open_cl;
+            inputs.rt_curves = rt_curves;
+            inputs.rt_motion = rt_motion;
+            inputs.rt_ift = rt_ift;
+            if wide_buffers {
+                for idx in 0..31u32 {
+                    inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
+                        stage: metal2vulkan::pipeline::Stage::Kernel,
+                        class: metal2vulkan::pipeline::SlotClass::Buffer,
+                        index: idx,
+                    });
+                }
+            }
+            let (compiled_res, _) = device.profile().compile_entry(&entry_desc, &inputs, budget);
+            let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+            ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
+        } else {
+            ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(func)))
+        };
+        if open_cl {
+            desc.open_cl_mode_enabled = true;
+        }
+        let pipeline = device
+            .compile_compute_pipeline(&desc, budget)
+            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+        let spv = pipeline.stage.spirv_bytes();
+        let meta = metadata::serialize_compute_meta(
+            device,
+            raw_profile,
+            &pipeline,
+            &entry_cd.caps,
+            device_ml_rt,
+        )
+        .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+        alloc_out_buffer(spv, out_spv, out_spv_len);
+        alloc_out_buffer(meta, out_meta, out_meta_len);
+        return Ok(());
+    }
+
+    // Standalone single-stage compilation (vertex / fragment / forced-standalone kernel).
+    let constants = FunctionConstantValues::defaults();
+    let func_bc = func
+        .bitcode_bytes()
+        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    let mut entry_desc = EntryDescriptor::new(func_bc, EntryRef::Name(&func_name))
+        .with_predecoded(&entry_cd.decoded)
+        .with_air_hash(func_hash);
+    let expanded = expand_linked_sources_resolved(linked_entries, budget)?;
+    push_expanded_linked(&mut entry_desc, &expanded, &constants);
+    let mut inputs = LoweringInputs::new();
+    inputs.open_cl_mode = open_cl;
+    inputs.rt_curves = rt_curves;
+    inputs.rt_motion = rt_motion;
+    inputs.rt_ift = rt_ift;
+    if wide_buffers {
+        let pstage = match stage {
+            FunctionStage::Vertex => Some(metal2vulkan::pipeline::Stage::Vertex),
+            FunctionStage::Fragment => Some(metal2vulkan::pipeline::Stage::Fragment),
+            FunctionStage::Kernel => Some(metal2vulkan::pipeline::Stage::Kernel),
+            FunctionStage::Object => Some(metal2vulkan::pipeline::Stage::Object),
+            FunctionStage::Mesh => Some(metal2vulkan::pipeline::Stage::Mesh),
+            _ => None,
+        };
+        if let Some(st) = pstage {
+            for idx in 0..31u32 {
+                inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
+                    stage: st,
+                    class: metal2vulkan::pipeline::SlotClass::Buffer,
+                    index: idx,
+                });
+            }
+        }
+    }
+    let dev_profile = device.profile();
+    let (compiled_res, _report) = dev_profile.compile_entry(&entry_desc, &inputs, budget);
+    let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    let standalone = dev_profile
+        .link_standalone(&compiled)
+        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    let spv = words_to_bytes(&standalone.words);
+    let meta = metadata::serialize_standalone_meta(
+        device,
+        &compiled,
+        &standalone.layout,
+        &func_name,
+        spv.len(),
+        &entry_cd.caps,
+        device_ml_rt,
+    )
+    .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+    alloc_out_buffer(spv, out_spv, out_spv_len);
+    alloc_out_buffer(meta, out_meta, out_meta_len);
+    Ok(())
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_module_create(
+    air: *const u8,
+    air_len: usize,
+    out_module: *mut *mut GarnetxV4Module,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    ffi_guard(err, err_len, || {
+        if out_module.is_null() {
+            return Err((GARNETX_RC_BAD_ARGS, "out_module is null".to_owned()));
+        }
+        unsafe {
+            *out_module = ptr::null_mut();
+        }
+        let air_bytes = read_bytes(air, air_len, "air")?;
+        let budget = Budget::with_deadline(
+            Instant::now().checked_add(Duration::from_millis(u64::from(DEFAULT_TIMEOUT_MS))),
+        );
+        let parsed = CachedModule::parse(air_bytes, &budget)?;
+        let boxed = Box::new(GarnetxV4Module {
+            inner: Arc::new(parsed),
+        });
+        unsafe {
+            *out_module = Box::into_raw(boxed);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_module_destroy(module: *mut GarnetxV4Module) {
+    if module.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(module));
+    }));
+}
+
 #[no_mangle]
 pub extern "C" fn garnetx_v4_translate_stage(
     air: *const u8,
@@ -516,189 +1193,97 @@ pub extern "C" fn garnetx_v4_translate_stage(
         let options = read_options(opts)?;
         let budget = options.budget();
 
-        let inspection =
-            air_inspect::inspect_air_bytes(air_bytes).map_err(|e| (GARNETX_RC_REFUSED, e))?;
-        let library =
-            Library::parse(air_bytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-        let func = select_function(&library, name)?;
-        let func_name = func.info().name.to_owned();
-        let stage = func.info().stage;
-
+        let entry_mod = CachedModule::parse(air_bytes, &budget)?;
         let linked_slice = if nlinked > 0 {
             unsafe { slice::from_raw_parts(linked, nlinked) }
         } else {
             &[]
         };
+        let linked_entries = resolve_raw_linked(linked_slice, &budget)?;
 
-        let standalone_forced = (options.flags & GARNETX_V4_OPT_STANDALONE_STAGE) != 0;
-        let wide_buffers = (options.flags & GARNETX_V4_OPT_WIDE_BUFFERS) != 0;
-        let rt_curves = (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0
-            && inspection.capabilities.uses_ray_query;
-        let rt_motion = (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0
-            && inspection.capabilities.uses_ray_query;
-        let rt_ift = (options.flags & GARNETX_V4_OPT_RT_IFT) != 0
-            && inspection.capabilities.uses_ray_query;
-        let custom_inputs = wide_buffers || rt_curves || rt_motion || rt_ift;
-        if stage == FunctionStage::Kernel && !standalone_forced {
-            let mut desc = if !linked_slice.is_empty() {
-                if !custom_inputs {
-                    if let Some((lf, dlibs)) = populate_linked_library(linked_slice)? {
-                        let mut fdesc = FunctionDescriptor::new(func);
-                        fdesc.linked = lf;
-                        fdesc.libraries = dlibs;
-                        ComputePipelineDescriptor::new(StageSource::Function(fdesc))
-                    } else {
-                        let constants = FunctionConstantValues::defaults();
-                        let mut entry_desc =
-                            EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-                        let linked_bufs = expand_linked_sources(linked_slice)?;
-                        for (sym, lbytes) in &linked_bufs {
-                            entry_desc
-                                .linked
-                                .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
-                        }
-                        let mut inputs = LoweringInputs::new();
-                        if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
-                            inputs.open_cl_mode = true;
-                        }
-                        let (compiled_res, _) =
-                            device.profile().compile_entry(&entry_desc, &inputs, &budget);
-                        let compiled =
-                            compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-                        ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
-                    }
-                } else {
-                    let constants = FunctionConstantValues::defaults();
-                    let mut entry_desc =
-                        EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-                    let linked_bufs = expand_linked_sources(linked_slice)?;
-                    for (sym, lbytes) in &linked_bufs {
-                        entry_desc
-                            .linked
-                            .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
-                    }
-                    let mut inputs = LoweringInputs::new();
-                    if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
-                        inputs.open_cl_mode = true;
-                    }
-                    inputs.rt_curves = rt_curves;
-                    inputs.rt_motion = rt_motion;
-                    inputs.rt_ift = rt_ift;
-                    if wide_buffers {
-                        for idx in 0..31u32 {
-                            inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
-                                stage: metal2vulkan::pipeline::Stage::Kernel,
-                                class: metal2vulkan::pipeline::SlotClass::Buffer,
-                                index: idx,
-                            });
-                        }
-                    }
-                    let (compiled_res, _) =
-                        device.profile().compile_entry(&entry_desc, &inputs, &budget);
-                    let compiled =
-                        compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-                    ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
-                }
-            } else if custom_inputs {
-                let entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-                let mut inputs = LoweringInputs::new();
-                if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
-                    inputs.open_cl_mode = true;
-                }
-                inputs.rt_curves = rt_curves;
-                inputs.rt_motion = rt_motion;
-                inputs.rt_ift = rt_ift;
-                if wide_buffers {
-                    for idx in 0..31u32 {
-                        inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
-                            stage: metal2vulkan::pipeline::Stage::Kernel,
-                            class: metal2vulkan::pipeline::SlotClass::Buffer,
-                            index: idx,
-                        });
-                    }
-                }
-                let (compiled_res, _) =
-                    device.profile().compile_entry(&entry_desc, &inputs, &budget);
-                let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-                ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
-            } else {
-                ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(func)))
-            };
-            if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
-                desc.open_cl_mode_enabled = true;
-            }
-            let pipeline = device
-                .compile_compute_pipeline(&desc, &budget)
-                .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-            let spv = pipeline.stage.spirv_bytes();
-            let meta = metadata::serialize_compute_meta(
-                &device,
-                &raw_profile,
-                &pipeline,
-                &inspection.capabilities,
-                device_ml_rt,
-            )
-            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
-            alloc_out_buffer(spv, out_spv, out_spv_len);
-            alloc_out_buffer(meta, out_meta, out_meta_len);
-            return Ok(());
-        }
-
-        // Standalone single-stage compilation (vertex / fragment / forced-standalone kernel).
-        let constants = FunctionConstantValues::defaults();
-        let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-        let linked_bufs = expand_linked_sources(linked_slice)?;
-        for (sym, lbytes) in &linked_bufs {
-            entry_desc
-                .linked
-                .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
-        }
-        let mut inputs = LoweringInputs::new();
-        if (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0 {
-            inputs.open_cl_mode = true;
-        }
-        inputs.rt_curves = rt_curves;
-        inputs.rt_motion = rt_motion;
-        inputs.rt_ift = rt_ift;
-        if wide_buffers {
-            let pstage = match stage {
-                FunctionStage::Vertex => Some(metal2vulkan::pipeline::Stage::Vertex),
-                FunctionStage::Fragment => Some(metal2vulkan::pipeline::Stage::Fragment),
-                FunctionStage::Kernel => Some(metal2vulkan::pipeline::Stage::Kernel),
-                FunctionStage::Object => Some(metal2vulkan::pipeline::Stage::Object),
-                FunctionStage::Mesh => Some(metal2vulkan::pipeline::Stage::Mesh),
-                _ => None,
-            };
-            if let Some(st) = pstage {
-                for idx in 0..31u32 {
-                    inputs.psb_slots.insert(metal2vulkan::pipeline::SlotRef {
-                        stage: st,
-                        class: metal2vulkan::pipeline::SlotClass::Buffer,
-                        index: idx,
-                    });
-                }
-            }
-        }
-        let dev_profile = device.profile();
-        let (compiled_res, _report) = dev_profile.compile_entry(&entry_desc, &inputs, &budget);
-        let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-        let standalone = dev_profile
-            .link_standalone(&compiled)
-            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-        let spv = words_to_bytes(&standalone.words);
-        let meta = metadata::serialize_standalone_meta(
+        translate_stage_core(
+            &entry_mod,
+            name,
+            &linked_entries,
             &device,
-            &compiled,
-            &standalone.layout,
-            &func_name,
-            spv.len(),
-            &inspection.capabilities,
             device_ml_rt,
+            &raw_profile,
+            &options,
+            &budget,
+            out_spv,
+            out_spv_len,
+            out_meta,
+            out_meta_len,
         )
-        .map_err(|e| (GARNETX_RC_REFUSED, e))?;
-        alloc_out_buffer(spv, out_spv, out_spv_len);
-        alloc_out_buffer(meta, out_meta, out_meta_len);
-        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_translate_stage_modules(
+    module: *const GarnetxV4Module,
+    entry_name: *const u8,
+    entry_name_len: usize,
+    linked: *const GarnetxV4LinkedHandle,
+    nlinked: usize,
+    profile: *const GarnetxV4DeviceProfile,
+    opts: *const GarnetxV4CompileOptions,
+    out_spv: *mut *mut u8,
+    out_spv_len: *mut usize,
+    out_meta: *mut *mut u8,
+    out_meta_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    ffi_guard(err, err_len, || {
+        if module.is_null() {
+            return Err((GARNETX_RC_BAD_ARGS, "module handle is null".to_owned()));
+        }
+        if out_spv.is_null()
+            || out_spv_len.is_null()
+            || out_meta.is_null()
+            || out_meta_len.is_null()
+        {
+            return Err((GARNETX_RC_BAD_ARGS, "null output pointer".to_owned()));
+        }
+        unsafe {
+            *out_spv = ptr::null_mut();
+            *out_spv_len = 0;
+            *out_meta = ptr::null_mut();
+            *out_meta_len = 0;
+        }
+        if nlinked > MAX_LINKED_MODULES || (nlinked > 0 && linked.is_null()) {
+            return Err((
+                GARNETX_RC_BAD_ARGS,
+                format!("invalid linked module handle list (count={nlinked})"),
+            ));
+        }
+        let name = read_opt_utf8(entry_name, entry_name_len, "entry_name")?;
+        let (device, device_ml_rt, raw_profile) = read_profile(profile)?;
+        let options = read_options(opts)?;
+        let budget = options.budget();
+
+        let entry_mod = unsafe { &(*module).inner };
+        let linked_slice = if nlinked > 0 {
+            unsafe { slice::from_raw_parts(linked, nlinked) }
+        } else {
+            &[]
+        };
+        let linked_entries = resolve_handle_linked(linked_slice)?;
+
+        translate_stage_core(
+            entry_mod,
+            name,
+            &linked_entries,
+            &device,
+            device_ml_rt,
+            &raw_profile,
+            &options,
+            &budget,
+            out_spv,
+            out_spv_len,
+            out_meta,
+            out_meta_len,
+        )
     })
 }
 
@@ -824,210 +1409,131 @@ pub unsafe extern "C" fn garnetx_v4_translate_matmul2d(
         let matched = garnet_wmma_spv::air_match::match_air_bytes(air_bytes, name)
             .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
 
-        check_matmul2d_profile(&prof, Some(matched.spec.ty))?;
-
-        let local_x = matched.spec.tile.local_size()[0];
-        if prof.max_compute_workgroup_invocations > 0
-            && local_x > prof.max_compute_workgroup_invocations
-        {
-            return Err((
-                GARNETX_RC_REFUSED,
-                format!(
-                    "local_size.x {local_x} exceeds max_compute_workgroup_invocations {}",
-                    prof.max_compute_workgroup_invocations
-                ),
-            ));
-        }
-        if prof.max_compute_workgroup_size_x > 0 && local_x > prof.max_compute_workgroup_size_x {
-            return Err((
-                GARNETX_RC_REFUSED,
-                format!(
-                    "local_size.x {local_x} exceeds max_compute_workgroup_size_x {}",
-                    prof.max_compute_workgroup_size_x
-                ),
-            ));
-        }
-        let lds_alloc = (matched.spec.tile.lds_a_uvec2() + matched.spec.tile.lds_b_uvec2()) * 8;
-        if prof.max_compute_shared_memory_size > 0
-            && lds_alloc > prof.max_compute_shared_memory_size
-        {
-            return Err((
-                GARNETX_RC_REFUSED,
-                format!(
-                    "shared memory {lds_alloc} B exceeds max_compute_shared_memory_size {} B",
-                    prof.max_compute_shared_memory_size
-                ),
-            ));
-        }
-
-        let emitted = garnet_wmma_spv::emit(&matched.spec)
-            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-        let spv = emitted.to_bytes();
-        let meta = metadata::serialize_wmma_meta(&matched.spec, &emitted, &prof)
-            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
-
+        let (spv, meta) = emit_matched_matmul2d(&matched, &prof)?;
         alloc_out_buffer(spv, out_spv, out_spv_len);
         alloc_out_buffer(meta, out_meta, out_meta_len);
         Ok(())
     })
 }
 
-fn populate_linked_library(
-    linked_slice: &[GarnetxV4LinkedModule],
-) -> Result<Option<(LinkedFunctions, DynamicLibraries)>, (i32, String)> {
-    let mut lf = LinkedFunctions::new();
-    let mut dlibs = DynamicLibraries::new();
-    let mut seen_fns = std::collections::BTreeSet::new();
-    for (i, lm) in linked_slice.iter().enumerate() {
-        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
-            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
-        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
-        let Ok(llib) = Library::parse(lbytes) else {
-            return Ok(None);
-        };
-        if let Ok(lfn) = llib.function(sym) {
-            if seen_fns.insert(sym.to_owned()) {
-                lf.functions.push(LinkedFunction::new(lfn));
-            }
-            continue;
-        }
-        if let Some(stripped) = sym.strip_prefix("binfn:") {
-            if let Ok(lfn) = llib.function(stripped) {
-                if seen_fns.insert(stripped.to_owned()) {
-                    lf.functions.push(LinkedFunction::new(lfn));
-                }
-                continue;
-            }
-        }
-        let mut matched = false;
-        if let Ok(d) = DynamicLibrary::loaded(llib.clone()) {
-            dlibs.preloaded.push(d);
-            matched = true;
-        }
-        for (idx, info) in llib.functions().enumerate() {
-            if matches!(
-                info.stage,
-                FunctionStage::Visible | FunctionStage::Exported
-            ) {
-                if seen_fns.insert(info.name.to_owned()) {
-                    if let Ok(lfn) = llib.function_at(idx as u32) {
-                        lf.functions.push(LinkedFunction::new(lfn));
-                    }
-                }
-                matched = true;
-            }
-        }
-        if !matched {
-            return Ok(None);
-        }
-    }
-    Ok(Some((lf, dlibs)))
-}
-
-fn expand_linked_sources<'a>(
-    linked_slice: &'a [GarnetxV4LinkedModule],
-) -> Result<Vec<(String, &'a [u8])>, (i32, String)> {
-    use metal2vulkan_air::container::{self, FunctionStage as AirStage};
-
-    let mut out = Vec::with_capacity(linked_slice.len());
-    let mut seen = std::collections::BTreeSet::new();
-    for (i, lm) in linked_slice.iter().enumerate() {
-        let sym = read_opt_utf8(lm.symbol, lm.symbol_len, "linked.symbol")?
-            .ok_or_else(|| (GARNETX_RC_BAD_ARGS, format!("linked[{i}] missing symbol")))?;
-        let lbytes = read_bytes(lm.air, lm.air_len, "linked.air")?;
-        let mut added = false;
-        match container::parse(lbytes) {
-            Ok(container::Library::Metallib(mtlb)) => {
-                if let Some(f) = mtlb.functions.iter().find(|f| f.name == sym) {
-                    if seen.insert(sym.to_owned()) {
-                        out.push((sym.to_owned(), f.bitcode));
-                    }
-                    added = true;
-                } else if let Some(stripped) = sym.strip_prefix("binfn:") {
-                    if let Some(f) = mtlb.functions.iter().find(|f| f.name == stripped) {
-                        if seen.insert(stripped.to_owned()) {
-                            out.push((stripped.to_owned(), f.bitcode));
-                        }
-                        added = true;
-                    }
-                } else {
-                    for f in &mtlb.functions {
-                        if matches!(f.stage, AirStage::Visible | AirStage::Exported) {
-                            if seen.insert(f.name.to_owned()) {
-                                out.push((f.name.to_owned(), f.bitcode));
-                            }
-                            added = true;
-                        }
-                    }
-                }
-            }
-            Ok(container::Library::Module(_)) => {
-                if let Ok(llib) = Library::parse(lbytes) {
-                    if llib.function(sym).is_ok() {
-                        if seen.insert(sym.to_owned()) {
-                            out.push((sym.to_owned(), lbytes));
-                        }
-                        added = true;
-                    } else if let Some(stripped) = sym.strip_prefix("binfn:") {
-                        if llib.function(stripped).is_ok() {
-                            if seen.insert(stripped.to_owned()) {
-                                out.push((stripped.to_owned(), lbytes));
-                            }
-                            added = true;
-                        }
-                    } else {
-                        for info in llib.functions() {
-                            if matches!(
-                                info.stage,
-                                FunctionStage::Visible | FunctionStage::Exported
-                            ) {
-                                if seen.insert(info.name.to_owned()) {
-                                    out.push((info.name.to_owned(), lbytes));
-                                }
-                                added = true;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(_) => {}
-        }
-        if !added && seen.insert(sym.to_owned()) {
-            out.push((sym.to_owned(), lbytes));
-        }
-    }
-    Ok(out)
-}
-
 fn build_render_stage_source(
-    air_bytes: &[u8],
     func: Function,
-    linked_slice: &[GarnetxV4LinkedModule],
+    entry_cd: &CachedDecoded,
+    linked_entries: &[LinkedEntry<'_>],
     device: &Device,
     budget: &Budget,
 ) -> Result<StageSource, (i32, String)> {
-    if linked_slice.is_empty() {
+    if linked_entries.is_empty() {
         return Ok(StageSource::Function(FunctionDescriptor::new(func)));
     }
-    if let Some((lf, dlibs)) = populate_linked_library(linked_slice)? {
+    if let Some((lf, dlibs)) = populate_linked_library_resolved(linked_entries, budget)? {
         let mut fdesc = FunctionDescriptor::new(func);
         fdesc.linked = lf;
         fdesc.libraries = dlibs;
         return Ok(StageSource::Function(fdesc));
     }
     let func_name = func.info().name.to_owned();
+    let func_hash = func.info().air_hash;
+    let func_bc = func
+        .bitcode_bytes()
+        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
     let constants = FunctionConstantValues::defaults();
-    let mut entry_desc = EntryDescriptor::new(air_bytes, EntryRef::Name(&func_name));
-    let linked_bufs = expand_linked_sources(linked_slice)?;
-    for (sym, lbytes) in &linked_bufs {
-        entry_desc
-            .linked
-            .push(LinkedSource::new(sym.as_str(), lbytes, &constants));
-    }
+    let mut entry_desc = EntryDescriptor::new(func_bc, EntryRef::Name(&func_name))
+        .with_predecoded(&entry_cd.decoded)
+        .with_air_hash(func_hash);
+    let expanded = expand_linked_sources_resolved(linked_entries, budget)?;
+    push_expanded_linked(&mut entry_desc, &expanded, &constants);
     let inputs = LoweringInputs::new();
     let (compiled_res, _) = device.profile().compile_entry(&entry_desc, &inputs, budget);
     let compiled = compiled_res.map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
     Ok(StageSource::Compiled(compiled))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_render_core(
+    vert_mod: &CachedModule,
+    vname: Option<&str>,
+    vlinked_entries: &[LinkedEntry<'_>],
+    frag_mod: Option<&CachedModule>,
+    fname: Option<&str>,
+    flinked_entries: &[LinkedEntry<'_>],
+    device: &Device,
+    device_ml_rt: device_profile::GarnetProfileExtras,
+    raw_profile: &GarnetxV4DeviceProfile,
+    options: &GarnetxV4CompileOptions,
+    vertex_desc: Option<VertexDescriptor>,
+    budget: &Budget,
+    out_vert_spv: *mut *mut u8,
+    out_vert_spv_len: *mut usize,
+    out_frag_spv: *mut *mut u8,
+    out_frag_spv_len: *mut usize,
+    out_meta: *mut *mut u8,
+    out_meta_len: *mut usize,
+) -> Result<(), (i32, String)> {
+    let (vfn, vcd) = vert_mod.select_and_decode(vname, budget)?;
+    let mut caps = vcd.caps.clone();
+    let vsrc = build_render_stage_source(vfn, &vcd, vlinked_entries, device, budget)?;
+    let mut desc = RenderPipelineDescriptor::new(vsrc);
+    if let Some(vd) = vertex_desc {
+        desc.vertex_descriptor = Some(vd);
+    }
+
+    if let Some(fmod) = frag_mod {
+        let (ffn, fcd) = fmod.select_and_decode(fname, budget)?;
+        caps.merge(&fcd.caps);
+        let fsrc = build_render_stage_source(ffn, &fcd, flinked_entries, device, budget)?;
+        desc.fragment = Some(fsrc);
+    } else {
+        desc.rasterization_enabled = false;
+    }
+
+    for idx in 0..options.color_format_count as usize {
+        let raw = options.color_formats[idx];
+        if raw != 0 {
+            let pf = pixel_format_from_raw(raw)?;
+            desc.color_attachments[idx] = Some(ColorAttachmentDescriptor::new(pf));
+        }
+    }
+    if options.depth_format != 0 {
+        desc.depth_format = Some(pixel_format_from_raw(options.depth_format)?);
+    }
+    if options.stencil_format != 0 {
+        desc.stencil_format = Some(pixel_format_from_raw(options.stencil_format)?);
+    }
+    if options.raster_samples != 0 {
+        desc.raster_sample_count = options.raster_samples;
+    }
+
+    let pipeline = device
+        .compile_render_pipeline(&desc, budget)
+        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+
+    let vert_stage = pipeline
+        .stages
+        .iter()
+        .find(|s| s.stage == vk::ShaderStage::VERTEX)
+        .ok_or_else(|| {
+            (
+                GARNETX_RC_REFUSED,
+                "render pipeline produced no vertex stage".to_owned(),
+            )
+        })?;
+    let frag_stage = pipeline
+        .stages
+        .iter()
+        .find(|s| s.stage == vk::ShaderStage::FRAGMENT);
+
+    let meta = metadata::serialize_render_meta(device, raw_profile, &pipeline, &caps, device_ml_rt)
+        .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+
+    alloc_out_buffer(vert_stage.spirv_bytes(), out_vert_spv, out_vert_spv_len);
+    if let Some(fs) = frag_stage {
+        if !out_frag_spv.is_null() && !out_frag_spv_len.is_null() {
+            alloc_out_buffer(fs.spirv_bytes(), out_frag_spv, out_frag_spv_len);
+        }
+    }
+    alloc_out_buffer(meta, out_meta, out_meta_len);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1096,18 +1602,15 @@ fn translate_render_impl(
     let vertex_desc = read_vertex_descriptor(options.vertex_descriptor)?;
     let budget = options.budget();
 
-    let mut caps = air_inspect::inspect_air_bytes(vbytes)
-        .map_err(|e| (GARNETX_RC_REFUSED, e))?
-        .capabilities;
-    let vlib = Library::parse(vbytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-    let vfn = select_function(&vlib, vname)?;
-    let vsrc = build_render_stage_source(vbytes, vfn, vlinked_slice, &device, &budget)?;
-    let mut desc = RenderPipelineDescriptor::new(vsrc);
-    if let Some(vd) = vertex_desc {
-        desc.vertex_descriptor = Some(vd);
-    }
+    let vert_mod = CachedModule::parse(vbytes, &budget)?;
+    let vlinked_entries = resolve_raw_linked(vlinked_slice, &budget)?;
 
     let has_frag = !frag_air.is_null() && frag_air_len > 0;
+    let mut owned_frag_mod: Option<CachedModule> = None;
+    let mut fname: Option<&str> = None;
+    let mut flinked_entries: Vec<LinkedEntry<'_>> = Vec::new();
+    let mut shared_vert_frag = false;
+
     if has_frag {
         if out_frag_spv.is_null() || out_frag_spv_len.is_null() {
             return Err((
@@ -1116,76 +1619,47 @@ fn translate_render_impl(
             ));
         }
         let fbytes = read_bytes(frag_air, frag_air_len, "frag_air")?;
-        let fname = read_opt_utf8(frag_name, frag_name_len, "frag_name")?;
+        fname = read_opt_utf8(frag_name, frag_name_len, "frag_name")?;
         let flinked_slice = if nfrag_linked > 0 {
             unsafe { slice::from_raw_parts(frag_linked, nfrag_linked) }
         } else {
             &[]
         };
-        let fcaps = air_inspect::inspect_air_bytes(fbytes)
-            .map_err(|e| (GARNETX_RC_REFUSED, e))?
-            .capabilities;
-        caps.uses_ray_query |= fcaps.uses_ray_query;
-        caps.uses_multi_level_rt |= fcaps.uses_multi_level_rt;
-        caps.max_rt_levels = caps.max_rt_levels.max(fcaps.max_rt_levels);
-        caps.uses_curves |= fcaps.uses_curves;
-        caps.uses_motion |= fcaps.uses_motion;
-        let flib = Library::parse(fbytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-        let ffn = select_function(&flib, fname)?;
-        let fsrc = build_render_stage_source(fbytes, ffn, flinked_slice, &device, &budget)?;
-        desc.fragment = Some(fsrc);
+        if fbytes.len() == vbytes.len() && (fbytes.as_ptr() == vbytes.as_ptr() || fbytes == vbytes)
+        {
+            shared_vert_frag = true;
+        } else {
+            owned_frag_mod = Some(CachedModule::parse(fbytes, &budget)?);
+        }
+        flinked_entries = resolve_raw_linked(flinked_slice, &budget)?;
+    }
+
+    let frag_mod_ref = if shared_vert_frag {
+        Some(&vert_mod)
     } else {
-        desc.rasterization_enabled = false;
-    }
+        owned_frag_mod.as_ref()
+    };
 
-    for idx in 0..options.color_format_count as usize {
-        let raw = options.color_formats[idx];
-        if raw != 0 {
-            let pf = pixel_format_from_raw(raw)?;
-            desc.color_attachments[idx] = Some(ColorAttachmentDescriptor::new(pf));
-        }
-    }
-    if options.depth_format != 0 {
-        desc.depth_format = Some(pixel_format_from_raw(options.depth_format)?);
-    }
-    if options.stencil_format != 0 {
-        desc.stencil_format = Some(pixel_format_from_raw(options.stencil_format)?);
-    }
-    if options.raster_samples != 0 {
-        desc.raster_sample_count = options.raster_samples;
-    }
-
-    let pipeline = device
-        .compile_render_pipeline(&desc, &budget)
-        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-
-    let vert_stage = pipeline
-        .stages
-        .iter()
-        .find(|s| s.stage == vk::ShaderStage::VERTEX)
-        .ok_or_else(|| {
-            (
-                GARNETX_RC_REFUSED,
-                "render pipeline produced no vertex stage".to_owned(),
-            )
-        })?;
-    let frag_stage = pipeline
-        .stages
-        .iter()
-        .find(|s| s.stage == vk::ShaderStage::FRAGMENT);
-
-    let meta =
-        metadata::serialize_render_meta(&device, &raw_profile, &pipeline, &caps, device_ml_rt)
-            .map_err(|e| (GARNETX_RC_REFUSED, e))?;
-
-    alloc_out_buffer(vert_stage.spirv_bytes(), out_vert_spv, out_vert_spv_len);
-    if let Some(fs) = frag_stage {
-        if !out_frag_spv.is_null() && !out_frag_spv_len.is_null() {
-            alloc_out_buffer(fs.spirv_bytes(), out_frag_spv, out_frag_spv_len);
-        }
-    }
-    alloc_out_buffer(meta, out_meta, out_meta_len);
-    Ok(())
+    translate_render_core(
+        &vert_mod,
+        vname,
+        &vlinked_entries,
+        frag_mod_ref,
+        fname,
+        &flinked_entries,
+        &device,
+        device_ml_rt,
+        &raw_profile,
+        &options,
+        vertex_desc,
+        &budget,
+        out_vert_spv,
+        out_vert_spv_len,
+        out_frag_spv,
+        out_frag_spv_len,
+        out_meta,
+        out_meta_len,
+    )
 }
 
 #[no_mangle]
@@ -1276,6 +1750,123 @@ pub extern "C" fn garnetx_v4_translate_render_linked(
             nfrag_linked,
             profile,
             opts,
+            out_vert_spv,
+            out_vert_spv_len,
+            out_frag_spv,
+            out_frag_spv_len,
+            out_meta,
+            out_meta_len,
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn garnetx_v4_translate_render_modules(
+    vert_module: *const GarnetxV4Module,
+    vert_name: *const u8,
+    vert_name_len: usize,
+    vert_linked: *const GarnetxV4LinkedHandle,
+    nvert_linked: usize,
+    frag_module: *const GarnetxV4Module,
+    frag_name: *const u8,
+    frag_name_len: usize,
+    frag_linked: *const GarnetxV4LinkedHandle,
+    nfrag_linked: usize,
+    profile: *const GarnetxV4DeviceProfile,
+    opts: *const GarnetxV4CompileOptions,
+    out_vert_spv: *mut *mut u8,
+    out_vert_spv_len: *mut usize,
+    out_frag_spv: *mut *mut u8,
+    out_frag_spv_len: *mut usize,
+    out_meta: *mut *mut u8,
+    out_meta_len: *mut usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    ffi_guard(err, err_len, || {
+        if vert_module.is_null() {
+            return Err((
+                GARNETX_RC_BAD_ARGS,
+                "vert_module handle is null".to_owned(),
+            ));
+        }
+        if out_vert_spv.is_null()
+            || out_vert_spv_len.is_null()
+            || out_meta.is_null()
+            || out_meta_len.is_null()
+        {
+            return Err((GARNETX_RC_BAD_ARGS, "null output pointer".to_owned()));
+        }
+        if nvert_linked > MAX_LINKED_MODULES || (nvert_linked > 0 && vert_linked.is_null()) {
+            return Err((
+                GARNETX_RC_BAD_ARGS,
+                format!("invalid vertex linked module handle list (count={nvert_linked})"),
+            ));
+        }
+        if nfrag_linked > MAX_LINKED_MODULES || (nfrag_linked > 0 && frag_linked.is_null()) {
+            return Err((
+                GARNETX_RC_BAD_ARGS,
+                format!("invalid fragment linked module handle list (count={nfrag_linked})"),
+            ));
+        }
+        unsafe {
+            *out_vert_spv = ptr::null_mut();
+            *out_vert_spv_len = 0;
+            if !out_frag_spv.is_null() {
+                *out_frag_spv = ptr::null_mut();
+            }
+            if !out_frag_spv_len.is_null() {
+                *out_frag_spv_len = 0;
+            }
+            *out_meta = ptr::null_mut();
+            *out_meta_len = 0;
+        }
+        let vname = read_opt_utf8(vert_name, vert_name_len, "vert_name")?;
+        let vlinked_slice = if nvert_linked > 0 {
+            unsafe { slice::from_raw_parts(vert_linked, nvert_linked) }
+        } else {
+            &[]
+        };
+        let (device, device_ml_rt, raw_profile) = read_profile(profile)?;
+        let options = read_options(opts)?;
+        let vertex_desc = read_vertex_descriptor(options.vertex_descriptor)?;
+        let budget = options.budget();
+
+        let vert_mod = unsafe { &(*vert_module).inner };
+        let vlinked_entries = resolve_handle_linked(vlinked_slice)?;
+
+        let (frag_mod, fname, flinked_entries) = if !frag_module.is_null() {
+            if out_frag_spv.is_null() || out_frag_spv_len.is_null() {
+                return Err((
+                    GARNETX_RC_BAD_ARGS,
+                    "frag_module provided without out_frag_spv outputs".to_owned(),
+                ));
+            }
+            let fname = read_opt_utf8(frag_name, frag_name_len, "frag_name")?;
+            let flinked_slice = if nfrag_linked > 0 {
+                unsafe { slice::from_raw_parts(frag_linked, nfrag_linked) }
+            } else {
+                &[]
+            };
+            let flinked_entries = resolve_handle_linked(flinked_slice)?;
+            (Some(unsafe { &*(*frag_module).inner }), fname, flinked_entries)
+        } else {
+            (None, None, Vec::new())
+        };
+
+        translate_render_core(
+            vert_mod,
+            vname,
+            &vlinked_entries,
+            frag_mod,
+            fname,
+            &flinked_entries,
+            &device,
+            device_ml_rt,
+            &raw_profile,
+            &options,
+            vertex_desc,
+            &budget,
             out_vert_spv,
             out_vert_spv_len,
             out_frag_spv,
@@ -1558,7 +2149,9 @@ pub extern "C" fn garnetx_v4_lower_rt_stage(
         let sym = read_opt_utf8(symbol, symbol_len, "symbol")?
             .ok_or_else(|| (GARNETX_RC_BAD_ARGS, "symbol is required".to_owned()))?;
         let (device, _, prof) = read_profile(profile)?;
-        let budget = Budget::with_deadline(Instant::now().checked_add(Duration::from_millis(20_000)));
+        let budget = Budget::with_deadline(
+            Instant::now().checked_add(Duration::from_millis(u64::from(DEFAULT_TIMEOUT_MS))),
+        );
         let out = rt_pipeline::lower_rt_stage(
             air_bytes,
             sym,
@@ -3207,5 +3800,918 @@ if.end:
         garnetx_free(vspv1, vlen1);
         garnetx_free(fspv1, flen1);
         garnetx_free(meta1, mlen1);
+    }
+
+    fn simple_compute_ll(entry: &str, addend: u32) -> String {
+        format!(
+            r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @{entry}(ptr addrspace(1) %out, i32 %tid) {{
+entry:
+  %idx = zext i32 %tid to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx
+  %v = add i32 %tid, {addend}
+  store i32 %v, ptr addrspace(1) %p, align 4
+  ret void
+}}
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @{entry}, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
+!4 = !{{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+!air.version = !{{!90}}
+!air.language_version = !{{!91}}
+!90 = !{{i32 2, i32 8, i32 0}}
+!91 = !{{!"Metal", i32 3, i32 1, i32 0}}
+"#
+        )
+    }
+
+    fn linked_compute_pair_ll() -> (String, String) {
+        let helper = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define i32 @helper_scale(i32 %x) {
+entry:
+  %y = mul i32 %x, 3
+  %z = add i32 %y, 7
+  ret i32 %z
+}
+
+!air.visible = !{!0}
+!0 = !{ptr @helper_scale, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.visible_output", !"air.arg_type_name", !"uint"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#
+        .to_owned();
+
+        let caller = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+declare i32 @helper_scale(i32)
+
+define void @caller_kernel(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx
+  %v = call i32 @helper_scale(i32 %tid)
+  store i32 %v, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @caller_kernel, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!air.visible_function_references = !{!10}
+!10 = !{!"air.visible_function_reference", ptr @helper_scale, !"helper_scale"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#
+        .to_owned();
+        (caller, helper)
+    }
+
+    #[test]
+    fn folded_matmul2d_in_translate_stage_matches_direct_emitter_and_honors_opt_out() {
+        let mut prof = GarnetxV4DeviceProfile::default_radv();
+        prof.feature_flags |=
+            device_profile::FEAT_COOPERATIVE_MATRIX | device_profile::FEAT_SHADER_FLOAT8;
+        let opts = GarnetxV4CompileOptions::default();
+
+        // Both F1 (FP16) and F2 (FP8 K-loop) fold identically through translate_stage.
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "gemm_f1",
+                assemble_ir_to_bitcode(&f1_matmul2d_ll(
+                    "gemm_f1",
+                    32,
+                    32,
+                    0,
+                    2,
+                    "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
+                    ["half", "half", "float"],
+                )),
+            ),
+            ("f2_e4m3_gemm", assemble_ir_to_bitcode(f2_e4m3_kloop_ll())),
+        ];
+
+        for (name, bc) in &cases {
+            let mut d_spv: *mut u8 = ptr::null_mut();
+            let mut d_spv_len = 0usize;
+            let mut d_meta: *mut u8 = ptr::null_mut();
+            let mut d_meta_len = 0usize;
+            let mut err = [0i8; 256];
+            let rc_direct = unsafe {
+                garnetx_v4_translate_matmul2d(
+                    bc.as_ptr(),
+                    bc.len(),
+                    name.as_ptr(),
+                    name.len(),
+                    &prof,
+                    &mut d_spv,
+                    &mut d_spv_len,
+                    &mut d_meta,
+                    &mut d_meta_len,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc_direct, GARNETX_RC_OK);
+
+            let mut f_spv: *mut u8 = ptr::null_mut();
+            let mut f_spv_len = 0usize;
+            let mut f_meta: *mut u8 = ptr::null_mut();
+            let mut f_meta_len = 0usize;
+            let rc_folded = garnetx_v4_translate_stage(
+                bc.as_ptr(),
+                bc.len(),
+                name.as_ptr(),
+                name.len(),
+                ptr::null(),
+                0,
+                &prof,
+                &opts,
+                &mut f_spv,
+                &mut f_spv_len,
+                &mut f_meta,
+                &mut f_meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(
+                rc_folded,
+                GARNETX_RC_OK,
+                "folded translate_stage failed for {name}: {}",
+                unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+            );
+
+            let d_spv_bytes = unsafe { slice::from_raw_parts(d_spv, d_spv_len) };
+            let f_spv_bytes = unsafe { slice::from_raw_parts(f_spv, f_spv_len) };
+            let d_meta_bytes = unsafe { slice::from_raw_parts(d_meta, d_meta_len) };
+            let f_meta_bytes = unsafe { slice::from_raw_parts(f_meta, f_meta_len) };
+            assert_eq!(f_spv_bytes, d_spv_bytes, "folded SPIR-V diverged for {name}");
+            assert_eq!(f_meta_bytes, d_meta_bytes, "folded meta diverged for {name}");
+            check_spv_header_and_val(f_spv_bytes);
+
+            // Also verify cached module handle produces identical folded output.
+            let mut mhandle: *mut GarnetxV4Module = ptr::null_mut();
+            assert_eq!(
+                garnetx_v4_module_create(
+                    bc.as_ptr(),
+                    bc.len(),
+                    &mut mhandle,
+                    err.as_mut_ptr(),
+                    err.len()
+                ),
+                GARNETX_RC_OK
+            );
+            let mut h_spv: *mut u8 = ptr::null_mut();
+            let mut h_spv_len = 0usize;
+            let mut h_meta: *mut u8 = ptr::null_mut();
+            let mut h_meta_len = 0usize;
+            let rc_handle = garnetx_v4_translate_stage_modules(
+                mhandle,
+                name.as_ptr(),
+                name.len(),
+                ptr::null(),
+                0,
+                &prof,
+                &opts,
+                &mut h_spv,
+                &mut h_spv_len,
+                &mut h_meta,
+                &mut h_meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc_handle, GARNETX_RC_OK);
+            assert_eq!(
+                unsafe { slice::from_raw_parts(h_spv, h_spv_len) },
+                d_spv_bytes
+            );
+            assert_eq!(
+                unsafe { slice::from_raw_parts(h_meta, h_meta_len) },
+                d_meta_bytes
+            );
+            garnetx_free(h_spv, h_spv_len);
+            garnetx_free(h_meta, h_meta_len);
+            garnetx_v4_module_destroy(mhandle);
+
+            garnetx_free(d_spv, d_spv_len);
+            garnetx_free(d_meta, d_meta_len);
+            garnetx_free(f_spv, f_spv_len);
+            garnetx_free(f_meta, f_meta_len);
+        }
+
+        // GARNETX_V4_OPT_NO_FOLD_MATMUL2D bypasses folded WMMA emitter cleanly.
+        let mut no_fold_opts = GarnetxV4CompileOptions::default();
+        no_fold_opts.flags = GARNETX_V4_OPT_NO_FOLD_MATMUL2D;
+        let (name, bc) = &cases[0];
+        let mut spv: *mut u8 = ptr::null_mut();
+        let mut spv_len = 0usize;
+        let mut meta: *mut u8 = ptr::null_mut();
+        let mut meta_len = 0usize;
+        let mut err = [0i8; 256];
+        let rc_no_fold = garnetx_v4_translate_stage(
+            bc.as_ptr(),
+            bc.len(),
+            name.as_ptr(),
+            name.len(),
+            ptr::null(),
+            0,
+            &prof,
+            &no_fold_opts,
+            &mut spv,
+            &mut spv_len,
+            &mut meta,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        // Normal lowering refuses opaque tensor_ops, proving the folded fast path was skipped.
+        assert_eq!(rc_no_fold, GARNETX_RC_REFUSED);
+        assert!(spv.is_null() && meta.is_null());
+    }
+
+    #[test]
+    fn multifunction_metallib_decodes_only_requested_function_and_scales_linearly() {
+        use metal2vulkan_devtools::metallib::{metallib_linked, wrap, MtlbFunction, MtlbLinkage};
+
+        let mut bcs: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..16u32 {
+            let name = format!("kern_{i}");
+            let bc = assemble_ir_to_bitcode(&simple_compute_ll(&name, i + 1));
+            bcs.push((name, bc));
+        }
+        // Append a valid-magic but corrupt-body bitcode entry at index 16: single-function
+        // decode must never touch unrelated functions when translating kern_0..kern_15.
+        let bogus_bc = vec![0x42u8, 0x43, 0xC0, 0xDE, 0xFF, 0xFF, 0xFF, 0xFF];
+        let mut funcs: Vec<MtlbFunction<'_>> = bcs
+            .iter()
+            .map(|(n, bc)| MtlbFunction {
+                name: n.as_str(),
+                type_code: 2,
+                bitcode: wrap(bc),
+                constants: Vec::new(),
+                public: Vec::new(),
+                tags: Vec::new(),
+            })
+            .collect();
+        funcs.push(MtlbFunction {
+            name: "broken_unused_kern",
+            type_code: 2,
+            bitcode: wrap(&bogus_bc),
+            constants: Vec::new(),
+            public: Vec::new(),
+            tags: Vec::new(),
+        });
+        let mtlb = metallib_linked(&funcs, &MtlbLinkage::default());
+
+        let prof = GarnetxV4DeviceProfile::default_radv();
+        let opts = GarnetxV4CompileOptions::default();
+        let mut err = [0i8; 256];
+
+        // 1. Raw translate_stage on kern_0 succeeds despite broken_unused_kern in the container.
+        let (mut raw_spv, mut raw_spv_len) = (ptr::null_mut(), 0usize);
+        let (mut raw_meta, mut raw_meta_len) = (ptr::null_mut(), 0usize);
+        let rc_raw = garnetx_v4_translate_stage(
+            mtlb.as_ptr(),
+            mtlb.len(),
+            b"kern_0".as_ptr(),
+            6,
+            ptr::null(),
+            0,
+            &prof,
+            &opts,
+            &mut raw_spv,
+            &mut raw_spv_len,
+            &mut raw_meta,
+            &mut raw_meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc_raw,
+            GARNETX_RC_OK,
+            "metallib raw translate failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        let raw_spv_vec = unsafe { slice::from_raw_parts(raw_spv, raw_spv_len) }.to_vec();
+        let raw_meta_vec = unsafe { slice::from_raw_parts(raw_meta, raw_meta_len) }.to_vec();
+        check_spv_header_and_val(&raw_spv_vec);
+        garnetx_free(raw_spv, raw_spv_len);
+        garnetx_free(raw_meta, raw_meta_len);
+
+        // 2. Module handle parses metallib header with 0 slots decoded; translating kern_0 decodes
+        //    only slot 0, and translating all 16 functions decodes exactly 16 slots.
+        let mut handle: *mut GarnetxV4Module = ptr::null_mut();
+        assert_eq!(
+            garnetx_v4_module_create(
+                mtlb.as_ptr(),
+                mtlb.len(),
+                &mut handle,
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        let cached = unsafe { &(*handle).inner };
+        assert!(cached.whole.is_none(), "metallib must use lazy per-function slots");
+        assert_eq!(cached.slots.len(), 17);
+        assert_eq!(
+            cached.slots.iter().filter(|s| s.get().is_some()).count(),
+            0,
+            "module_create must not eagerly decode metallib functions"
+        );
+
+        let (mut h_spv, mut h_spv_len) = (ptr::null_mut(), 0usize);
+        let (mut h_meta, mut h_meta_len) = (ptr::null_mut(), 0usize);
+        assert_eq!(
+            garnetx_v4_translate_stage_modules(
+                handle,
+                b"kern_0".as_ptr(),
+                6,
+                ptr::null(),
+                0,
+                &prof,
+                &opts,
+                &mut h_spv,
+                &mut h_spv_len,
+                &mut h_meta,
+                &mut h_meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(
+            unsafe { slice::from_raw_parts(h_spv, h_spv_len) },
+            raw_spv_vec.as_slice()
+        );
+        assert_eq!(
+            unsafe { slice::from_raw_parts(h_meta, h_meta_len) },
+            raw_meta_vec.as_slice()
+        );
+        garnetx_free(h_spv, h_spv_len);
+        garnetx_free(h_meta, h_meta_len);
+        assert_eq!(
+            cached.slots.iter().filter(|s| s.get().is_some()).count(),
+            1,
+            "translating one function must decode exactly one metallib slot"
+        );
+
+        for (name, _) in &bcs[1..] {
+            let (mut s, mut sl) = (ptr::null_mut(), 0usize);
+            let (mut m, mut ml) = (ptr::null_mut(), 0usize);
+            assert_eq!(
+                garnetx_v4_translate_stage_modules(
+                    handle,
+                    name.as_ptr(),
+                    name.len(),
+                    ptr::null(),
+                    0,
+                    &prof,
+                    &opts,
+                    &mut s,
+                    &mut sl,
+                    &mut m,
+                    &mut ml,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                GARNETX_RC_OK
+            );
+            garnetx_free(s, sl);
+            garnetx_free(m, ml);
+        }
+        assert_eq!(
+            cached.slots.iter().filter(|s| s.get().is_some()).count(),
+            16
+        );
+        assert!(cached.slots[16].get().is_none());
+        garnetx_v4_module_destroy(handle);
+    }
+
+    #[test]
+    fn module_handle_stage_and_render_match_raw_and_fresh_decode_bit_for_bit() {
+        let prof = GarnetxV4DeviceProfile::default_radv();
+        let opts = GarnetxV4CompileOptions::default();
+        let mut err = [0i8; 256];
+
+        // 1. Linked compute: raw bytes vs cached module handles vs fresh Library::parse.
+        let (caller_ll, helper_ll) = linked_compute_pair_ll();
+        let caller_bc = assemble_ir_to_bitcode(&caller_ll);
+        let helper_bc = assemble_ir_to_bitcode(&helper_ll);
+
+        let raw_linked = GarnetxV4LinkedModule {
+            symbol: b"helper_scale".as_ptr(),
+            symbol_len: 12,
+            air: helper_bc.as_ptr(),
+            air_len: helper_bc.len(),
+        };
+        let (mut r_spv, mut r_spv_len) = (ptr::null_mut(), 0usize);
+        let (mut r_meta, mut r_meta_len) = (ptr::null_mut(), 0usize);
+        assert_eq!(
+            garnetx_v4_translate_stage(
+                caller_bc.as_ptr(),
+                caller_bc.len(),
+                b"caller_kernel".as_ptr(),
+                13,
+                &raw_linked,
+                1,
+                &prof,
+                &opts,
+                &mut r_spv,
+                &mut r_spv_len,
+                &mut r_meta,
+                &mut r_meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+        let r_spv_bytes = unsafe { slice::from_raw_parts(r_spv, r_spv_len) }.to_vec();
+        let r_meta_bytes = unsafe { slice::from_raw_parts(r_meta, r_meta_len) }.to_vec();
+        check_spv_header_and_val(&r_spv_bytes);
+        garnetx_free(r_spv, r_spv_len);
+        garnetx_free(r_meta, r_meta_len);
+
+        // Fresh Shared::Nothing compile via Library::parse must be bit-identical.
+        let (dev, _, _) = read_profile(&prof).unwrap();
+        let fresh_caller = Library::parse(&caller_bc).unwrap().function("caller_kernel").unwrap();
+        let fresh_helper = Library::parse(&helper_bc).unwrap().function("helper_scale").unwrap();
+        let mut fdesc = FunctionDescriptor::new(fresh_caller);
+        fdesc.linked.functions.push(LinkedFunction::new(fresh_helper));
+        let fresh_pipe = dev
+            .compile_compute_pipeline(
+                &ComputePipelineDescriptor::new(StageSource::Function(fdesc)),
+                &Budget::standard(),
+            )
+            .unwrap();
+        assert_eq!(r_spv_bytes, fresh_pipe.stage.spirv_bytes());
+
+        // Cached handles path must be bit-identical for both SPIR-V and meta JSON.
+        let mut caller_h: *mut GarnetxV4Module = ptr::null_mut();
+        let mut helper_h: *mut GarnetxV4Module = ptr::null_mut();
+        assert_eq!(
+            garnetx_v4_module_create(
+                caller_bc.as_ptr(),
+                caller_bc.len(),
+                &mut caller_h,
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(
+            garnetx_v4_module_create(
+                helper_bc.as_ptr(),
+                helper_bc.len(),
+                &mut helper_h,
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        let h_linked = GarnetxV4LinkedHandle {
+            symbol: b"helper_scale".as_ptr(),
+            symbol_len: 12,
+            module: helper_h,
+        };
+        let (mut m_spv, mut m_spv_len) = (ptr::null_mut(), 0usize);
+        let (mut m_meta, mut m_meta_len) = (ptr::null_mut(), 0usize);
+        assert_eq!(
+            garnetx_v4_translate_stage_modules(
+                caller_h,
+                b"caller_kernel".as_ptr(),
+                13,
+                &h_linked,
+                1,
+                &prof,
+                &opts,
+                &mut m_spv,
+                &mut m_spv_len,
+                &mut m_meta,
+                &mut m_meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(unsafe { slice::from_raw_parts(m_spv, m_spv_len) }, r_spv_bytes.as_slice());
+        assert_eq!(unsafe { slice::from_raw_parts(m_meta, m_meta_len) }, r_meta_bytes.as_slice());
+        garnetx_free(m_spv, m_spv_len);
+        garnetx_free(m_meta, m_meta_len);
+
+        // Wide-buffers custom_inputs path with handles vs raw bytes must also be bit-identical.
+        let mut wb_opts = GarnetxV4CompileOptions::default();
+        wb_opts.flags = GARNETX_V4_OPT_WIDE_BUFFERS;
+        let (mut wb_r_spv, mut wb_r_spv_len) = (ptr::null_mut(), 0usize);
+        let (mut wb_r_meta, mut wb_r_meta_len) = (ptr::null_mut(), 0usize);
+        assert_eq!(
+            garnetx_v4_translate_stage(
+                caller_bc.as_ptr(),
+                caller_bc.len(),
+                b"caller_kernel".as_ptr(),
+                13,
+                &raw_linked,
+                1,
+                &prof,
+                &wb_opts,
+                &mut wb_r_spv,
+                &mut wb_r_spv_len,
+                &mut wb_r_meta,
+                &mut wb_r_meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+        let (mut wb_h_spv, mut wb_h_spv_len) = (ptr::null_mut(), 0usize);
+        let (mut wb_h_meta, mut wb_h_meta_len) = (ptr::null_mut(), 0usize);
+        assert_eq!(
+            garnetx_v4_translate_stage_modules(
+                caller_h,
+                b"caller_kernel".as_ptr(),
+                13,
+                &h_linked,
+                1,
+                &prof,
+                &wb_opts,
+                &mut wb_h_spv,
+                &mut wb_h_spv_len,
+                &mut wb_h_meta,
+                &mut wb_h_meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(
+            unsafe { slice::from_raw_parts(wb_h_spv, wb_h_spv_len) },
+            unsafe { slice::from_raw_parts(wb_r_spv, wb_r_spv_len) }
+        );
+        assert_eq!(
+            unsafe { slice::from_raw_parts(wb_h_meta, wb_h_meta_len) },
+            unsafe { slice::from_raw_parts(wb_r_meta, wb_r_meta_len) }
+        );
+        garnetx_free(wb_r_spv, wb_r_spv_len);
+        garnetx_free(wb_r_meta, wb_r_meta_len);
+        garnetx_free(wb_h_spv, wb_h_spv_len);
+        garnetx_free(wb_h_meta, wb_h_meta_len);
+        garnetx_v4_module_destroy(caller_h);
+        garnetx_v4_module_destroy(helper_h);
+
+        // 2. Render pipeline (shared vert+frag module & vertex-only frag_module==NULL).
+        let render_ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+%vout = type { <4 x float> }
+
+define %vout @vs_main(i32 %vid) {
+entry:
+  ret %vout { <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0> }
+}
+
+define <4 x float> @fs_main() {
+entry:
+  ret <4 x float> <float 1.0, float 0.5, float 0.25, float 1.0>
+}
+
+!air.vertex = !{!0}
+!air.fragment = !{!10}
+!0 = !{ptr @vs_main, !1, !2}
+!1 = !{!3}
+!2 = !{!4}
+!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.vertex_id"}
+!10 = !{ptr @fs_main, !11, !12}
+!11 = !{!13}
+!12 = !{}
+!13 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+        let render_bc = assemble_ir_to_bitcode(render_ll);
+        let mut ropts = GarnetxV4CompileOptions::default();
+        ropts.color_format_count = 1;
+        ropts.color_formats[0] = 80; // BGRA8Unorm
+
+        let (mut rv, mut rvl, mut rf, mut rfl, mut rm, mut rml) =
+            (ptr::null_mut(), 0, ptr::null_mut(), 0, ptr::null_mut(), 0);
+        assert_eq!(
+            garnetx_v4_translate_render(
+                render_bc.as_ptr(),
+                render_bc.len(),
+                b"vs_main".as_ptr(),
+                7,
+                render_bc.as_ptr(),
+                render_bc.len(),
+                b"fs_main".as_ptr(),
+                7,
+                &prof,
+                &ropts,
+                &mut rv,
+                &mut rvl,
+                &mut rf,
+                &mut rfl,
+                &mut rm,
+                &mut rml,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+
+        let mut render_h: *mut GarnetxV4Module = ptr::null_mut();
+        assert_eq!(
+            garnetx_v4_module_create(
+                render_bc.as_ptr(),
+                render_bc.len(),
+                &mut render_h,
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        let (mut hv, mut hvl, mut hf, mut hfl, mut hm, mut hml) =
+            (ptr::null_mut(), 0, ptr::null_mut(), 0, ptr::null_mut(), 0);
+        assert_eq!(
+            garnetx_v4_translate_render_modules(
+                render_h,
+                b"vs_main".as_ptr(),
+                7,
+                ptr::null(),
+                0,
+                render_h,
+                b"fs_main".as_ptr(),
+                7,
+                ptr::null(),
+                0,
+                &prof,
+                &ropts,
+                &mut hv,
+                &mut hvl,
+                &mut hf,
+                &mut hfl,
+                &mut hm,
+                &mut hml,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(unsafe { slice::from_raw_parts(hv, hvl) }, unsafe { slice::from_raw_parts(rv, rvl) });
+        assert_eq!(unsafe { slice::from_raw_parts(hf, hfl) }, unsafe { slice::from_raw_parts(rf, rfl) });
+        assert_eq!(unsafe { slice::from_raw_parts(hm, hml) }, unsafe { slice::from_raw_parts(rm, rml) });
+        garnetx_free(rv, rvl);
+        garnetx_free(rf, rfl);
+        garnetx_free(rm, rml);
+        garnetx_free(hv, hvl);
+        garnetx_free(hf, hfl);
+        garnetx_free(hm, hml);
+
+        // Vertex-only render pipeline (frag_module == NULL).
+        let (mut vo_v, mut vo_vl, mut vo_m, mut vo_ml) = (ptr::null_mut(), 0, ptr::null_mut(), 0);
+        assert_eq!(
+            garnetx_v4_translate_render_modules(
+                render_h,
+                b"vs_main".as_ptr(),
+                7,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                &prof,
+                &opts,
+                &mut vo_v,
+                &mut vo_vl,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut vo_m,
+                &mut vo_ml,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_OK
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(vo_v, vo_vl) });
+        garnetx_free(vo_v, vo_vl);
+        garnetx_free(vo_m, vo_ml);
+        garnetx_v4_module_destroy(render_h);
+    }
+
+    #[test]
+    fn module_handle_lifecycle_bad_args_and_concurrent_sharing() {
+        let mut err = [0i8; 256];
+        // Destroying NULL must be a safe no-op.
+        garnetx_v4_module_destroy(ptr::null_mut());
+
+        // Bad args on module_create / translate_*_modules.
+        assert_eq!(
+            garnetx_v4_module_create(ptr::null(), 0, ptr::null_mut(), err.as_mut_ptr(), err.len()),
+            GARNETX_RC_BAD_ARGS
+        );
+        let mut out_h: *mut GarnetxV4Module = ptr::null_mut();
+        assert_eq!(
+            garnetx_v4_module_create(b"not-air".as_ptr(), 7, &mut out_h, err.as_mut_ptr(), err.len()),
+            GARNETX_RC_REFUSED
+        );
+        assert!(out_h.is_null());
+
+        let (mut s, mut sl, mut m, mut ml) = (ptr::null_mut(), 0, ptr::null_mut(), 0);
+        assert_eq!(
+            garnetx_v4_translate_stage_modules(
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut s,
+                &mut sl,
+                &mut m,
+                &mut ml,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_BAD_ARGS
+        );
+        assert_eq!(
+            garnetx_v4_translate_render_modules(
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut s,
+                &mut sl,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut m,
+                &mut ml,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_BAD_ARGS
+        );
+
+        // Share cached entry + linked handles across 8 concurrent threads.
+        let (caller_ll, helper_ll) = linked_compute_pair_ll();
+        let caller_bc = assemble_ir_to_bitcode(&caller_ll);
+        let helper_bc = assemble_ir_to_bitcode(&helper_ll);
+        let mut caller_h: *mut GarnetxV4Module = ptr::null_mut();
+        let mut helper_h: *mut GarnetxV4Module = ptr::null_mut();
+        assert_eq!(
+            garnetx_v4_module_create(
+                caller_bc.as_ptr(),
+                caller_bc.len(),
+                &mut caller_h,
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(
+            garnetx_v4_module_create(
+                helper_bc.as_ptr(),
+                helper_bc.len(),
+                &mut helper_h,
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+
+        // Null linked.module rejected cleanly.
+        let bad_linked = GarnetxV4LinkedHandle {
+            symbol: b"helper_scale".as_ptr(),
+            symbol_len: 12,
+            module: ptr::null(),
+        };
+        assert_eq!(
+            garnetx_v4_translate_stage_modules(
+                caller_h,
+                b"caller_kernel".as_ptr(),
+                13,
+                &bad_linked,
+                1,
+                ptr::null(),
+                ptr::null(),
+                &mut s,
+                &mut sl,
+                &mut m,
+                &mut ml,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            GARNETX_RC_BAD_ARGS
+        );
+
+        let caller_addr = caller_h as usize;
+        let helper_addr = helper_h as usize;
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let ch = caller_addr as *const GarnetxV4Module;
+                    let hh = helper_addr as *const GarnetxV4Module;
+                    let prof = GarnetxV4DeviceProfile::default_radv();
+                    let opts = GarnetxV4CompileOptions::default();
+                    let linked = GarnetxV4LinkedHandle {
+                        symbol: b"helper_scale".as_ptr(),
+                        symbol_len: 12,
+                        module: hh,
+                    };
+                    let mut first: Option<(Vec<u8>, Vec<u8>)> = None;
+                    for _ in 0..4 {
+                        let (mut spv, mut spv_len) = (ptr::null_mut(), 0usize);
+                        let (mut meta, mut meta_len) = (ptr::null_mut(), 0usize);
+                        let mut e = [0i8; 256];
+                        let rc = garnetx_v4_translate_stage_modules(
+                            ch,
+                            b"caller_kernel".as_ptr(),
+                            13,
+                            &linked,
+                            1,
+                            &prof,
+                            &opts,
+                            &mut spv,
+                            &mut spv_len,
+                            &mut meta,
+                            &mut meta_len,
+                            e.as_mut_ptr(),
+                            e.len(),
+                        );
+                        assert_eq!(rc, GARNETX_RC_OK);
+                        let pair = (
+                            unsafe { slice::from_raw_parts(spv, spv_len) }.to_vec(),
+                            unsafe { slice::from_raw_parts(meta, meta_len) }.to_vec(),
+                        );
+                        garnetx_free(spv, spv_len);
+                        garnetx_free(meta, meta_len);
+                        if let Some(ref expected) = first {
+                            assert_eq!(&pair, expected);
+                        } else {
+                            first = Some(pair);
+                        }
+                    }
+                    first.unwrap()
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for pair in &results[1..] {
+            assert_eq!(pair, &results[0]);
+        }
+        garnetx_v4_module_destroy(caller_h);
+        garnetx_v4_module_destroy(helper_h);
+    }
+
+    #[test]
+    fn compile_options_default_timeout_and_explicit_override() {
+        let def = GarnetxV4CompileOptions::default();
+        assert_eq!(def.timeout_ms, DEFAULT_TIMEOUT_MS);
+        assert!(DEFAULT_TIMEOUT_MS >= 45_000);
+
+        let mut zero_opts = def;
+        zero_opts.timeout_ms = 0;
+        let now = Instant::now();
+        let b_zero = zero_opts.budget();
+        let rem_zero = b_zero.deadline.expect("deadline").saturating_duration_since(now);
+        assert!(rem_zero >= Duration::from_secs(40));
+
+        let mut custom = def;
+        custom.timeout_ms = 1_500;
+        let b_custom = custom.budget();
+        let rem_custom = b_custom.deadline.expect("deadline").saturating_duration_since(now);
+        assert!(rem_custom <= Duration::from_secs(3));
     }
 }

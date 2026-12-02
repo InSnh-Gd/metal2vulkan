@@ -678,6 +678,7 @@ fn a_linked_function_s_constexpr_sampler_is_numbered() {
             ..sample.key
         },
         bitcode: sample.bitcode,
+        predecoded: None,
     };
     let d = compile(SAMPLING, &[private]);
     assert_eq!(d.interface.numbered_samplers, [sampler]);

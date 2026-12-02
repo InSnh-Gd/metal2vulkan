@@ -46,6 +46,8 @@ pub struct EntryDescriptor<'a> {
     /// `MTLLinkedFunctions.functions`: the functions that resolve the entry's visible-function
     /// references.
     pub linked: Vec<LinkedSource<'a>>,
+    predecoded: Option<&'a crate::air::Decoded>,
+    air_hash: Option<crate::cache::Hash256>,
 }
 
 impl<'a> EntryDescriptor<'a> {
@@ -56,22 +58,42 @@ impl<'a> EntryDescriptor<'a> {
             entry,
             constants: FunctionConstantValues::defaults(),
             linked: Vec::new(),
+            predecoded: None,
+            air_hash: None,
         }
     }
 
+    /// Attach a pre-decoded AIR module so [`DeviceProfile::compile_entry`] reuses it via
+    /// `Shared::Predecoded` instead of decoding `bitcode` again.
+    pub fn with_predecoded(mut self, decoded: &'a crate::air::Decoded) -> EntryDescriptor<'a> {
+        self.predecoded = Some(decoded);
+        self
+    }
+
+    /// Attach a precomputed SHA-256 of `bitcode` to avoid re-hashing on compile.
+    pub fn with_air_hash(mut self, hash: crate::cache::Hash256) -> EntryDescriptor<'a> {
+        self.air_hash = Some(hash);
+        self
+    }
+
     /// The compile request of the entry under `inputs`. A bare module has no library to state
-    /// its AIR hash, so the request hashes it here, as the compile did before.
+    /// its AIR hash, so the request hashes it here unless one was supplied.
     fn request(&self, inputs: InputsFrom<'a>) -> Request<'_> {
         Request {
             bitcode: self.bitcode,
-            air_hash: crate::air::container::sha256(self.bitcode),
+            air_hash: self
+                .air_hash
+                .unwrap_or_else(|| crate::air::container::sha256(self.bitcode)),
             entry: self.entry,
             container: None,
             consts: &self.constants,
             linked: &self.linked,
             dynamic: super::DynamicOrder::default(),
             inputs,
-            shared: super::Shared::Nothing,
+            shared: match self.predecoded {
+                Some(d) => super::Shared::Predecoded(d),
+                None => super::Shared::Nothing,
+            },
         }
     }
 }
