@@ -50,8 +50,10 @@ pub const FEAT_SHADER_FLOAT8: u64 = 1 << 33;
 pub const FEAT_FRAGMENT_SHADER_BARYCENTRIC: u64 = 1 << 34;
 pub const FEAT_SHADER_RESOURCE_RESIDENCY: u64 = 1 << 35;
 pub const FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK: u64 = 1 << 36;
+pub const FEAT_NO_STORAGE_IMAGE_MULTISAMPLE: u64 = 1 << 37;
+pub const FEAT_DYNAMIC_RENDERING_LOCAL_READ: u64 = 1 << 38;
 
-const KNOWN_FEATURE_MASK: u64 = (1 << 37) - 1;
+const KNOWN_FEATURE_MASK: u64 = (1 << 39) - 1;
 const FEAT_MATRIX_MASK: u64 =
     FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
 
@@ -238,7 +240,6 @@ pub fn build_device(
         VkFeature::SamplerFilterMinmax,
         VkFeature::SamplerMirrorClampToEdge,
         VkFeature::ShaderStorageImageExtendedFormats,
-        VkFeature::ShaderStorageImageMultisample,
         VkFeature::ShaderDemoteToHelperInvocation,
         VkFeature::ShaderTerminateInvocation,
         VkFeature::ExtendedDynamicState,
@@ -421,6 +422,22 @@ pub fn build_device(
             VkFeature::FragmentShaderPixelInterlock,
         );
     }
+    if (f & FEAT_NO_STORAGE_IMAGE_MULTISAMPLE) == 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderStorageImageMultisample,
+        );
+    }
+    if (f & FEAT_DYNAMIC_RENDERING_LOCAL_READ) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::DynamicRenderingLocalRead,
+        );
+    }
 
     desc.features = features;
     desc.extensions = extensions;
@@ -546,7 +563,11 @@ pub fn build_device(
     limits.framebuffer_integer_color_sample_counts = samples;
     limits.framebuffer_stencil_sample_counts = samples;
     limits.framebuffer_no_attachments_sample_counts = samples;
-    limits.storage_image_sample_counts = samples;
+    limits.storage_image_sample_counts = if (f & FEAT_NO_STORAGE_IMAGE_MULTISAMPLE) != 0 {
+        vk::SampleCountFlags::COUNT_1
+    } else {
+        samples
+    };
     limits.max_multiview_view_count = 8;
     limits.max_multiview_instance_index = (1 << 27) - 1;
     limits.max_framebuffer_width = 16384;
@@ -747,6 +768,8 @@ mod tests {
             FEAT_FRAGMENT_SHADER_BARYCENTRIC,
             FEAT_SHADER_RESOURCE_RESIDENCY,
             FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK,
+            FEAT_NO_STORAGE_IMAGE_MULTISAMPLE,
+            FEAT_DYNAMIC_RENDERING_LOCAL_READ,
             FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8,
         ] {
             let mut p = base_p;
@@ -760,10 +783,168 @@ mod tests {
             seen.push(fp);
         }
 
-        // Unknown feature bits above bit 36 remain rejected.
+        // Unknown feature bits above bit 38 remain rejected.
         let mut bad = base_p;
-        bad.feature_flags |= 1u64 << 37;
+        bad.feature_flags |= 1u64 << 39;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn default_radv_preserves_abi_v4_defaults_and_prepatch_fingerprint() {
+        assert_eq!(GARNETX_ABI_VERSION, 4);
+        assert_eq!(size_of::<GarnetxV4DeviceProfile>(), 72);
+
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        assert_eq!(base_p.reserved, 0);
+        assert_eq!(
+            base_p.feature_flags
+                & (FEAT_NO_STORAGE_IMAGE_MULTISAMPLE | FEAT_DYNAMIC_RENDERING_LOCAL_READ),
+            0
+        );
+
+        let (dev, ex) = build_device(&base_p).expect("default RADV profile");
+        assert!(
+            dev.profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::ShaderStorageImageMultisample),
+            "default_radv() must keep ShaderStorageImageMultisample enabled"
+        );
+        let expected_samples = vk::SampleCountFlags::COUNT_1
+            | vk::SampleCountFlags::COUNT_2
+            | vk::SampleCountFlags::COUNT_4
+            | vk::SampleCountFlags::COUNT_8;
+        assert_eq!(
+            dev.profile().limits().storage_image_sample_counts,
+            expected_samples
+        );
+        assert!(
+            !dev.profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::DynamicRenderingLocalRead),
+            "default_radv() must keep DynamicRenderingLocalRead disabled"
+        );
+        assert!(
+            !dev.profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::KhrDynamicRenderingLocalRead),
+            "default_radv() must not enable VK_KHR_dynamic_rendering_local_read"
+        );
+
+        // Pre-patch baseline fingerprint captured at garnet-v02 c0c47ca087393e6f7d11f35a7b515b3fadb36230.
+        const EXPECTED_RADV_FP: [u8; 32] = [
+            0xf4, 0x4d, 0xd7, 0x88, 0xf3, 0x2a, 0x5b, 0x11,
+            0xf5, 0x33, 0x9e, 0x87, 0x73, 0x8a, 0x44, 0x5c,
+            0x2b, 0xac, 0xc9, 0x2f, 0xca, 0xab, 0x9a, 0x9c,
+            0xad, 0x48, 0x04, 0xaf, 0xc7, 0x89, 0x57, 0x4c,
+        ];
+        assert_eq!(
+            profile_fingerprint_bytes(&dev, ex),
+            EXPECTED_RADV_FP,
+            "default_radv() fingerprint must remain bit-for-bit identical"
+        );
+    }
+
+    #[test]
+    fn no_storage_image_multisample_omits_feature_and_clamps_sample_counts() {
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        let (dev_base, ex_base) = build_device(&base_p).expect("baseline profile");
+        let fp_base = profile_fingerprint_bytes(&dev_base, ex_base);
+
+        let mut no_ms_p = base_p;
+        no_ms_p.feature_flags |= FEAT_NO_STORAGE_IMAGE_MULTISAMPLE;
+        let (dev_no_ms, ex_no_ms) = build_device(&no_ms_p).expect("no-MS storage image profile");
+        assert!(
+            !dev_no_ms
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::ShaderStorageImageMultisample),
+            "bit 37 must omit VkFeature::ShaderStorageImageMultisample"
+        );
+        assert_eq!(
+            dev_no_ms.profile().limits().storage_image_sample_counts,
+            vk::SampleCountFlags::COUNT_1,
+            "bit 37 must clamp storage_image_sample_counts to COUNT_1"
+        );
+        assert_ne!(
+            profile_fingerprint_bytes(&dev_no_ms, ex_no_ms),
+            fp_base,
+            "bit 37 must yield a distinct profile fingerprint"
+        );
+    }
+
+    #[test]
+    fn dynamic_rendering_local_read_enables_feature_and_extension_by_api_version() {
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        let (dev_base, ex_base) = build_device(&base_p).expect("baseline 1.3 profile");
+        let fp_base = profile_fingerprint_bytes(&dev_base, ex_base);
+
+        // Vulkan 1.3: enables both VkFeature::DynamicRenderingLocalRead and KHR extension.
+        let mut v13_p = base_p;
+        v13_p.feature_flags |= FEAT_DYNAMIC_RENDERING_LOCAL_READ;
+        let (dev_v13, ex_v13) = build_device(&v13_p).expect("1.3 local read profile");
+        assert!(
+            dev_v13
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::DynamicRenderingLocalRead),
+            "bit 38 at Vulkan 1.3 must enable VkFeature::DynamicRenderingLocalRead"
+        );
+        assert!(
+            dev_v13
+                .profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::KhrDynamicRenderingLocalRead),
+            "bit 38 at Vulkan 1.3 must enable VK_KHR_dynamic_rendering_local_read"
+        );
+        assert_ne!(
+            profile_fingerprint_bytes(&dev_v13, ex_v13),
+            fp_base,
+            "bit 38 at Vulkan 1.3 must yield a distinct profile fingerprint"
+        );
+
+        // Vulkan 1.4: DynamicRenderingLocalRead is core, so no KHR extension is added.
+        let mut v14_off_p = base_p;
+        v14_off_p.api_version = (1 << 22) | (4 << 12);
+        let (dev_v14_off, ex_v14_off) = build_device(&v14_off_p).expect("1.4 baseline profile");
+        assert!(
+            !dev_v14_off
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::DynamicRenderingLocalRead)
+        );
+        let fp_v14_off = profile_fingerprint_bytes(&dev_v14_off, ex_v14_off);
+
+        let mut v14_on_p = v14_off_p;
+        v14_on_p.feature_flags |= FEAT_DYNAMIC_RENDERING_LOCAL_READ;
+        let (dev_v14_on, ex_v14_on) = build_device(&v14_on_p).expect("1.4 local read profile");
+        assert!(
+            dev_v14_on
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::DynamicRenderingLocalRead),
+            "bit 38 at Vulkan 1.4 must enable VkFeature::DynamicRenderingLocalRead"
+        );
+        assert!(
+            !dev_v14_on
+                .profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::KhrDynamicRenderingLocalRead),
+            "bit 38 at Vulkan 1.4 is core and must not add VK_KHR_dynamic_rendering_local_read"
+        );
+        assert_ne!(
+            profile_fingerprint_bytes(&dev_v14_on, ex_v14_on),
+            fp_v14_off,
+            "bit 38 at Vulkan 1.4 must yield a distinct profile fingerprint"
+        );
     }
 
     #[test]
