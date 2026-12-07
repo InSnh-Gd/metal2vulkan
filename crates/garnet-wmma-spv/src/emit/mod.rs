@@ -59,9 +59,11 @@ impl EmitCtx {
 
     pub fn emit_mul_add(&mut self, a: u32, b: u32, c: u32) -> u32 {
         match self.spec.ty.mul_add_flags() {
-            Some(flags) => self
-                .spv
-                .result(Op::CooperativeMatrixMulAddKHR, self.mat_c, &[a, b, c, flags]),
+            Some(flags) => self.spv.result(
+                Op::CooperativeMatrixMulAddKHR,
+                self.mat_c,
+                &[a, b, c, flags],
+            ),
             None => self
                 .spv
                 .result(Op::CooperativeMatrixMulAddKHR, self.mat_c, &[a, b, c]),
@@ -169,9 +171,7 @@ impl EmitCtx {
             } else {
                 (kg, outer_g, k_lim, outer_lim)
             };
-            let v = self.load_elem_masked_u32(
-                base, row, col, row_lim, col_lim, s1, s0, valid, eb,
-            );
+            let v = self.load_elem_masked_u32(base, row, col, row_lim, col_lim, s1, s0, valid, eb);
             vals.push(v);
         }
         let (lo, hi) = if eb == 2 {
@@ -274,7 +274,11 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
 
     // Built-in input variables
     let (wg_id_var, _) = spv.global_var(StorageClass::Input, spv.uvec3_ty);
-    spv.decorate(wg_id_var, Decoration::BuiltIn, &[BuiltIn::WorkgroupId as u32]);
+    spv.decorate(
+        wg_id_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::WorkgroupId as u32],
+    );
     let (local_idx_var, _) = spv.global_var(StorageClass::Input, spv.u32_ty);
     spv.decorate(
         local_idx_var,
@@ -282,7 +286,11 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
         &[BuiltIn::LocalInvocationIndex as u32],
     );
     let (sg_id_var, _) = spv.global_var(StorageClass::Input, spv.u32_ty);
-    spv.decorate(sg_id_var, Decoration::BuiltIn, &[BuiltIn::SubgroupId as u32]);
+    spv.decorate(
+        sg_id_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::SubgroupId as u32],
+    );
 
     let decl_iface = declare_iface(&mut spv, &spec.iface);
 
@@ -348,8 +356,14 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
     let c_use_a = spv.const_u32(COOP_USE_A);
     let c_use_b = spv.const_u32(COOP_USE_B);
     let c_use_acc = spv.const_u32(COOP_USE_ACC);
-    let mat_a = spv.declare(Op::TypeCooperativeMatrixKHR, &[a_ty, c_sg, c_16, c_16, c_use_a]);
-    let mat_b = spv.declare(Op::TypeCooperativeMatrixKHR, &[b_ty, c_sg, c_16, c_16, c_use_b]);
+    let mat_a = spv.declare(
+        Op::TypeCooperativeMatrixKHR,
+        &[a_ty, c_sg, c_16, c_16, c_use_a],
+    );
+    let mat_b = spv.declare(
+        Op::TypeCooperativeMatrixKHR,
+        &[b_ty, c_sg, c_16, c_16, c_use_b],
+    );
     let mat_c = spv.declare(
         Op::TypeCooperativeMatrixKHR,
         &[acc_ty, c_sg, c_16, c_16, c_use_acc],

@@ -1110,7 +1110,7 @@ impl HeapGroups {
         Self::analyze_with(e, body, mp, false, m)
     }
 
-    /// [`Self::analyze`]; when `identity` is true (identity binding domains), heap texture loads
+    /// Analyzes heap handle groups; when `identity` is true (identity binding domains), heap texture loads
     /// from untyped or dynamically indexed argument-buffer graphs infer their `ImageAccess` from
     /// the group's texture intrinsic uses instead of requiring `air.struct_type_info`.
     pub fn analyze_with(
@@ -1143,7 +1143,7 @@ impl HeapGroups {
     }
 }
 
-/// The working tables of [`HeapGroups::analyze`], charged to the ledger as they grow.
+/// The working tables of [`HeapGroups::analyze_with`], charged to the ledger as they grow.
 #[derive(Default)]
 struct Working {
     /// The union-find index of each heap handle, in instruction order.
@@ -1220,7 +1220,10 @@ impl Working {
                                     push_working(&mut self.links, (me, o), &mut self.charged, m)?
                                 }
                                 None => {
-                                    self.charge(map_entry_bytes::<(u32, (usize, usize)), u32>(), m)?;
+                                    self.charge(
+                                        map_entry_bytes::<(u32, (usize, usize)), u32>(),
+                                        m,
+                                    )?;
                                     self.first_load.insert(key, me);
                                 }
                             }
@@ -1343,8 +1346,8 @@ fn infer_identity_group_access(
     access: &mut [Option<ImageAccess>],
     m: &mut Meter,
 ) -> Result<(), Error> {
-    use crate::air::intrinsics::{Access as TexAccess, TexOp};
     use crate::air::intrinsics::AirIntrinsic;
+    use crate::air::intrinsics::{Access as TexAccess, TexOp};
     use crate::air::ir::Callee;
 
     let mut needs_storage = vec![false; access.len()];
@@ -1376,7 +1379,9 @@ fn infer_identity_group_access(
             TexOp::Write | TexOp::Atomic(_) | TexOp::Fence | TexOp::WriteImageblockSlice
         ) || matches!(t.access, Some(TexAccess::Write | TexAccess::ReadWrite))
         {
-            needs_storage[gi] = true;
+            if let Some(flag) = needs_storage.get_mut(gi) {
+                *flag = true;
+            }
         }
         if matches!(
             t.op,
@@ -1386,17 +1391,21 @@ fn infer_identity_group_access(
                 | TexOp::CalculateLod { .. }
         ) || matches!(t.access, Some(TexAccess::Sample))
         {
-            needs_sampled[gi] = true;
+            if let Some(flag) = needs_sampled.get_mut(gi) {
+                *flag = true;
+            }
         }
     }
     for (gi, slot) in access.iter_mut().enumerate() {
         if slot.is_some() {
             continue;
         }
-        if needs_storage[gi] && needs_sampled[gi] {
+        let storage = needs_storage.get(gi).copied().unwrap_or(false);
+        let sampled = needs_sampled.get(gi).copied().unwrap_or(false);
+        if storage && sampled {
             return Err(not_implemented(Feature::ArgumentBufferTextures));
         }
-        *slot = Some(if needs_storage[gi] {
+        *slot = Some(if storage {
             ImageAccess::Storage
         } else {
             ImageAccess::Sampled

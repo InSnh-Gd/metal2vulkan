@@ -531,8 +531,7 @@ fn written_before_barrier_omits_workgroup_null_initializer() {
         .expect("write-before-barrier typed TG should not need zero-init feature");
 
     // An unwritten branch reaching a barrier before the read must retain zero-initialization.
-    let (plan, m) =
-        typed_module(&partial, "tg_partial_branch", &prof).expect("tg_partial_branch");
+    let (plan, m) = typed_module(&partial, "tg_partial_branch", &prof).expect("tg_partial_branch");
     assert!(
         plan.families.access.local.zeroed,
         "unwritten barrier path must keep zero-init"

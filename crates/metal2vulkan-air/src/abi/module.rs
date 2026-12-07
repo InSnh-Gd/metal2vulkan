@@ -156,7 +156,10 @@ pub(super) fn decode(
                 let ids: &[MdId] = if is_opengl && !ops.is_empty() {
                     ops
                 } else {
-                    std::slice::from_ref(ops.first().ok_or_else(|| site.err(AbiError::BadValue, None))?)
+                    std::slice::from_ref(
+                        ops.first()
+                            .ok_or_else(|| site.err(AbiError::BadValue, None))?,
+                    )
                 };
                 if !is_opengl && ops.len() != 1 {
                     return Err(site.err(AbiError::BadValue, None));

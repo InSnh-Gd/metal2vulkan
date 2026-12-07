@@ -1486,7 +1486,7 @@ fn constexpr_sampling() -> Plan {
     // sample is at `x / 2 - 1/4` source texels from the first texel's center, clamped to the edge.
     let taps = |x: u32| {
         let k = x / 2;
-        if x % 2 == 0 {
+        if x.is_multiple_of(2) {
             (k.saturating_sub(1), k, 0.75f32)
         } else {
             (k, (k + 1).min(SIDE - 1), 0.25f32)

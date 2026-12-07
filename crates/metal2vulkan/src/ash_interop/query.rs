@@ -155,6 +155,37 @@ unsafe impl avk::TaggedStructure for ShaderFloat8Features {
 // SAFETY: the registry lists `VkPhysicalDeviceFeatures2` in the structure's `structextends`.
 unsafe impl avk::ExtendsPhysicalDeviceFeatures2 for ShaderFloat8Features {}
 
+/// `VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX`, which `ash 0.38` predates
+/// (`sType` 1000648000, `pNext`, `VkBool32 multiLevelAccelerationStructure`). It extends
+/// `VkPhysicalDeviceFeatures2`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MultiLevelAccelerationStructureAmdxFeatures {
+    s_type: avk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    multi_level_acceleration_structure: avk::Bool32,
+}
+
+impl Default for MultiLevelAccelerationStructureAmdxFeatures {
+    fn default() -> Self {
+        MultiLevelAccelerationStructureAmdxFeatures {
+            s_type: <Self as avk::TaggedStructure>::STRUCTURE_TYPE,
+            p_next: std::ptr::null_mut(),
+            multi_level_acceleration_structure: avk::FALSE,
+        }
+    }
+}
+
+// SAFETY: layout begins with `sType` and `pNext` for
+// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_LEVEL_ACCELERATION_STRUCTURE_FEATURES_AMDX`.
+unsafe impl avk::TaggedStructure for MultiLevelAccelerationStructureAmdxFeatures {
+    const STRUCTURE_TYPE: avk::StructureType = avk::StructureType::from_raw(1_000_648_000);
+}
+
+// SAFETY: `VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX` extends
+// `VkPhysicalDeviceFeatures2`.
+unsafe impl avk::ExtendsPhysicalDeviceFeatures2 for MultiLevelAccelerationStructureAmdxFeatures {}
+
 /// `VkPhysicalDeviceMaintenance10PropertiesKHR`, which `ash 0.38` predates, laid out as the
 /// registry defines it (`vk.xml`: `sType`, `pNext`, `VkBool32 rgba4OpaqueBlackSwizzled`,
 /// `resolveSrgbFormatAppliesTransferFunction`, `resolveSrgbFormatSupportsTransferFunctionControl`;
@@ -363,6 +394,7 @@ struct FeatureChain {
     portability_subset: avk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static>,
     generated_commands: GeneratedCommandsFeatures,
     mesh_shader: avk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
+    multi_level_amdx: MultiLevelAccelerationStructureAmdxFeatures,
 }
 
 const EXT_IMAGE_ROBUSTNESS: &[&str] = &["VK_EXT_image_robustness"];
@@ -418,6 +450,7 @@ const EXT_ACCELERATION_STRUCTURE: &[&str] = &["VK_KHR_acceleration_structure"];
 const EXT_PORTABILITY_SUBSET: &[&str] = &["VK_KHR_portability_subset"];
 const EXT_GENERATED_COMMANDS: &[&str] = &["VK_EXT_device_generated_commands"];
 const EXT_MESH_SHADER: &[&str] = &["VK_EXT_mesh_shader"];
+const EXT_MULTI_LEVEL_AMDX: &[&str] = &["VK_AMDX_multi_level_acceleration_structure"];
 
 /// Which feature structures are chained on a device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -467,6 +500,7 @@ pub(crate) struct Chained {
     portability_subset: bool,
     generated_commands: bool,
     mesh_shader: bool,
+    multi_level_amdx: bool,
 }
 
 impl Chained {
@@ -520,6 +554,7 @@ impl Chained {
             portability_subset: x.ext(EXT_PORTABILITY_SUBSET),
             generated_commands: x.ext(EXT_GENERATED_COMMANDS),
             mesh_shader: x.ext(EXT_MESH_SHADER),
+            multi_level_amdx: x.ext(EXT_MULTI_LEVEL_AMDX),
         }
     }
 }
@@ -592,7 +627,8 @@ impl FeatureChain {
                 acceleration_structure,
                 portability_subset,
                 generated_commands,
-                mesh_shader
+                mesh_shader,
+                multi_level_amdx
             );
             // SAFETY: the caller guarantees `pd` belongs to `instance` at version ≥ 1.2; every
             // chained structure is exposed (`Chained::of`) and lives until the call returns.
@@ -840,7 +876,8 @@ feature_sources! { c, x;
     ShaderFloat8 => on(c.shader_float8.shader_float8);
     Maintenance5 => on(c.maintenance5.maintenance5);
     PipelineRobustness => on(c.pipeline_robustness.pipeline_robustness);
-    MultiLevelAccelerationStructureAmdx => false;
+    MultiLevelAccelerationStructureAmdx =>
+        on(c.multi_level_amdx.multi_level_acceleration_structure);
     TaskShader => on(c.mesh_shader.task_shader);
     MeshShader => on(c.mesh_shader.mesh_shader);
 }

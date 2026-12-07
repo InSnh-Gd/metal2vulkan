@@ -1614,7 +1614,7 @@ pub(crate) fn copy_dispatches(length: u64) -> Vec<(u64, u64, u64)> {
         .step_by(COPY_GROUPS as usize)
         .map(|group| (group * 256 * 16, (whole - group).min(COPY_GROUPS), 256))
         .collect();
-    if threads % 256 > 0 {
+    if !threads.is_multiple_of(256) {
         dispatches.push((whole * 256 * 16, 1, threads % 256));
     }
     dispatches

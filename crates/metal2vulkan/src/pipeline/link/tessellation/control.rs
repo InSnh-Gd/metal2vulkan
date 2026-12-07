@@ -715,7 +715,7 @@ fn address_halves(
                 // The word past the factors' last is read only where they start 2 past a
                 // multiple of 4; elsewhere the first word is read again, so every word read
                 // holds a factor's byte.
-                match count % 2 == 0 && k == words - 1 {
+                match count.is_multiple_of(2) && k == words - 1 {
                     true => fb.select(shifted, at, first)?,
                     false => at,
                 }

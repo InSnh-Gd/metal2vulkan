@@ -2146,8 +2146,7 @@ fn radv_mlas_emits_spv_amdx_at_level_ops() {
             .insert(VkExtension::AmdxMultiLevelAccelerationStructure);
     });
     let compiled = compile(&bc, "k", &p).expect("mlas compiles");
-    let (_, words) =
-        crate::pipeline::testing::link_standalone(&compiled, &p).expect("mlas links");
+    let (_, words) = crate::pipeline::testing::link_standalone(&compiled, &p).expect("mlas links");
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     crate::spirv_binary::parse_bytes(&bytes).expect("mlas SPIR-V binary parses cleanly");
     let insts = module_insts(&words);

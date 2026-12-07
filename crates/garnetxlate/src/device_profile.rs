@@ -50,10 +50,36 @@ pub const FEAT_SHADER_FLOAT8: u64 = 1 << 33;
 pub const FEAT_FRAGMENT_SHADER_BARYCENTRIC: u64 = 1 << 34;
 pub const FEAT_SHADER_RESOURCE_RESIDENCY: u64 = 1 << 35;
 pub const FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK: u64 = 1 << 36;
+// Bits 37..=39 are reserved by Garnet (garnet_xlate_v4.h):
+//   bit 37: SHADER_SPLIT_BARRIER
+//   bit 38: GARNET_SWMMAC
+//   bit 39: INT_DOT_PRODUCT
+// Kept outside KNOWN_FEATURE_MASK until implemented here so Garnet RDNA 4 bits
+// can never collide with or be misinterpreted as Xe3/ANV bits.
 
-const KNOWN_FEATURE_MASK: u64 = (1 << 37) - 1;
-const FEAT_MATRIX_MASK: u64 =
-    FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
+/// INVERTED OPT-OUT POLARITY (opposite of bits 0..=36 and 41):
+/// `0` assumes the host supports `shaderStorageImageMultisample` (preserving
+/// backwards compatibility with all existing RADV callers). Set `1` only on
+/// hosts (such as Intel Xe3 / Mesa ANV) that lack `shaderStorageImageMultisample`,
+/// omitting `VkFeature::ShaderStorageImageMultisample` and clamping
+/// `limits.storage_image_sample_counts` to `COUNT_1`.
+pub const FEAT_NO_STORAGE_IMAGE_MULTISAMPLE: u64 = 1 << 40;
+
+/// Standard opt-in polarity (`1` = supported): enables
+/// `VkFeature::DynamicRenderingLocalRead` (and `VK_KHR_dynamic_rendering_local_read`
+/// when `api_version < 1.4`).
+///
+/// Note: no AIR/SPIR-V lowering pass currently consumes this feature; it records
+/// device capability parity and partitions `profile_fingerprint` / pipeline caches
+/// ahead of future local-read subpass lowering.
+pub const FEAT_DYNAMIC_RENDERING_LOCAL_READ: u64 = 1 << 41;
+
+/// Explicit non-contiguous known-feature mask: bits 0..=36 plus bits 40..=41.
+/// Garnet-reserved bits 37..=39 and unallocated bits 42..=63 remain rejected
+/// fail-closed until explicitly implemented.
+const KNOWN_FEATURE_MASK: u64 =
+    ((1u64 << 37) - 1) | FEAT_NO_STORAGE_IMAGE_MULTISAMPLE | FEAT_DYNAMIC_RENDERING_LOCAL_READ;
+const FEAT_MATRIX_MASK: u64 = FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
 
 /// Garnet-specific device profile flags outside upstream `metal2vulkan::device::Device`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,7 +264,6 @@ pub fn build_device(
         VkFeature::SamplerFilterMinmax,
         VkFeature::SamplerMirrorClampToEdge,
         VkFeature::ShaderStorageImageExtendedFormats,
-        VkFeature::ShaderStorageImageMultisample,
         VkFeature::ShaderDemoteToHelperInvocation,
         VkFeature::ShaderTerminateInvocation,
         VkFeature::ExtendedDynamicState,
@@ -255,13 +280,23 @@ pub fn build_device(
     }
 
     if (f & FEAT_BUFFER_DEVICE_ADDRESS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::BufferDeviceAddress);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::BufferDeviceAddress,
+        );
     }
     if (f & FEAT_SHADER_INT64) != 0 {
         enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderInt64);
     }
     if (f & FEAT_SHADER_FLOAT16) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderFloat16);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderFloat16,
+        );
     }
     if (f & FEAT_SHADER_INT16) != 0 {
         enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderInt16);
@@ -270,7 +305,12 @@ pub fn build_device(
         enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderInt8);
     }
     if (f & FEAT_STORAGE_16BIT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::StorageBuffer16BitAccess);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::StorageBuffer16BitAccess,
+        );
         enable_feature(
             &mut features,
             &mut extensions,
@@ -279,7 +319,12 @@ pub fn build_device(
         );
     }
     if (f & FEAT_STORAGE_8BIT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::StorageBuffer8BitAccess);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::StorageBuffer8BitAccess,
+        );
         enable_feature(
             &mut features,
             &mut extensions,
@@ -288,20 +333,50 @@ pub fn build_device(
         );
     }
     if (f & FEAT_INT64_ATOMICS) != 0 && (f & FEAT_SHADER_INT64) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderBufferInt64Atomics);
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderSharedInt64Atomics);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderBufferInt64Atomics,
+        );
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderSharedInt64Atomics,
+        );
     }
     if (f & FEAT_NULL_DESCRIPTOR) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::NullDescriptor);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::NullDescriptor,
+        );
     }
     if (f & FEAT_SCALAR_BLOCK_LAYOUT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ScalarBlockLayout);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ScalarBlockLayout,
+        );
     }
     if (f & FEAT_SUBGROUP_SIZE_CONTROL) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::SubgroupSizeControl);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::SubgroupSizeControl,
+        );
     }
     if (f & FEAT_COMPUTE_FULL_SUBGROUPS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ComputeFullSubgroups);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ComputeFullSubgroups,
+        );
     }
     if (f & FEAT_ZERO_INIT_WORKGROUP_MEM) != 0 {
         enable_feature(
@@ -312,13 +387,28 @@ pub fn build_device(
         );
     }
     if (f & FEAT_PIPELINE_ROBUSTNESS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::PipelineRobustness);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::PipelineRobustness,
+        );
     }
     if (f & FEAT_ROBUST_IMAGE_ACCESS2) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::RobustImageAccess2);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::RobustImageAccess2,
+        );
     }
     if (f & FEAT_RAY_QUERY) != 0 && (f & FEAT_ACCEL_STRUCT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::AccelerationStructure);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::AccelerationStructure,
+        );
         enable_feature(&mut features, &mut extensions, api, VkFeature::RayQuery);
         if (f & FEAT_MULTI_LEVEL_RT) != 0 {
             enable_feature(
@@ -330,7 +420,12 @@ pub fn build_device(
         }
     }
     if (f & FEAT_TESSELLATION) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::TessellationShader);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::TessellationShader,
+        );
     }
     if (f & FEAT_STORAGE_IMAGE_READ_WO) != 0 {
         enable_feature(
@@ -349,10 +444,20 @@ pub fn build_device(
         );
     }
     if (f & FEAT_SHADER_RESOURCE_MIN_LOD) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderResourceMinLod);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderResourceMinLod,
+        );
     }
     if (f & FEAT_FRAGMENT_STORES_ATOMICS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::FragmentStoresAndAtomics);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::FragmentStoresAndAtomics,
+        );
     }
     if (f & FEAT_VERTEX_STORES_ATOMICS) != 0 {
         enable_feature(
@@ -386,10 +491,20 @@ pub fn build_device(
         enable_feature(&mut features, &mut extensions, api, VkFeature::Maintenance4);
     }
     if (f & FEAT_SYNCHRONIZATION2) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::Synchronization2);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::Synchronization2,
+        );
     }
     if (f & FEAT_VULKAN_MEMORY_MODEL) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::VulkanMemoryModel);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::VulkanMemoryModel,
+        );
         enable_feature(
             &mut features,
             &mut extensions,
@@ -419,6 +534,22 @@ pub fn build_device(
             &mut extensions,
             api,
             VkFeature::FragmentShaderPixelInterlock,
+        );
+    }
+    if (f & FEAT_NO_STORAGE_IMAGE_MULTISAMPLE) == 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderStorageImageMultisample,
+        );
+    }
+    if (f & FEAT_DYNAMIC_RENDERING_LOCAL_READ) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::DynamicRenderingLocalRead,
         );
     }
 
@@ -546,7 +677,11 @@ pub fn build_device(
     limits.framebuffer_integer_color_sample_counts = samples;
     limits.framebuffer_stencil_sample_counts = samples;
     limits.framebuffer_no_attachments_sample_counts = samples;
-    limits.storage_image_sample_counts = samples;
+    limits.storage_image_sample_counts = if (f & FEAT_NO_STORAGE_IMAGE_MULTISAMPLE) != 0 {
+        vk::SampleCountFlags::COUNT_1
+    } else {
+        samples
+    };
     limits.max_multiview_view_count = 8;
     limits.max_multiview_instance_index = (1 << 27) - 1;
     limits.max_framebuffer_width = 16384;
@@ -557,9 +692,8 @@ pub fn build_device(
         | vk::ResolveModeFlags::AVERAGE
         | vk::ResolveModeFlags::MIN
         | vk::ResolveModeFlags::MAX;
-    limits.supported_stencil_resolve_modes = vk::ResolveModeFlags::SAMPLE_ZERO
-        | vk::ResolveModeFlags::MIN
-        | vk::ResolveModeFlags::MAX;
+    limits.supported_stencil_resolve_modes =
+        vk::ResolveModeFlags::SAMPLE_ZERO | vk::ResolveModeFlags::MIN | vk::ResolveModeFlags::MAX;
     limits.independent_resolve_none = true;
     limits.independent_resolve = true;
     limits.max_point_size = 8191;
@@ -569,12 +703,11 @@ pub fn build_device(
     limits.sub_pixel_precision_bits = 8;
     limits.robust_buffer_access2 = (f & FEAT_ROBUST_BUFFER_ACCESS2) != 0;
     limits.robust_buffer_access_update_after_bind = (f & FEAT_ROBUST_BUFFER_UAB) != 0;
-    limits.robust_storage_buffer_access_size_alignment =
-        if (f & FEAT_ROBUST_BUFFER_ACCESS2) != 0 {
-            4
-        } else {
-            0
-        };
+    limits.robust_storage_buffer_access_size_alignment = if (f & FEAT_ROBUST_BUFFER_ACCESS2) != 0 {
+        4
+    } else {
+        0
+    };
     if (f & FEAT_MESH_SHADER) != 0 {
         let mut mesh = MeshLimits::default();
         mesh.max_task_work_group_total_count = 1 << 22;
@@ -736,7 +869,10 @@ mod tests {
             ex_base,
             garnet_wmma_spv::WMMA_VERSION.wrapping_add(1),
         );
-        assert_ne!(fp_base, fp_bumped, "WMMA_VERSION must fold into fingerprint");
+        assert_ne!(
+            fp_base, fp_bumped,
+            "WMMA_VERSION must fold into fingerprint"
+        );
 
         // Each matrix feature bit (31..=33) must validate and yield a distinct fingerprint.
         let mut seen = vec![fp_base];
@@ -747,6 +883,8 @@ mod tests {
             FEAT_FRAGMENT_SHADER_BARYCENTRIC,
             FEAT_SHADER_RESOURCE_RESIDENCY,
             FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK,
+            FEAT_NO_STORAGE_IMAGE_MULTISAMPLE,
+            FEAT_DYNAMIC_RENDERING_LOCAL_READ,
             FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8,
         ] {
             let mut p = base_p;
@@ -760,10 +898,180 @@ mod tests {
             seen.push(fp);
         }
 
-        // Unknown feature bits above bit 36 remain rejected.
-        let mut bad = base_p;
-        bad.feature_flags |= 1u64 << 37;
-        assert!(bad.validate().is_err());
+        // Garnet-reserved bits (37..=39) and unallocated bits (42+) must remain rejected
+        // fail-closed so RDNA 4 bits can never collide with Xe3/ANV flags.
+        for rejected_bit in [37u32, 38, 39, 42, 63] {
+            let mut bad = base_p;
+            bad.feature_flags |= 1u64 << rejected_bit;
+            assert!(
+                bad.validate().is_err(),
+                "reserved/unknown feature bit {rejected_bit} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn default_radv_preserves_abi_v4_defaults_and_invariance() {
+        assert_eq!(GARNETX_ABI_VERSION, 4);
+        assert_eq!(size_of::<GarnetxV4DeviceProfile>(), 72);
+        assert_eq!(FEAT_NO_STORAGE_IMAGE_MULTISAMPLE, 1u64 << 40);
+        assert_eq!(FEAT_DYNAMIC_RENDERING_LOCAL_READ, 1u64 << 41);
+        assert_eq!(
+            KNOWN_FEATURE_MASK & ((1u64 << 37) | (1u64 << 38) | (1u64 << 39)),
+            0,
+            "Garnet-reserved bits 37..=39 must stay outside KNOWN_FEATURE_MASK"
+        );
+
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        assert_eq!(base_p.reserved, 0);
+        assert_eq!(
+            base_p.feature_flags
+                & (FEAT_NO_STORAGE_IMAGE_MULTISAMPLE | FEAT_DYNAMIC_RENDERING_LOCAL_READ),
+            0
+        );
+
+        let (dev, ex) = build_device(&base_p).expect("default RADV profile");
+        assert!(
+            dev.profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::ShaderStorageImageMultisample),
+            "default_radv() must keep ShaderStorageImageMultisample enabled (bit 40 = 0)"
+        );
+        let expected_samples = vk::SampleCountFlags::COUNT_1
+            | vk::SampleCountFlags::COUNT_2
+            | vk::SampleCountFlags::COUNT_4
+            | vk::SampleCountFlags::COUNT_8;
+        assert_eq!(
+            dev.profile().limits().storage_image_sample_counts,
+            expected_samples
+        );
+        assert!(
+            !dev.profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::DynamicRenderingLocalRead),
+            "default_radv() must keep DynamicRenderingLocalRead disabled (bit 41 = 0)"
+        );
+        assert!(
+            !dev.profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::KhrDynamicRenderingLocalRead),
+            "default_radv() must not enable VK_KHR_dynamic_rendering_local_read"
+        );
+
+        // Verify deterministic structural invariance: rebuilding default_radv() (and
+        // explicitly masking out bits 40..=41) yields an identical 32-byte fingerprint
+        // without relying on fragile hardcoded Debug-string digest literals.
+        let fp_first = profile_fingerprint_bytes(&dev, ex);
+        let mut explicit_legacy = base_p;
+        explicit_legacy.feature_flags &=
+            !(FEAT_NO_STORAGE_IMAGE_MULTISAMPLE | FEAT_DYNAMIC_RENDERING_LOCAL_READ);
+        let (dev_legacy, ex_legacy) =
+            build_device(&explicit_legacy).expect("explicit legacy RADV profile");
+        assert_eq!(dev.profile().enabled(), dev_legacy.profile().enabled());
+        assert_eq!(dev.profile().limits(), dev_legacy.profile().limits());
+        assert_eq!(profile_fingerprint_bytes(&dev_legacy, ex_legacy), fp_first);
+        assert_ne!(fp_first, [0u8; 32]);
+    }
+
+    #[test]
+    fn no_storage_image_multisample_omits_feature_and_clamps_sample_counts() {
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        let (dev_base, ex_base) = build_device(&base_p).expect("baseline profile");
+        let fp_base = profile_fingerprint_bytes(&dev_base, ex_base);
+
+        let mut no_ms_p = base_p;
+        no_ms_p.feature_flags |= FEAT_NO_STORAGE_IMAGE_MULTISAMPLE;
+        let (dev_no_ms, ex_no_ms) = build_device(&no_ms_p).expect("no-MS storage image profile");
+        assert!(
+            !dev_no_ms
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::ShaderStorageImageMultisample),
+            "bit 40 must omit VkFeature::ShaderStorageImageMultisample"
+        );
+        assert_eq!(
+            dev_no_ms.profile().limits().storage_image_sample_counts,
+            vk::SampleCountFlags::COUNT_1,
+            "bit 40 must clamp storage_image_sample_counts to COUNT_1"
+        );
+        assert_ne!(
+            profile_fingerprint_bytes(&dev_no_ms, ex_no_ms),
+            fp_base,
+            "bit 40 must yield a distinct profile fingerprint"
+        );
+    }
+
+    #[test]
+    fn dynamic_rendering_local_read_enables_feature_and_extension_by_api_version() {
+        let base_p = GarnetxV4DeviceProfile::default_radv();
+        let (dev_base, ex_base) = build_device(&base_p).expect("baseline 1.3 profile");
+        let fp_base = profile_fingerprint_bytes(&dev_base, ex_base);
+
+        // Vulkan 1.3: enables both VkFeature::DynamicRenderingLocalRead and KHR extension.
+        let mut v13_p = base_p;
+        v13_p.feature_flags |= FEAT_DYNAMIC_RENDERING_LOCAL_READ;
+        let (dev_v13, ex_v13) = build_device(&v13_p).expect("1.3 local read profile");
+        assert!(
+            dev_v13
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::DynamicRenderingLocalRead),
+            "bit 41 at Vulkan 1.3 must enable VkFeature::DynamicRenderingLocalRead"
+        );
+        assert!(
+            dev_v13
+                .profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::KhrDynamicRenderingLocalRead),
+            "bit 41 at Vulkan 1.3 must enable VK_KHR_dynamic_rendering_local_read"
+        );
+        assert_ne!(
+            profile_fingerprint_bytes(&dev_v13, ex_v13),
+            fp_base,
+            "bit 41 at Vulkan 1.3 must yield a distinct profile fingerprint"
+        );
+
+        // Vulkan 1.4: DynamicRenderingLocalRead is core, so no KHR extension is added.
+        let mut v14_off_p = base_p;
+        v14_off_p.api_version = (1 << 22) | (4 << 12);
+        let (dev_v14_off, ex_v14_off) = build_device(&v14_off_p).expect("1.4 baseline profile");
+        assert!(!dev_v14_off
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::DynamicRenderingLocalRead));
+        let fp_v14_off = profile_fingerprint_bytes(&dev_v14_off, ex_v14_off);
+
+        let mut v14_on_p = v14_off_p;
+        v14_on_p.feature_flags |= FEAT_DYNAMIC_RENDERING_LOCAL_READ;
+        let (dev_v14_on, ex_v14_on) = build_device(&v14_on_p).expect("1.4 local read profile");
+        assert!(
+            dev_v14_on
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::DynamicRenderingLocalRead),
+            "bit 41 at Vulkan 1.4 must enable VkFeature::DynamicRenderingLocalRead"
+        );
+        assert!(
+            !dev_v14_on
+                .profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::KhrDynamicRenderingLocalRead),
+            "bit 41 at Vulkan 1.4 is core and must not add VK_KHR_dynamic_rendering_local_read"
+        );
+        assert_ne!(
+            profile_fingerprint_bytes(&dev_v14_on, ex_v14_on),
+            fp_v14_off,
+            "bit 41 at Vulkan 1.4 must yield a distinct profile fingerprint"
+        );
     }
 
     #[test]
@@ -771,7 +1079,11 @@ mod tests {
         let base_p = GarnetxV4DeviceProfile::default_radv();
         let (dev_off, _) = build_device(&base_p).expect("baseline profile");
         assert!(
-            !dev_off.profile().enabled().features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            !dev_off
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::FragmentShaderPixelInterlock),
             "pixel interlock must stay off unless feature bit 36 is set"
         );
         assert!(!dev_off.profile().fragment().pixel_interlock);
@@ -780,11 +1092,19 @@ mod tests {
         on_p.feature_flags |= FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK;
         let (dev_on, _) = build_device(&on_p).expect("pixel interlock profile");
         assert!(
-            dev_on.profile().enabled().features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            dev_on
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::FragmentShaderPixelInterlock),
             "bit 36 must enable VkFeature::FragmentShaderPixelInterlock"
         );
         assert!(
-            dev_on.profile().enabled().extensions.contains(&VkExtension::ExtFragmentShaderInterlock),
+            dev_on
+                .profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::ExtFragmentShaderInterlock),
             "bit 36 must enable VK_EXT_fragment_shader_interlock"
         );
         assert!(dev_on.profile().fragment().pixel_interlock);

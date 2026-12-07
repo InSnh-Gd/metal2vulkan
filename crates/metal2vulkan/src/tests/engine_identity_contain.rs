@@ -585,7 +585,9 @@ entry:
             }
         }
         let vec_stores = insts(words)
-            .filter(|(op, i)| *op == Op::Store as u32 && i.get(1).is_some_and(|p| ptr_is_vec.contains(p)))
+            .filter(|(op, i)| {
+                *op == Op::Store as u32 && i.get(1).is_some_and(|p| ptr_is_vec.contains(p))
+            })
             .count();
         (vec_loads, vec_stores, u64_bitcasts)
     };
@@ -595,21 +597,41 @@ entry:
 
     // 1. Validate SPIR-V and vectorization + hoisted SlotAddress across identity profiles.
     for (stem, p) in &profiles {
-        let (a_f, _, _) = compile_kept(&bc, "vec4_float_copy", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-        let (_, w_f) = link_and_validate(&a_f, p).unwrap_or_else(|e| panic!("{stem} float L3: {e}"));
+        let (a_f, _, _) =
+            compile_kept(&bc, "vec4_float_copy", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (_, w_f) =
+            link_and_validate(&a_f, p).unwrap_or_else(|e| panic!("{stem} float L3: {e}"));
         let (vl, vs, bc64) = psb_vec_counts(&w_f);
-        assert_eq!((vl, vs), (1, 1), "{stem}: vec4_float_copy must emit 1 vec load + 1 vec store");
-        assert!(bc64 <= 3, "{stem}: expected hoisted SlotAddress bitcasts (<=3), got {bc64}");
+        assert_eq!(
+            (vl, vs),
+            (1, 1),
+            "{stem}: vec4_float_copy must emit 1 vec load + 1 vec store"
+        );
+        assert!(
+            bc64 <= 3,
+            "{stem}: expected hoisted SlotAddress bitcasts (<=3), got {bc64}"
+        );
 
-        let (a_h, _, _) = compile_kept(&bc, "vec4_half_copy", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (a_h, _, _) =
+            compile_kept(&bc, "vec4_half_copy", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
         let (_, w_h) = link_and_validate(&a_h, p).unwrap_or_else(|e| panic!("{stem} half L3: {e}"));
         let (vl_h, vs_h, _) = psb_vec_counts(&w_h);
-        assert_eq!((vl_h, vs_h), (1, 1), "{stem}: vec4_half_copy must emit 1 uvec2 load + 1 uvec2 store");
+        assert_eq!(
+            (vl_h, vs_h),
+            (1, 1),
+            "{stem}: vec4_half_copy must emit 1 uvec2 load + 1 uvec2 store"
+        );
 
-        let (a_a, _, _) = compile_kept(&bc, "aliased_barrier", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-        let (_, w_a) = link_and_validate(&a_a, p).unwrap_or_else(|e| panic!("{stem} alias L3: {e}"));
+        let (a_a, _, _) =
+            compile_kept(&bc, "aliased_barrier", p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (_, w_a) =
+            link_and_validate(&a_a, p).unwrap_or_else(|e| panic!("{stem} alias L3: {e}"));
         let (vl_a, vs_a, _) = psb_vec_counts(&w_a);
-        assert_eq!((vl_a, vs_a), (0, 0), "{stem}: intervening store must block coalescing");
+        assert_eq!(
+            (vl_a, vs_a),
+            (0, 0),
+            "{stem}: intervening store must block coalescing"
+        );
     }
 
     // 2. Execute on the CPU SPIR-V interpreter to verify fast path, partial OOB, NaN payloads, and aliasing.
@@ -632,7 +654,8 @@ entry:
             let o = offset as usize;
             match f.field {
                 PushField::DispatchRegion => {
-                    push[o..o + 32].copy_from_slice(&region_bytes([0; 3], [1, 1, 1], [1, 1, 1]).unwrap());
+                    push[o..o + 32]
+                        .copy_from_slice(&region_bytes([0; 3], [1, 1, 1], [1, 1, 1]).unwrap());
                 }
                 PushField::SlotGuestBase(s) if s == slot(0) => {
                     push[o..o + 8].copy_from_slice(&slot_word(DATA).to_le_bytes());
@@ -699,55 +722,163 @@ entry:
         (dst_out, out.buffers[2].clone())
     };
 
-    let words_to_bytes = |ws: &[u32]| -> Vec<u8> {
-        ws.iter().flat_map(|w| w.to_le_bytes()).collect()
-    };
+    let words_to_bytes =
+        |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
     let bytes_to_words = |bs: &[u8]| -> Vec<u32> {
-        bs.chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        bs.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     };
 
-    let src_f = words_to_bytes(&[0x3F80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000, 0x40A0_0000]);
+    let src_f = words_to_bytes(&[
+        0x3F80_0000,
+        0x4000_0000,
+        0x4040_0000,
+        0x4080_0000,
+        0x40A0_0000,
+    ]);
     let init_dst = words_to_bytes(&[SENTINEL; 6]);
 
     // Fast path: all 4 lanes in bounds.
-    let (dst, z) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 20), (0, 24), false);
-    assert_eq!(bytes_to_words(&dst)[0..5], [0x3F80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000, SENTINEL]);
+    let (dst, z) = run_kernel(
+        "vec4_float_copy",
+        0,
+        src_f.clone(),
+        init_dst.clone(),
+        (0, 20),
+        (0, 24),
+        false,
+    );
+    assert_eq!(
+        bytes_to_words(&dst)[0..5],
+        [0x3F80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000, SENTINEL]
+    );
     assert!(z.iter().all(|&b| b == 0));
 
     // Partial OOB read (src len = 8 bytes -> lanes 0,1 real, lanes 2,3 zero).
-    let (dst, _) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 8), (0, 24), false);
+    let (dst, _) = run_kernel(
+        "vec4_float_copy",
+        0,
+        src_f.clone(),
+        init_dst.clone(),
+        (0, 8),
+        (0, 24),
+        false,
+    );
     assert_eq!(bytes_to_words(&dst)[0..4], [0x3F80_0000, 0x4000_0000, 0, 0]);
 
     // Partial OOB read at non-zero offset (k=1 -> offset 4, src len=12 -> reads words 1,2 then 0,0).
-    let (dst, _) = run_kernel("vec4_float_copy", 1, src_f.clone(), init_dst.clone(), (0, 12), (0, 24), false);
-    assert_eq!(bytes_to_words(&dst)[0..5], [SENTINEL, 0x4000_0000, 0x4040_0000, 0, 0]);
+    let (dst, _) = run_kernel(
+        "vec4_float_copy",
+        1,
+        src_f.clone(),
+        init_dst.clone(),
+        (0, 12),
+        (0, 24),
+        false,
+    );
+    assert_eq!(
+        bytes_to_words(&dst)[0..5],
+        [SENTINEL, 0x4000_0000, 0x4040_0000, 0, 0]
+    );
 
     // Partial OOB write (dst len = 8 bytes -> writes lanes 0,1 only; lanes 2,3 remain SENTINEL).
-    let (dst, _) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 20), (0, 8), false);
-    assert_eq!(bytes_to_words(&dst)[0..4], [0x3F80_0000, 0x4000_0000, SENTINEL, SENTINEL]);
+    let (dst, _) = run_kernel(
+        "vec4_float_copy",
+        0,
+        src_f.clone(),
+        init_dst.clone(),
+        (0, 20),
+        (0, 8),
+        false,
+    );
+    assert_eq!(
+        bytes_to_words(&dst)[0..4],
+        [0x3F80_0000, 0x4000_0000, SENTINEL, SENTINEL]
+    );
 
     // Full OOB read + write.
-    let (dst, _) = run_kernel("vec4_float_copy", 0, src_f.clone(), init_dst.clone(), (0, 0), (0, 0), false);
+    let (dst, _) = run_kernel(
+        "vec4_float_copy",
+        0,
+        src_f.clone(),
+        init_dst.clone(),
+        (0, 0),
+        (0, 0),
+        false,
+    );
     assert_eq!(bytes_to_words(&dst)[0..4], [SENTINEL; 4]);
 
     // Half4 fast path + NaN payload preservation + partial OOB (6 bytes = 3 halves in bounds, 4th zero).
     let h_in: [u16; 4] = [0x7E13, 0x7C55, 0x3C00, 0xBC00];
     let h_bytes: Vec<u8> = h_in.iter().flat_map(|x| x.to_le_bytes()).collect();
     let h_dst = vec![0xEEu8; 16];
-    let (dst, _) = run_kernel("vec4_half_copy", 0, h_bytes.clone(), h_dst.clone(), (0, 8), (0, 16), false);
-    assert_eq!(&dst[0..8], &h_bytes[..], "half4 fast path must preserve NaN payloads bit-for-bit");
-    let (dst, _) = run_kernel("vec4_half_copy", 0, h_bytes.clone(), h_dst.clone(), (0, 6), (0, 16), false);
-    assert_eq!(&dst[0..6], &h_bytes[0..6], "half4 partial OOB must keep in-bounds lanes & NaN payloads");
-    assert_eq!(&dst[6..8], &[0, 0], "half4 partial OOB lane 3 must read zero");
+    let (dst, _) = run_kernel(
+        "vec4_half_copy",
+        0,
+        h_bytes.clone(),
+        h_dst.clone(),
+        (0, 8),
+        (0, 16),
+        false,
+    );
+    assert_eq!(
+        &dst[0..8],
+        &h_bytes[..],
+        "half4 fast path must preserve NaN payloads bit-for-bit"
+    );
+    let (dst, _) = run_kernel(
+        "vec4_half_copy",
+        0,
+        h_bytes.clone(),
+        h_dst.clone(),
+        (0, 6),
+        (0, 16),
+        false,
+    );
+    assert_eq!(
+        &dst[0..6],
+        &h_bytes[0..6],
+        "half4 partial OOB must keep in-bounds lanes & NaN payloads"
+    );
+    assert_eq!(
+        &dst[6..8],
+        &[0, 0],
+        "half4 partial OOB lane 3 must read zero"
+    );
     // Half4 partial OOB write (dst len = 6 bytes -> writes lanes 0..2, preserves sentinel bytes 6..8).
-    let (dst, _) = run_kernel("vec4_half_copy", 0, h_bytes.clone(), h_dst.clone(), (0, 8), (0, 6), false);
-    assert_eq!(&dst[0..6], &h_bytes[0..6], "half4 partial OOB write must store lanes 0..2");
-    assert_eq!(&dst[6..8], &[0xEE, 0xEE], "half4 partial OOB write must drop lane 3");
+    let (dst, _) = run_kernel(
+        "vec4_half_copy",
+        0,
+        h_bytes.clone(),
+        h_dst.clone(),
+        (0, 8),
+        (0, 6),
+        false,
+    );
+    assert_eq!(
+        &dst[0..6],
+        &h_bytes[0..6],
+        "half4 partial OOB write must store lanes 0..2"
+    );
+    assert_eq!(
+        &dst[6..8],
+        &[0xEE, 0xEE],
+        "half4 partial OOB write must drop lane 3"
+    );
 
     // Alias barrier: when src and dst point to the same buffer, store 777 to dst[1] must be observed by load src[1].
     let alias_buf = words_to_bytes(&[100, 200, 300, 400]);
-    let (dst, _) = run_kernel("aliased_barrier", 0, alias_buf, Vec::new(), (0, 16), (0, 16), true);
+    let (dst, _) = run_kernel(
+        "aliased_barrier",
+        0,
+        alias_buf,
+        Vec::new(),
+        (0, 16),
+        (0, 16),
+        true,
+    );
     assert_eq!(bytes_to_words(&dst)[0..2], [877, 777]);
 }

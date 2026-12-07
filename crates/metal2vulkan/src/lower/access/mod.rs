@@ -1241,10 +1241,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
             lowering.push(Some(SlotLowering::Psb { start: 0 }));
             continue;
         }
-        if replay
-            || (identity(p) && !binds)
-            || cx.families.access.typed_slots.contains(&i)
-        {
+        if replay || (identity(p) && !binds) || cx.families.access.typed_slots.contains(&i) {
             lowering.push(Some(psb_lowering(window)?));
             continue;
         }

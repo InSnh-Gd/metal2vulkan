@@ -44,6 +44,7 @@ pub const fn lds_uvec2_offset(stage: u32, row: u32, col_uvec2: u32, rows_per_sta
 }
 
 /// Workgroup-uniform interior fast-path predicate.
+#[allow(clippy::too_many_arguments)]
 pub const fn is_interior(
     m0: u32,
     n0: u32,
@@ -171,18 +172,12 @@ pub const fn transpose_4x4_u16(rows: [[u32; 2]; 4]) -> [[u32; 2]; 4] {
     let lo3 = rows[3][0];
     let hi3 = rows[3][1];
     [
-        [
-            (lo0 & 0xFFFF) | (lo1 << 16),
-            (lo2 & 0xFFFF) | (lo3 << 16),
-        ],
+        [(lo0 & 0xFFFF) | (lo1 << 16), (lo2 & 0xFFFF) | (lo3 << 16)],
         [
             (lo0 >> 16) | (lo1 & 0xFFFF_0000),
             (lo2 >> 16) | (lo3 & 0xFFFF_0000),
         ],
-        [
-            (hi0 & 0xFFFF) | (hi1 << 16),
-            (hi2 & 0xFFFF) | (hi3 << 16),
-        ],
+        [(hi0 & 0xFFFF) | (hi1 << 16), (hi2 & 0xFFFF) | (hi3 << 16)],
         [
             (hi0 >> 16) | (hi1 & 0xFFFF_0000),
             (hi2 >> 16) | (hi3 & 0xFFFF_0000),
@@ -247,7 +242,10 @@ mod tests {
                     for wy in 0..npm {
                         for wx in 0..npn {
                             let (pm, pn) = swizzle_tile(wx, wy, npm, npn, g);
-                            assert!(pm < npm && pn < npn, "oob ({pm},{pn}) for ({npm},{npn}) g={g}");
+                            assert!(
+                                pm < npm && pn < npn,
+                                "oob ({pm},{pn}) for ({npm},{npn}) g={g}"
+                            );
                             assert!(
                                 seen.insert((pm, pn)),
                                 "duplicate ({pm},{pn}) for ({npm},{npn}) g={g}"
@@ -305,12 +303,9 @@ mod tests {
     #[test]
     fn bit_transposes_match_element_transpose() {
         // 4x4 u16
-        let mut mat16 = [[0u16; 4]; 4];
-        for r in 0..4 {
-            for c in 0..4 {
-                mat16[r][c] = (0x1000 + r * 0x100 + c * 0x11) as u16;
-            }
-        }
+        let mat16: [[u16; 4]; 4] = std::array::from_fn(|r| {
+            std::array::from_fn(|c| (0x1000 + r * 0x100 + c * 0x11) as u16)
+        });
         let rows16 = std::array::from_fn(|r| {
             [
                 u32::from(mat16[r][0]) | (u32::from(mat16[r][1]) << 16),
@@ -331,12 +326,8 @@ mod tests {
         }
 
         // 8x8 u8
-        let mut mat8 = [[0u8; 8]; 8];
-        for r in 0..8 {
-            for c in 0..8 {
-                mat8[r][c] = ((r * 13 + c * 7 + 1) & 0xFF) as u8;
-            }
-        }
+        let mat8: [[u8; 8]; 8] =
+            std::array::from_fn(|r| std::array::from_fn(|c| ((r * 13 + c * 7 + 1) & 0xFF) as u8));
         let rows8 = std::array::from_fn(|r| {
             [
                 u32::from_le_bytes([mat8[r][0], mat8[r][1], mat8[r][2], mat8[r][3]]),

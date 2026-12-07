@@ -1035,7 +1035,7 @@ impl ComputeCommandEncoder {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
         let length = buffer.length();
-        if offset % 4 != 0 {
+        if !offset.is_multiple_of(4) {
             return Err(Error::Refused(Refusal::IndirectOffset { offset, length }));
         }
         if offset.checked_add(12).is_none_or(|end| end > length) {

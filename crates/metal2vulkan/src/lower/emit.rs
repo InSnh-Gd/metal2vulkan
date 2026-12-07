@@ -757,7 +757,11 @@ impl<'a> EmitCx<'a> {
                 return Ok(word);
             }
             let bias = access::psb::k64(fb, access::SLOT_ADDRESS_BIAS)?;
-            let op = if want_biased { BinOp::ISub } else { BinOp::IAdd };
+            let op = if want_biased {
+                BinOp::ISub
+            } else {
+                BinOp::IAdd
+            };
             fb.binary(op, word, bias)
         };
         let entry = fb.entry_block();
@@ -1327,8 +1331,13 @@ impl<'a> Emitter<'a> {
                         return Err(self.cx.fail("coalesced load lane count mismatch"));
                     }
                     self.cx.on_spine(fb);
-                    self.finish_value(fb, v, lanes[0], vars)?;
-                    for (&lane_v, &lane_sv) in group.lanes[1..].iter().zip(&lanes[1..]) {
+                    let (Some((&first_sv, rest_sv)), Some((_, rest_v))) =
+                        (lanes.split_first(), group.lanes.split_first())
+                    else {
+                        return Err(self.cx.fail("coalesced load has no lanes"));
+                    };
+                    self.finish_value(fb, v, first_sv, vars)?;
+                    for (&lane_v, &lane_sv) in rest_v.iter().zip(rest_sv) {
                         precomputed_loads.insert(lane_v, lane_sv);
                     }
                 }
@@ -1359,21 +1368,28 @@ impl<'a> Emitter<'a> {
                     if entry.1.len() <= lane {
                         entry.1.resize(lane + 1, None);
                     }
-                    entry.1[lane] = Some(val_sv);
+                    if let Some(slot) = entry.1.get_mut(lane) {
+                        *slot = Some(val_sv);
+                    }
                 }
                 Some(Action::StoreCommit {
                     group_id,
                     lane,
                     group,
                 }) => {
-                    let last_val = self.cx.operand(fb, group.vals[*lane])?;
+                    let Some(&last_src) = group.vals.get(*lane) else {
+                        return Err(self.cx.fail("coalesced store lane out of range"));
+                    };
+                    let last_val = self.cx.operand(fb, last_src)?;
                     let Some((Some(ptr0_sv), mut vals)) = pending_stores.remove(group_id) else {
                         return Err(self.cx.fail("coalesced store missing deferred lanes"));
                     };
                     if vals.len() <= *lane {
                         vals.resize(*lane + 1, None);
                     }
-                    vals[*lane] = Some(last_val);
+                    if let Some(slot) = vals.get_mut(*lane) {
+                        *slot = Some(last_val);
+                    }
                     let mut dense = Vec::with_capacity(vals.len());
                     for item in vals {
                         let Some(x) = item else {

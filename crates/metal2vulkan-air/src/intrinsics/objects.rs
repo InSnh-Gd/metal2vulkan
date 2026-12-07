@@ -513,9 +513,7 @@ impl Tensor {
                     Signature::new(ret, &[dev, i16s, i16s])
                 }
             }
-            Tensor::GlobalRead { elem } => {
-                Signature::new(num(elem.ir_elem(), 1), &[dev, i16s, p])
-            }
+            Tensor::GlobalRead { elem } => Signature::new(num(elem.ir_elem(), 1), &[dev, i16s, p]),
             Tensor::GlobalWrite { elem } => {
                 Signature::new(Operand::Void, &[dev, i16s, p, num(elem.ir_elem(), 1)])
             }

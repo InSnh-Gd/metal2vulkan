@@ -95,19 +95,18 @@ fn a_kernels_plain_draw_compiles_and_unrepresented_icb_ops_fail_closed() {
 
 #[test]
 fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_size() {
-    use std::collections::BTreeMap;
     use super::engine_pointer_memory::assemble as assemble_text;
     use super::engine_word_phases::slot_word;
     use crate::lower::dispatch::region_bytes;
     use crate::pipeline::testing::compile_kept;
     use crate::spirv::interp::{run, Buffer, Config, Resources};
+    use std::collections::BTreeMap;
 
     let Some(bc) = assemble("icb_replay_encode") else {
         return;
     };
     let p = profile("lavapipe", identity()).expect("lavapipe");
-    let (a, plan, module) =
-        compile_kept(&bc, "icb_replay_encode", &p).expect("icb_replay_encode");
+    let (a, plan, module) = compile_kept(&bc, "icb_replay_encode", &p).expect("icb_replay_encode");
     link_and_validate(&a, &p).expect("icb_replay_encode L3");
 
     let enc_addr = 0x0001_0000_0000u64;
@@ -132,7 +131,9 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
     let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let region = region_bytes([0; 3], [2, 1, 1], [2, 1, 1]).expect("region");
     for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else { continue };
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
         let o = offset as usize;
         match f.field {
             PushField::SlotGuestBase(s) => {
@@ -150,10 +151,26 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
     }
     let res = Resources {
         buffers: vec![
-            Buffer { slot: None, address: Some(enc_addr), bytes: enc_bytes },
-            Buffer { slot: None, address: Some(params_addr), bytes: vec![0u8; 512] },
-            Buffer { slot: None, address: Some(out_addr), bytes: vec![0u8; 512] },
-            Buffer { slot: None, address: Some(icb_addr), bytes: icb_bytes },
+            Buffer {
+                slot: None,
+                address: Some(enc_addr),
+                bytes: enc_bytes,
+            },
+            Buffer {
+                slot: None,
+                address: Some(params_addr),
+                bytes: vec![0u8; 512],
+            },
+            Buffer {
+                slot: None,
+                address: Some(out_addr),
+                bytes: vec![0u8; 512],
+            },
+            Buffer {
+                slot: None,
+                address: Some(icb_addr),
+                bytes: icb_bytes,
+            },
         ],
         push,
         spec: BTreeMap::from(crate::pipeline::threadgroup_constants([2, 1, 1])),
@@ -165,7 +182,7 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
 
     // Slot 0 (tid=0 -> concurrent_dispatch_threadgroups(8,1,1; 8,1,1))
     let s0 = 64usize;
-    assert_eq!(rd32(s0 + 0), 5); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH
+    assert_eq!(rd32(s0), 5); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH
     assert_eq!(rd32(s0 + 12), 1 | 4); // PIPELINE_SET | BARRIER
     assert_eq!(rd64(s0 + 16), pso_token);
     assert_eq!(rd32(s0 + 24), 0b11); // kernel slots 0 and 1 bound
@@ -178,7 +195,7 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
 
     // Slot 1 (tid=1 -> concurrent_dispatch_threads(64,1,1; 8,1,1), buffer offset = 64 * 4 = 256)
     let s1 = 64usize + 640;
-    assert_eq!(rd32(s1 + 0), 6); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH_THREADS
+    assert_eq!(rd32(s1), 6); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH_THREADS
     assert_eq!(rd32(s1 + 12), 1 | 4);
     assert_eq!(rd64(s1 + 16), pso_token);
     assert_eq!(rd32(s1 + 32), 64);

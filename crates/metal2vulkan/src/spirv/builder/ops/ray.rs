@@ -9,7 +9,9 @@ use crate::spirv::builder::function::FunctionBuilder;
 use crate::spirv::builder::ops::err;
 use crate::spirv::error::{BResult, OperandRule};
 use crate::spirv::ids::{TypeId, Value};
-use crate::spirv::ir::{Inst, RayQueryAtLevelValue, RayQueryInst, RayQueryValue, StorageClass, Type};
+use crate::spirv::ir::{
+    Inst, RayQueryAtLevelValue, RayQueryInst, RayQueryValue, StorageClass, Type,
+};
 
 /// The operands of `OpRayQueryInitializeKHR` after the query: operand positions 1 to 7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -174,8 +174,8 @@ mod select;
 mod shared;
 
 pub use constexpr::{address_modes, constexpr_desc, state_of, state_words};
-pub(crate) use emit::{sampler_word, HoistedPixelScale};
 pub use emit::{emit_entry, hoisted_gradients, sampling_value};
+pub(crate) use emit::{sampler_word, HoistedPixelScale};
 pub use select::{select_heap_sampling, select_sampling};
 pub(crate) use shared::{shared_value, Candidates};
 

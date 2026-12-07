@@ -1236,8 +1236,9 @@ fn opengl_mode_allows_wider_same_class_varying_while_metal_refuses() {
         link(&[&vs, &fs_narrow], &render(), &p).unwrap_err(),
         Error::Unsupported(Unsupported::not_representable(Feature::UnmatchedVarying))
     );
-    let gl_linked = crate::pipeline::link::link_with_opengl(&[&vs, &fs_narrow], &render(), true, &p)
-        .expect("OpenGL mode links float4 -> float2 varying");
+    let gl_linked =
+        crate::pipeline::link::link_with_opengl(&[&vs, &fs_narrow], &render(), true, &p)
+            .expect("OpenGL mode links float4 -> float2 varying");
     assert_eq!(gl_linked.table.locations[&key("slot8")], (0, 0));
     assert_eq!(gl_linked.table.locations[&key("slot9")], (1, 0));
     for a in [&vs, &fs_narrow] {

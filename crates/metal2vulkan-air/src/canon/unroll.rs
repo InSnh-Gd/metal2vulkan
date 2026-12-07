@@ -1652,7 +1652,7 @@ fn normalize_bool_loops_in(
             .ok_or_else(|| invariant("block out of range"))?;
         let term_id = block.end.raw().checked_sub(1);
         for (i, _) in body.block_insts(b) {
-            if drop_inst[i.index()] {
+            if at(&drop_inst, i.index())? {
                 continue;
             }
             if l_idx != NONE && Some(i.raw()) == term_id {
@@ -1683,7 +1683,9 @@ fn normalize_bool_loops_in(
         let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
         let h_idx = at(&header_of, b.index())?;
         if h_idx != NONE {
-            let bl = &found[h_idx as usize];
+            let bl = found
+                .get(h_idx as usize)
+                .ok_or_else(|| invariant("bool loop out of range"))?;
             let iv_next = at(&iv_next_ids, h_idx as usize)?;
             let phi_inst = body
                 .insts
@@ -1714,11 +1716,13 @@ fn normalize_bool_loops_in(
         let l_idx = at(&latch_of, b.index())?;
         let term_id = block.end.raw().checked_sub(1);
         for (i, inst) in body.block_insts(b) {
-            if drop_inst[i.index()] {
+            if at(&drop_inst, i.index())? {
                 continue;
             }
             if l_idx != NONE && Some(i.raw()) == term_id {
-                let bl = &found[l_idx as usize];
+                let bl = found
+                    .get(l_idx as usize)
+                    .ok_or_else(|| invariant("bool loop out of range"))?;
                 let iv = at(&iv_ids, l_idx as usize)?;
                 let iv_next = at(&iv_next_ids, l_idx as usize)?;
                 let cmp = at(&cmp_ids, l_idx as usize)?;
@@ -1785,9 +1789,10 @@ fn normalize_bool_loops_in(
             let mut kind = inst.kind.clone();
             kind.for_each_value_mut(|v| {
                 if let Value::Inst(old) = *v {
-                    let mapped = inst_map[old.index()];
-                    debug_assert_ne!(mapped.raw(), NONE);
-                    *v = Value::Inst(mapped);
+                    if let Some(&mapped) = inst_map.get(old.index()) {
+                        debug_assert_ne!(mapped.raw(), NONE);
+                        *v = Value::Inst(mapped);
+                    }
                 }
             });
             out.push_inst(Inst { ty: inst.ty, kind }, m)?;
@@ -1879,7 +1884,15 @@ pub(super) fn hint_small_counted_loops(
                     consts,
                     held: 0,
                 };
-                let decided = runs(&cx, l, &s, (&mut folder, globals), HINT_MAX_TRIPS, m, |_, _| {})?;
+                let decided = runs(
+                    &cx,
+                    l,
+                    &s,
+                    (&mut folder, globals),
+                    HINT_MAX_TRIPS,
+                    m,
+                    |_, _| {},
+                )?;
                 s.release(m);
                 let Some((trips, _)) = decided else {
                     continue;
@@ -1898,8 +1911,15 @@ pub(super) fn hint_small_counted_loops(
                         nested_unknown = true;
                         break;
                     };
-                    let nd =
-                        runs(&cx, n, &ns, (&mut folder, globals), HINT_MAX_TRIPS, m, |_, _| {})?;
+                    let nd = runs(
+                        &cx,
+                        n,
+                        &ns,
+                        (&mut folder, globals),
+                        HINT_MAX_TRIPS,
+                        m,
+                        |_, _| {},
+                    )?;
                     ns.release(m);
                     match nd {
                         Some((nt, _)) => total_trips = total_trips.saturating_mul(u64::from(nt)),

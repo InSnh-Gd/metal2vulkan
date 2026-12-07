@@ -436,7 +436,12 @@ pub(super) fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -
 
 /// Store `v` as `leaf` at `p`, contained. Returns whether the store merges a partial word
 /// ([`leaf::store`]).
-pub(super) fn store_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared, v: SValue) -> BResult<bool> {
+pub(super) fn store_one(
+    fb: &mut FunctionBuilder<'_>,
+    leaf: &Leaf,
+    p: Prepared,
+    v: SValue,
+) -> BResult<bool> {
     let mut mem = p.mem;
     match (p.inb, p.guard_store) {
         (Some(inb), true) => {

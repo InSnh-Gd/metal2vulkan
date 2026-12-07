@@ -650,7 +650,9 @@ fn body_has_loop(body: &crate::air::ir::Body) -> bool {
         if color.get(sidx).copied().unwrap_or(2) != 0 {
             continue;
         }
-        color[sidx] = 1;
+        if let Some(slot) = color.get_mut(sidx) {
+            *slot = 1;
+        }
         stack.push((start, body.successors(start).collect()));
         while let Some((b, succs)) = stack.last_mut() {
             if let Some(next) = succs.pop() {
@@ -658,7 +660,9 @@ fn body_has_loop(body: &crate::air::ir::Body) -> bool {
                 match color.get(nidx).copied() {
                     Some(1) => return true,
                     Some(0) => {
-                        color[nidx] = 1;
+                        if let Some(slot) = color.get_mut(nidx) {
+                            *slot = 1;
+                        }
                         stack.push((next, body.successors(next).collect()));
                     }
                     _ => {}
@@ -807,7 +811,11 @@ fn load_source(
             let Some(&(binding, image)) = cx.decl.families.sampler.combined.get(&key) else {
                 return Err(cx.fail(format!("combined binding {key:?} is not declared")));
             };
-            Ok((LoadedSource::Sampled(binding.sampled_image(fb)?), image, None))
+            Ok((
+                LoadedSource::Sampled(binding.sampled_image(fb)?),
+                image,
+                None,
+            ))
         }
         // Under the identity domains the heap element through the slot's or constexpr sampler's
         // element of the set-1 sampler array of the use, as a texture slot's sampling reads it.

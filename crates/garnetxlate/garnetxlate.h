@@ -62,6 +62,24 @@ extern "C" {
 #define GARNETX_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC  (1ull << 34)
 #define GARNETX_V4_FEAT_SHADER_RESOURCE_RESIDENCY    (1ull << 35)
 #define GARNETX_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK (1ull << 36)
+/* Bits 37..39 are reserved by Garnet (garnet_xlate_v4.h):
+ *   bit 37: SHADER_SPLIT_BARRIER
+ *   bit 38: GARNET_SWMMAC
+ *   bit 39: INT_DOT_PRODUCT
+ * Do not allocate bits 37..39 here; Xe3/ANV additive bits start at bit 40.
+ *
+ * INVERTED POLARITY (opt-out): unlike bits 0..36 and 41, bit 40 defaults to 0
+ * (assuming host support for shaderStorageImageMultisample so all existing RADV
+ * callers remain unchanged). Set bit 40 = 1 only when the host driver/GPU (e.g.
+ * Intel Xe3 / Mesa ANV) does not advertise shaderStorageImageMultisample.
+ */
+#define GARNETX_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE    (1ull << 40)
+/* Opt-in capability bit (standard polarity: 1 = supported). Enables
+ * VkFeature::DynamicRenderingLocalRead (plus VK_KHR_dynamic_rendering_local_read
+ * below Vulkan 1.4). Currently partitions profile_fingerprint / pipeline caches
+ * ahead of future local-read lowering (no SPIR-V lowering consumer yet).
+ */
+#define GARNETX_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ    (1ull << 41)
 
 /* GarnetxV4CompileOptions::flags bits */
 #define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)

@@ -3801,11 +3801,11 @@ fn barrier_guards(text: &str) -> (usize, usize) {
 /// product is exact in any order.
 fn simd_input(t: u32) -> f32 {
     let lane = t % 32;
-    let sign = if lane % 2 == 0 { 1.0 } else { -1.0 };
+    let sign = if lane.is_multiple_of(2) { 1.0 } else { -1.0 };
     match lane {
         0..8 => 2.0 * sign,
         8..14 => 0.5 * sign,
-        _ if lane % 3 == 0 => -1.0,
+        _ if lane.is_multiple_of(3) => -1.0,
         _ => 1.0,
     }
 }
@@ -4521,19 +4521,48 @@ declare { <4 x float>, i8 } @air.sample_texture_2d_array.v4f32(ptr addrspace(1),
     };
 
     let cases: [(&[u8], &str, Op, usize, bool); 5] = [
-        (&sampling, "sample_min_lod", Op::ImageSampleImplicitLod, 1, false),
-        (&sampling, "sample_level", Op::ImageSampleExplicitLod, 1, false),
-        (&sampling, "sample_grad", Op::ImageSampleExplicitLod, 3, false),
-        (&array_bc, "sample_array_runtime", Op::ImageSampleExplicitLod, 1, true),
-        (&arg_samplers, "argument_sampler_sample", Op::ImageSampleExplicitLod, 1, false),
+        (
+            &sampling,
+            "sample_min_lod",
+            Op::ImageSampleImplicitLod,
+            1,
+            false,
+        ),
+        (
+            &sampling,
+            "sample_level",
+            Op::ImageSampleExplicitLod,
+            1,
+            false,
+        ),
+        (
+            &sampling,
+            "sample_grad",
+            Op::ImageSampleExplicitLod,
+            3,
+            false,
+        ),
+        (
+            &array_bc,
+            "sample_array_runtime",
+            Op::ImageSampleExplicitLod,
+            1,
+            true,
+        ),
+        (
+            &arg_samplers,
+            "argument_sampler_sample",
+            Op::ImageSampleExplicitLod,
+            1,
+            false,
+        ),
     ];
 
     for stem in PROFILES {
         let p = profile(stem, identity()).unwrap_or_else(|e| panic!("{e}"));
         for (bc, entry, sample_op, expected_scaled_vals, is_array) in cases {
             let what = format!("{stem}: {entry}");
-            let (a, _, _) =
-                compile_kept(bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (a, _, _) = compile_kept(bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
             link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
             if stem == PROFILES[0] {
                 validate_envs(&a.module.words, &what);
@@ -4567,28 +4596,74 @@ declare { <4 x float>, i8 } @air.sample_texture_2d_array.v4f32(ptr addrspace(1),
             let false_blk = &blocks[&false_id];
             let true_blk = &blocks[&true_id];
             let merge_blk = &blocks[&merge_id];
-            assert_eq!(op_count(hdr, Op::ImageQuerySizeLod), 0, "{what}: header SizeLod");
+            assert_eq!(
+                op_count(hdr, Op::ImageQuerySizeLod),
+                0,
+                "{what}: header SizeLod"
+            );
             assert_eq!(op_count(hdr, Op::FDiv), 0, "{what}: header FDiv");
-            assert_eq!(op_count(false_blk, Op::ImageQuerySizeLod), 0, "{what}: false arm SizeLod");
+            assert_eq!(
+                op_count(false_blk, Op::ImageQuerySizeLod),
+                0,
+                "{what}: false arm SizeLod"
+            );
             assert_eq!(op_count(false_blk, Op::FDiv), 0, "{what}: false arm FDiv");
-            assert_eq!(op_count(false_blk, Op::ExtInst), 0, "{what}: false arm Floor");
-            assert_eq!(op_count(false_blk, Op::SampledImage), 0, "{what}: false arm SampledImage");
-            assert_eq!(op_count(false_blk, sample_op), 0, "{what}: false arm sample");
+            assert_eq!(
+                op_count(false_blk, Op::ExtInst),
+                0,
+                "{what}: false arm Floor"
+            );
+            assert_eq!(
+                op_count(false_blk, Op::SampledImage),
+                0,
+                "{what}: false arm SampledImage"
+            );
+            assert_eq!(
+                op_count(false_blk, sample_op),
+                0,
+                "{what}: false arm sample"
+            );
 
             // Pixel-coordinate arm (PIXEL_COORDINATES == 1) computes level-0 size, NEAREST/LINEAR
             // centre selection (Floor + FAdd + Select), and divides coord (+ dx/dy for grad) by size.
-            assert_eq!(op_count(true_blk, Op::ImageQuerySizeLod), 1, "{what}: true arm SizeLod");
-            assert_eq!(op_count(true_blk, Op::FDiv), expected_scaled_vals, "{what}: true arm FDivs");
-            assert!(op_count(true_blk, Op::ExtInst) >= 1, "{what}: true arm Floor");
+            assert_eq!(
+                op_count(true_blk, Op::ImageQuerySizeLod),
+                1,
+                "{what}: true arm SizeLod"
+            );
+            assert_eq!(
+                op_count(true_blk, Op::FDiv),
+                expected_scaled_vals,
+                "{what}: true arm FDivs"
+            );
+            assert!(
+                op_count(true_blk, Op::ExtInst) >= 1,
+                "{what}: true arm Floor"
+            );
             assert!(op_count(true_blk, Op::FAdd) >= 1, "{what}: true arm +0.5");
-            assert!(op_count(true_blk, Op::Select) >= 1, "{what}: true arm NEAREST/LINEAR select");
-            assert_eq!(op_count(true_blk, Op::SampledImage), 0, "{what}: true arm SampledImage");
+            assert!(
+                op_count(true_blk, Op::Select) >= 1,
+                "{what}: true arm NEAREST/LINEAR select"
+            );
+            assert_eq!(
+                op_count(true_blk, Op::SampledImage),
+                0,
+                "{what}: true arm SampledImage"
+            );
             assert_eq!(op_count(true_blk, sample_op), 0, "{what}: true arm sample");
 
             // Merge block reconverges coord (+ grads) via OpPhi, constructs OpSampledImage once,
             // and runs OpImageSample* in uniform control flow.
-            assert_eq!(op_count(merge_blk, Op::Phi), expected_scaled_vals, "{what}: merge Phis");
-            assert_eq!(op_count(merge_blk, Op::SampledImage), 1, "{what}: merge SampledImage");
+            assert_eq!(
+                op_count(merge_blk, Op::Phi),
+                expected_scaled_vals,
+                "{what}: merge Phis"
+            );
+            assert_eq!(
+                op_count(merge_blk, Op::SampledImage),
+                1,
+                "{what}: merge SampledImage"
+            );
             assert_eq!(op_count(merge_blk, sample_op), 1, "{what}: merge sample op");
             if is_array {
                 assert!(

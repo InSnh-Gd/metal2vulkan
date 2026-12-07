@@ -161,7 +161,7 @@ pub fn encode_string(value: &str) -> Vec<u32> {
         word[..chunk.len()].copy_from_slice(chunk);
         out.push(u32::from_le_bytes(word));
     }
-    if value.len() % 4 == 0 {
+    if value.len().is_multiple_of(4) {
         out.push(0);
     }
     out
@@ -188,6 +188,12 @@ pub struct SpvBuilder {
     pub entry_fn: u32,
     u32_consts: HashMap<u32, u32>,
     u64_consts: HashMap<u64, u32>,
+}
+
+impl Default for SpvBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SpvBuilder {
@@ -371,9 +377,8 @@ impl SpvBuilder {
 
     /// Assemble the complete SPIR-V binary word stream.
     pub fn finish(self, entry_name: &str, local_size: [u32; 3]) -> Vec<u32> {
-        let mut words = Vec::with_capacity(
-            64 + self.decorations.len() + self.decls.len() + self.body.len(),
-        );
+        let mut words =
+            Vec::with_capacity(64 + self.decorations.len() + self.decls.len() + self.body.len());
         words.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, self.next_id + 1, 0]);
 
         for cap in &self.caps {

@@ -670,9 +670,7 @@ fn callee_tg_effect(
         } => (false, false),
         Callee::Air {
             op:
-                AirIntrinsic::SimdMatrix(
-                    SimdMatrix::Load8x8 { .. } | SimdMatrix::Load8x8Legacy { .. },
-                ),
+                AirIntrinsic::SimdMatrix(SimdMatrix::Load8x8 { .. } | SimdMatrix::Load8x8Legacy { .. }),
             ..
         } => (args.iter().any(|&v| targets(v)), false),
         Callee::Air {
@@ -806,7 +804,9 @@ fn threadgroup_needs_zero_init(cx: &SelectCx<'_>, target: Home) -> bool {
     }
     let mut visited = vec![[false; 2]; nblocks];
     let mut work: Vec<(BlockId, bool)> = Vec::with_capacity(nblocks);
-    visited[0][0] = true;
+    if let Some(entry) = visited.first_mut() {
+        entry[0] = true;
+    }
     work.push((BlockId::new(0), false));
     let mut barrier_reached: BTreeSet<InstId> = BTreeSet::new();
     let mut barrier_written: BTreeSet<InstId> = BTreeSet::new();
@@ -832,9 +832,9 @@ fn threadgroup_needs_zero_init(cx: &SelectCx<'_>, target: Home) -> bool {
         if !hit_barrier {
             let state = usize::from(written);
             for succ in body.successors(b) {
-                if let Some(slot) = visited.get_mut(succ.index()) {
-                    if !slot[state] {
-                        slot[state] = true;
+                if let Some(flag) = visited.get_mut(succ.index()).and_then(|s| s.get_mut(state)) {
+                    if !*flag {
+                        *flag = true;
                         work.push((succ, written));
                     }
                 }
@@ -1850,7 +1850,9 @@ fn typed_access_offset(
             Shape::Exact(x.checked_add(i64::from(byte_offset)).ok_or_else(refuse)?)
         }
         Sh::Is(Shape::Strided { base, strides }) => Shape::Strided {
-            base: base.checked_add(i64::from(byte_offset)).ok_or_else(refuse)?,
+            base: base
+                .checked_add(i64::from(byte_offset))
+                .ok_or_else(refuse)?,
             strides,
         },
         Sh::Empty => return Err(refuse()),
@@ -1922,8 +1924,14 @@ fn typed_access_offset(
 /// ([`emit_intrinsic_store`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IntrinsicStore {
-    Arena { access: LocalAccess, byte_offset: u32 },
-    Typed { access: TypedAccess, byte_offset: u32 },
+    Arena {
+        access: LocalAccess,
+        byte_offset: u32,
+    },
+    Typed {
+        access: TypedAccess,
+        byte_offset: u32,
+    },
 }
 
 impl IntrinsicStore {
