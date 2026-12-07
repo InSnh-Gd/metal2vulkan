@@ -203,9 +203,9 @@ jobs:
 
       # The published crates as crates.io takes them: each packages, and its package
       # builds alone against the others' packages, so none reads a file outside its own directory.
-      # Validation and the dev-tools crate are not published.
+      # Validation, conformance, devtools, harness, and Garnet internal crates are not published.
       - name: Package the published crates
-        run: cargo package --workspace --exclude metal2vulkan-validation --exclude metal2vulkan-conformance --exclude metal2vulkan-devtools --exclude metal2vulkan-harness
+        run: cargo package --workspace --exclude metal2vulkan-validation --exclude metal2vulkan-conformance --exclude metal2vulkan-devtools --exclude metal2vulkan-harness --exclude garnetxlate --exclude garnet-wmma-spv
 
       # With the AIR front end's crate's own tests, and the dev-tools crate's:
       # its tool runner and L3 checks.

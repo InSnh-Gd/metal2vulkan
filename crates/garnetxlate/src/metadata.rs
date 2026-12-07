@@ -350,6 +350,7 @@ fn encode_push_field(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bind_plan(
     profile: &DeviceProfile,
     raw_profile: &GarnetxV4DeviceProfile,

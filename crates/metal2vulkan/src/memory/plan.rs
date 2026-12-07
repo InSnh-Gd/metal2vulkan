@@ -1165,24 +1165,25 @@ impl Planner<'_> {
                                     stack.push(*t);
                                     stack.push(*f);
                                 }
-                                InstKind::BinOp { op, a, b, .. }
-                                    if matches!(
-                                        op,
+                                InstKind::BinOp {
+                                    op:
                                         crate::air::ir::BinOp::Add
-                                            | crate::air::ir::BinOp::Sub
-                                            | crate::air::ir::BinOp::Mul
-                                            | crate::air::ir::BinOp::UDiv
-                                            | crate::air::ir::BinOp::SDiv
-                                            | crate::air::ir::BinOp::URem
-                                            | crate::air::ir::BinOp::SRem
-                                            | crate::air::ir::BinOp::And
-                                            | crate::air::ir::BinOp::Or
-                                            | crate::air::ir::BinOp::Xor
-                                            | crate::air::ir::BinOp::Shl
-                                            | crate::air::ir::BinOp::LShr
-                                            | crate::air::ir::BinOp::AShr
-                                    ) =>
-                                {
+                                        | crate::air::ir::BinOp::Sub
+                                        | crate::air::ir::BinOp::Mul
+                                        | crate::air::ir::BinOp::UDiv
+                                        | crate::air::ir::BinOp::SDiv
+                                        | crate::air::ir::BinOp::URem
+                                        | crate::air::ir::BinOp::SRem
+                                        | crate::air::ir::BinOp::And
+                                        | crate::air::ir::BinOp::Or
+                                        | crate::air::ir::BinOp::Xor
+                                        | crate::air::ir::BinOp::Shl
+                                        | crate::air::ir::BinOp::LShr
+                                        | crate::air::ir::BinOp::AShr,
+                                    a,
+                                    b,
+                                    ..
+                                } => {
                                     stack.push(*a);
                                     stack.push(*b);
                                 }

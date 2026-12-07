@@ -244,6 +244,12 @@ impl Default for SpvBuilder {
     }
 }
 
+impl Default for SpvBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SpvBuilder {
     pub fn new() -> Self {
         let mut b = Self {

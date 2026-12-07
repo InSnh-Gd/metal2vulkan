@@ -703,8 +703,10 @@ entry:
         ws.iter().flat_map(|w| w.to_le_bytes()).collect()
     };
     let bytes_to_words = |bs: &[u8]| -> Vec<u32> {
-        bs.chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        bs.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     };
 

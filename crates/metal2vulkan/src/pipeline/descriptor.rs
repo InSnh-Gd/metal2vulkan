@@ -374,6 +374,8 @@ impl From<Function> for LinkedFunction {
 
 /// Where a pipeline stage comes from: a function to compile, or a function the caller already
 /// compiled (link and relocate only; no decode, no lowering).
+// Frozen public API variant layout (`tests/api_signatures.tsv`); do not box `FunctionDescriptor`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageSource {
     Function(FunctionDescriptor),

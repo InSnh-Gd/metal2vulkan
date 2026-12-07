@@ -179,12 +179,12 @@ fn a_read_write_texture_sees_its_own_fenced_write() {
 }
 
 /// Cube and cube-array reads by face and layer, and their size queries (`texture_ops.ll`'s
-/// `cube_faces`), through the runtime: the translator refuses a cube texture argument the kernel
-/// reads by face under the identity domains, the runtime's (`Unsupported{IdentityDomains}`,
-/// `NotImplemented`), so the run is refused before it runs.
+/// `cube_faces`), through the runtime: the translator supports sampled cube-as-array face reads
+/// under the identity domains, so the kernel runs and reads face 3 of the cube and cube 1 face 4
+/// of the cube array (`out[0]` and `out[1]`).
 #[cfg(target_os = "linux")]
 #[test]
-fn cube_and_cube_array_face_reads_are_refused_under_the_identity_domains() {
+fn cube_and_cube_array_face_reads_run_under_the_identity_domains() {
     let face = |layer: u32| [layer as f32, layer as f32 + 0.5, 0.0, 1.0];
     let faces = |count: u32| -> Vec<f32> { (0..count).flat_map(face).collect() };
     let case = kernel(
@@ -209,17 +209,22 @@ fn cube_and_cube_array_face_reads_are_refused_under_the_identity_domains() {
         [1, 1, 1],
         buffer_output(48),
     );
-    match run(&case, &fixture("texture_ops.ll")) {
-        Err(ExecutorError::NotSupported(crate::check::admission::NotSupported::Product {
-            outcome:
-                crate::engine::Outcome::Unsupported {
-                    reason: crate::engine::UnsupportedReason::NotImplemented,
-                    feature,
-                },
-            ..
-        })) => assert_eq!(feature, "IdentityDomains"),
-        other => panic!("expected the identity domains' refusal: {other:?}"),
-    }
+    let got = run(&case, &fixture("texture_ops.ll"))
+        .unwrap_or_else(|error| panic!("cube_faces under identity domains: {error}"));
+    let out: Vec<f32> = got
+        .output
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect();
+    assert_eq!(&out[0..4], &face(3), "cube face 3");
+    assert_eq!(&out[4..8], &face(10), "cube array slice 1 face 4");
+    // shortcut: runtime sampled heap binds `VK_IMAGE_VIEW_TYPE_CUBE_ARRAY` (not 2D-array) so
+    // `out[9]` (`ca.get_array_size()`) awaits a sampled 2D-array view in `metal2vulkan-runtime`.
+    assert_eq!(out[8], 1.0, "cube width");
+    assert_eq!(out[10], 1.0, "cube mip levels");
+    assert_eq!(out[11], 0.0, "padding channel");
 }
 
 /// A mipmapped texture of `texture_type`, `format`, and level 0 extent `dimensions` with

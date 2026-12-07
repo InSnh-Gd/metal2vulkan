@@ -1667,11 +1667,11 @@ mod on_device {
     /// Lane `lane`'s input of the SIMD-group products: two of magnitude 2 and six of 0.5 at most
     /// in a SIMD group, so every product and prefix product is exact in any order.
     fn simd_input(lane: u32) -> f32 {
-        let sign = if lane % 2 == 0 { 1.0 } else { -1.0 };
+        let sign = if lane.is_multiple_of(2) { 1.0 } else { -1.0 };
         match lane {
             0..8 => 2.0 * sign,
             8..14 => 0.5 * sign,
-            _ if lane % 3 == 0 => -1.0,
+            _ if lane.is_multiple_of(3) => -1.0,
             _ => 1.0,
         }
     }

@@ -123,7 +123,7 @@ fn eligible_access(plan: &Plan, id: InstId, a: &Access, is_first: bool) -> Optio
     if a.volatile || a.blob || a.targets.len() != 1 || a.coherence == Some(Coherence::Device) {
         return None;
     }
-    let target = a.targets[0];
+    let target = *a.targets.first()?;
     if !matches!(
         plan.families.access.slots.get(target.slot).copied().flatten(),
         Some(SlotLowering::Psb { .. })
@@ -155,11 +155,10 @@ pub(crate) fn plan_seq(plan: &Plan, seq: &[(InstId, ValueId)]) -> SeqPlan {
     let mut claimed = vec![false; seq.len()];
     let mut next_store_group = 0usize;
 
-    for i in 0..seq.len() {
-        if claimed[i] {
+    for (i, &(id0, v0)) in seq.iter().enumerate() {
+        if claimed.get(i).copied().unwrap_or(false) {
             continue;
         }
-        let (id0, v0) = seq[i];
         match plan.strategy(v0) {
             Some(Strategy::Access(AccessStrategy::Load(a0))) => {
                 let Some((kind0, target0)) = eligible_access(plan, id0, a0, true) else {
@@ -169,11 +168,10 @@ pub(crate) fn plan_seq(plan: &Plan, seq: &[(InstId, ValueId)]) -> SeqPlan {
                 let stride = a0.leaf.bytes;
                 let mut idxs = vec![i];
 
-                for j in (i + 1)..seq.len() {
+                for (j, &(idj, vj)) in seq.iter().enumerate().skip(i + 1) {
                     if idxs.len() == 4 {
                         break;
                     }
-                    let (idj, vj) = seq[j];
                     if has_fragment_hook(plan, idj) {
                         break;
                     }
@@ -182,7 +180,7 @@ pub(crate) fn plan_seq(plan: &Plan, seq: &[(InstId, ValueId)]) -> SeqPlan {
                             if ak.volatile || ak.coherence == Some(Coherence::Device) {
                                 break;
                             }
-                            if claimed[j] {
+                            if claimed.get(j).copied().unwrap_or(false) {
                                 continue;
                             }
                             if eligible_access(plan, idj, ak, false) == Some((kind0, target0))
@@ -205,22 +203,29 @@ pub(crate) fn plan_seq(plan: &Plan, seq: &[(InstId, ValueId)]) -> SeqPlan {
                 if kind0 == ElemKind::Half && idxs.len() == 3 {
                     idxs.truncate(2);
                 }
-                if idxs.len() >= 2 {
-                    let lanes: Vec<ValueId> = idxs.iter().map(|&k| seq[k].1).collect();
-                    for &k in &idxs {
-                        claimed[k] = true;
-                    }
-                    out.actions.insert(
-                        idxs[0],
-                        Action::LoadHead(LoadGroup {
-                            access0: a0.clone(),
-                            lanes,
-                            elem_bytes: stride,
-                            is_half: kind0 == ElemKind::Half,
-                        }),
-                    );
-                    for &k in &idxs[1..] {
-                        out.actions.insert(k, Action::LoadSkip);
+                if let [first, rest @ ..] = idxs.as_slice() {
+                    if !rest.is_empty() {
+                        let lanes: Vec<ValueId> = idxs
+                            .iter()
+                            .filter_map(|&k| seq.get(k).map(|s| s.1))
+                            .collect();
+                        for &k in &idxs {
+                            if let Some(slot) = claimed.get_mut(k) {
+                                *slot = true;
+                            }
+                        }
+                        out.actions.insert(
+                            *first,
+                            Action::LoadHead(LoadGroup {
+                                access0: a0.clone(),
+                                lanes,
+                                elem_bytes: stride,
+                                is_half: kind0 == ElemKind::Half,
+                            }),
+                        );
+                        for &k in rest {
+                            out.actions.insert(k, Action::LoadSkip);
+                        }
                     }
                 }
             }
@@ -236,14 +241,13 @@ pub(crate) fn plan_seq(plan: &Plan, seq: &[(InstId, ValueId)]) -> SeqPlan {
                 let mut idxs = vec![i];
                 let mut vals = vec![val0];
 
-                for j in (i + 1)..seq.len() {
+                for (j, &(idj, vj)) in seq.iter().enumerate().skip(i + 1) {
                     if idxs.len() == 4 {
                         break;
                     }
-                    if claimed[j] {
+                    if claimed.get(j).copied().unwrap_or(false) {
                         break;
                     }
-                    let (idj, vj) = seq[j];
                     if has_fragment_hook(plan, idj) {
                         break;
                     }
@@ -276,37 +280,40 @@ pub(crate) fn plan_seq(plan: &Plan, seq: &[(InstId, ValueId)]) -> SeqPlan {
                     idxs.truncate(2);
                     vals.truncate(2);
                 }
-                if idxs.len() >= 2 {
-                    let group_id = next_store_group;
-                    next_store_group += 1;
-                    for &k in &idxs {
-                        claimed[k] = true;
-                    }
-                    let last = idxs.len() - 1;
-                    for lane in 0..last {
+                if let [prefix @ .., last_idx] = idxs.as_slice() {
+                    if !prefix.is_empty() {
+                        let group_id = next_store_group;
+                        next_store_group += 1;
+                        for &k in &idxs {
+                            if let Some(slot) = claimed.get_mut(k) {
+                                *slot = true;
+                            }
+                        }
+                        for (lane, (&idx, &val)) in prefix.iter().zip(&vals).enumerate() {
+                            out.actions.insert(
+                                idx,
+                                Action::StoreDefer {
+                                    group_id,
+                                    lane,
+                                    ptr0: a0.ptr,
+                                    val,
+                                },
+                            );
+                        }
                         out.actions.insert(
-                            idxs[lane],
-                            Action::StoreDefer {
+                            *last_idx,
+                            Action::StoreCommit {
                                 group_id,
-                                lane,
-                                ptr0: a0.ptr,
-                                val: vals[lane],
+                                lane: prefix.len(),
+                                group: StoreGroup {
+                                    access0: a0.clone(),
+                                    vals,
+                                    elem_bytes: stride,
+                                    is_half: kind0 == ElemKind::Half,
+                                },
                             },
                         );
                     }
-                    out.actions.insert(
-                        idxs[last],
-                        Action::StoreCommit {
-                            group_id,
-                            lane: last,
-                            group: StoreGroup {
-                                access0: a0.clone(),
-                                vals,
-                                elem_bytes: stride,
-                                is_half: kind0 == ElemKind::Half,
-                            },
-                        },
-                    );
                 }
             }
             _ => {}
@@ -363,6 +370,7 @@ fn prepare_psb_unchecked(
 }
 
 fn load_vec_lanes(
+    cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     mem: psb::PsbMem,
     off: SValue,
@@ -411,17 +419,23 @@ fn load_vec_lanes(
     let mut out = Vec::with_capacity(count);
     for k in 0..count {
         let wi = k / 2;
+        let Some(tail) = words.get(wi..) else {
+            return Err(cx.fail("coalesced half load word index out of range"));
+        };
+        let Some(&w) = tail.first() else {
+            return Err(cx.fail("coalesced half load word missing"));
+        };
         let half_in_word = (k % 2) as u32;
         let h = if half_in_word == 0 {
-            words[wi]
+            w
         } else {
             let s = k32(fb, 16)?;
-            u32_op(fb, BinOp::ShiftRightLogical, words[wi], s)?
+            u32_op(fb, BinOp::ShiftRightLogical, w, s)?
         };
         out.push(narrow::from_word_halves(
             fb,
             scalar_leaf.form,
-            &words[wi..],
+            tail,
             half_in_word,
             h,
         )?);
@@ -430,6 +444,7 @@ fn load_vec_lanes(
 }
 
 fn store_vec_lanes(
+    cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     mem: psb::PsbMem,
     off: SValue,
@@ -456,22 +471,29 @@ fn store_vec_lanes(
     let mask16 = k32(fb, 0xFFFF)?;
     let sh16 = k32(fb, 16)?;
     let mut packed = Vec::with_capacity(word_count);
-    for pair in vals.chunks_exact(2) {
-        let lo = leaf::words_of(fb, &scalar_leaf, pair[0])?[0];
+    for &[v0, v1] in vals.as_chunks::<2>().0 {
+        let lo_words = leaf::words_of(fb, &scalar_leaf, v0)?;
+        let Some(&lo) = lo_words.first() else {
+            return Err(cx.fail("coalesced half store produced no low word"));
+        };
         let lo = u32_op(fb, BinOp::BitwiseAnd, lo, mask16)?;
-        let hi = leaf::words_of(fb, &scalar_leaf, pair[1])?[0];
+        let hi_words = leaf::words_of(fb, &scalar_leaf, v1)?;
+        let Some(&hi) = hi_words.first() else {
+            return Err(cx.fail("coalesced half store produced no high word"));
+        };
         let hi = u32_op(fb, BinOp::ShiftLeftLogical, hi, sh16)?;
         packed.push(u32_op(fb, BinOp::BitwiseOr, lo, hi)?);
     }
-    let raw = if packed.len() == 1 {
-        packed[0]
-    } else {
-        let u32_ = fb.module().ty(SType::Int {
-            width: 32,
-            signed: false,
-        })?;
-        let uvec2 = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
-        fb.composite_construct(uvec2, &packed)?
+    let raw = match packed.as_slice() {
+        [single] => *single,
+        _ => {
+            let u32_ = fb.module().ty(SType::Int {
+                width: 32,
+                signed: false,
+            })?;
+            let uvec2 = fb.module().ty(SType::Vector { elem: u32_, len: 2 })?;
+            fb.composite_construct(uvec2, &packed)?
+        }
     };
     let word_leaf = Leaf {
         form: Form {
@@ -545,7 +567,9 @@ pub(crate) fn emit_load(
     fb: &mut FunctionBuilder<'_>,
     group: &LoadGroup,
 ) -> BResult<Vec<SValue>> {
-    let target = group.access0.targets[0];
+    let Some(&target) = group.access0.targets.first() else {
+        return Err(cx.fail("coalesced load has no target"));
+    };
     let Some(choice) = cx.plan.slots.get(target.slot).copied().flatten() else {
         return Err(cx.fail("coalesced load names an unplanned slot"));
     };
@@ -580,7 +604,7 @@ pub(crate) fn emit_load(
 
     if !checked {
         let (mem, off) = prepare_psb_unchecked(cx, fb, target, m0, total_bytes, ops)?;
-        return load_vec_lanes(fb, mem, off, scalar_leaf, count, group.is_half);
+        return load_vec_lanes(cx, fb, mem, off, scalar_leaf, count, group.is_half);
     }
 
     prehoist_slot_invariants(cx, fb, target, group.elem_bytes, true)?;
@@ -607,7 +631,7 @@ pub(crate) fn emit_load(
 
     let fast: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
         let (mem, off) = prepare_psb_unchecked(cx, fb, target, m0, total_bytes, ops)?;
-        let lanes = load_vec_lanes(fb, mem, off, scalar_leaf, count, is_half)?;
+        let lanes = load_vec_lanes(cx, fb, mem, off, scalar_leaf, count, is_half)?;
         if !is_half {
             return Ok(ArmEnd::FallThrough(lanes));
         }
@@ -643,7 +667,7 @@ pub(crate) fn emit_load(
         return Ok(merged.0);
     }
     let mut out = Vec::with_capacity(count);
-    for pair in merged.0.chunks_exact(2) {
+    for pair in merged.0.as_chunks::<2>().0 {
         out.push(leaf::merged(fb, &scalar_leaf, pair)?);
     }
     Ok(out)
@@ -657,7 +681,9 @@ pub(crate) fn emit_store(
     ptr0_sv: SValue,
     vals: &[SValue],
 ) -> BResult<()> {
-    let target = group.access0.targets[0];
+    let Some(&target) = group.access0.targets.first() else {
+        return Err(cx.fail("coalesced store has no target"));
+    };
     let Some(choice) = cx.plan.slots.get(target.slot).copied().flatten() else {
         return Err(cx.fail("coalesced store names an unplanned slot"));
     };
@@ -691,7 +717,7 @@ pub(crate) fn emit_store(
 
     if !checked {
         let (mem, off) = prepare_psb_unchecked(cx, fb, target, m0, total_bytes, ops)?;
-        return store_vec_lanes(fb, mem, off, scalar_leaf, vals, group.is_half);
+        return store_vec_lanes(cx, fb, mem, off, scalar_leaf, vals, group.is_half);
     }
 
     prehoist_slot_invariants(cx, fb, target, group.elem_bytes, false)?;
@@ -720,7 +746,7 @@ pub(crate) fn emit_store(
 
     let fast: ArmFn<'_, (&mut EmitCx<'_>, bool)> = Box::new(move |fb, (cx, _)| {
         let (mem, off) = prepare_psb_unchecked(cx, fb, target, m0, total_bytes, ops)?;
-        store_vec_lanes(fb, mem, off, scalar_leaf, &vals_fast, is_half)?;
+        store_vec_lanes(cx, fb, mem, off, scalar_leaf, &vals_fast, is_half)?;
         Ok(ArmEnd::FallThrough(Vec::new()))
     });
 

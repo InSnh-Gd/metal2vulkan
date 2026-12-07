@@ -275,7 +275,7 @@ declare {dst} @{name}({src})\n\n\
 
 /// A kernel buffer at `index` holding `bytes`, padded to a multiple of 16.
 fn kernel_buffer(index: u32, mut bytes: Vec<u8>) -> Buffer {
-    while bytes.len() % 16 != 0 {
+    while !bytes.len().is_multiple_of(16) {
         bytes.push(0);
     }
     Buffer {

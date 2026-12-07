@@ -165,7 +165,7 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
 
     // Slot 0 (tid=0 -> concurrent_dispatch_threadgroups(8,1,1; 8,1,1))
     let s0 = 64usize;
-    assert_eq!(rd32(s0 + 0), 5); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH
+    assert_eq!(rd32(s0), 5); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH
     assert_eq!(rd32(s0 + 12), 1 | 4); // PIPELINE_SET | BARRIER
     assert_eq!(rd64(s0 + 16), pso_token);
     assert_eq!(rd32(s0 + 24), 0b11); // kernel slots 0 and 1 bound
@@ -178,7 +178,7 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
 
     // Slot 1 (tid=1 -> concurrent_dispatch_threads(64,1,1; 8,1,1), buffer offset = 64 * 4 = 256)
     let s1 = 64usize + 640;
-    assert_eq!(rd32(s1 + 0), 6); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH_THREADS
+    assert_eq!(rd32(s1), 6); // RDNA4_ICB_KIND_CONCURRENT_DISPATCH_THREADS
     assert_eq!(rd32(s1 + 12), 1 | 4);
     assert_eq!(rd64(s1 + 16), pso_token);
     assert_eq!(rd32(s1 + 32), 64);

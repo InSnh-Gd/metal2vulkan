@@ -162,7 +162,11 @@ fn texel(x: u32, y: u32) -> [f32; 4] {
     [
         step(x + y % 2 >= 3),
         step(y >= 2),
-        if (x + y) % 2 == 0 { 0.75 } else { 0.25 },
+        if (x + y).is_multiple_of(2) {
+            0.75
+        } else {
+            0.25
+        },
         step(matches!((x, y), (1, 1) | (4, 3))),
     ]
 }

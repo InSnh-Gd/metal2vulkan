@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! C ABI v4 dynamic translator facade over `metal2vulkan` v0.2.0.
+// C ABI FFI entry points validate raw pointers (nullness/bounds) at runtime.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod air_inspect;
 pub mod device_profile;
@@ -1740,6 +1742,12 @@ fn check_matmul2d_profile(
     Ok(())
 }
 
+/// Translates a Metal 4 `matmul2d` AIR kernel directly to a cooperative-matrix SPIR-V module.
+///
+/// # Safety
+/// Every non-null input pointer (`air`, `entry_name`, `profile`) must be valid to read for its
+/// stated length/size, and every output pointer (`out_spv`, `out_spv_len`, `out_meta`,
+/// `out_meta_len`, `err`) must be valid to write.
 #[no_mangle]
 pub unsafe extern "C" fn garnetx_v4_translate_matmul2d(
     air: *const u8,
@@ -2303,8 +2311,8 @@ pub extern "C" fn garnetx_v4_specialize_spirv(
             ));
         }
         let mut words = Vec::with_capacity(bytes.len() / 4);
-        for chunk in bytes.chunks_exact(4) {
-            words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in bytes.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(chunk));
         }
         let mut pairs: Vec<(u32, u64)> = Vec::with_capacity(count);
         if count > 0 {
@@ -4092,9 +4100,11 @@ if.end:
 "#;
         let bc = assemble_ir_to_bitcode(ll);
         let prof = GarnetxV4DeviceProfile::default_radv();
-        let mut opts = GarnetxV4CompileOptions::default();
-        opts.raster_samples = 4;
-        opts.color_format_count = 1;
+        let mut opts = GarnetxV4CompileOptions {
+            raster_samples: 4,
+            color_format_count: 1,
+            ..GarnetxV4CompileOptions::default()
+        };
         opts.color_formats[0] = 70; // RGBA8Unorm
 
         let mut vspv = ptr::null_mut();
@@ -4140,8 +4150,10 @@ if.end:
         // capability = 35 and no `BuiltIn SampleId` = 18) so RADV evaluates `InterpolateAtCentroid`
         // at true pixel centroid rather than rewriting it to per-sample interpolation.
         let words: Vec<u32> = fbytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         let mut has_sample_rate_cap = false;
         let mut has_interp_cap = false;
@@ -4236,8 +4248,10 @@ if.end:
         check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv1, vlen1) });
         check_spv_header_and_val(fbytes1);
         let words1: Vec<u32> = fbytes1
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         let mut idx1 = 5usize;
         let mut has_sample_mask_1x = false;
@@ -4482,8 +4496,10 @@ entry:
         }
 
         // GARNETX_V4_OPT_NO_FOLD_MATMUL2D bypasses folded WMMA emitter cleanly.
-        let mut no_fold_opts = GarnetxV4CompileOptions::default();
-        no_fold_opts.flags = GARNETX_V4_OPT_NO_FOLD_MATMUL2D;
+        let no_fold_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_NO_FOLD_MATMUL2D,
+            ..GarnetxV4CompileOptions::default()
+        };
         let (name, bc) = &cases[0];
         let mut spv: *mut u8 = ptr::null_mut();
         let mut spv_len = 0usize;
@@ -4800,8 +4816,10 @@ entry:
         garnetx_free(m_meta, m_meta_len);
 
         // Wide-buffers custom_inputs path with handles vs raw bytes must also be bit-identical.
-        let mut wb_opts = GarnetxV4CompileOptions::default();
-        wb_opts.flags = GARNETX_V4_OPT_WIDE_BUFFERS;
+        let wb_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_WIDE_BUFFERS,
+            ..GarnetxV4CompileOptions::default()
+        };
         let (mut wb_r_spv, mut wb_r_spv_len) = (ptr::null_mut(), 0usize);
         let (mut wb_r_meta, mut wb_r_meta_len) = (ptr::null_mut(), 0usize);
         assert_eq!(
@@ -4891,8 +4909,10 @@ entry:
 !91 = !{!"Metal", i32 4, i32 0, i32 0}
 "#;
         let render_bc = assemble_ir_to_bitcode(render_ll);
-        let mut ropts = GarnetxV4CompileOptions::default();
-        ropts.color_format_count = 1;
+        let mut ropts = GarnetxV4CompileOptions {
+            color_format_count: 1,
+            ..GarnetxV4CompileOptions::default()
+        };
         ropts.color_formats[0] = 80; // BGRA8Unorm
 
         let (mut rv, mut rvl, mut rf, mut rfl, mut rm, mut rml) =
@@ -5193,7 +5213,7 @@ entry:
     fn compile_options_default_timeout_and_explicit_override() {
         let def = GarnetxV4CompileOptions::default();
         assert_eq!(def.timeout_ms, DEFAULT_TIMEOUT_MS);
-        assert!(DEFAULT_TIMEOUT_MS >= 45_000);
+        const { assert!(DEFAULT_TIMEOUT_MS >= 45_000) };
 
         let mut zero_opts = def;
         zero_opts.timeout_ms = 0;
