@@ -6,9 +6,7 @@ use crate::plan::{
     dispatch_dims, is_interior, lds_uvec2_offset, swizzle_tile, transpose_4x4_u16,
     transpose_8x4_u8, transpose_8x8_u8, wave_origin, DirectStagePlan, TransposeStagePlan,
 };
-use crate::tile::{
-    Tier, TileCfg, ALL_TILES, LDS_ROW_UVEC2, WAVE_SCRATCH_UVEC2, WMMA_DIM,
-};
+use crate::tile::{Tier, TileCfg, ALL_TILES, LDS_ROW_UVEC2, WAVE_SCRATCH_UVEC2, WMMA_DIM};
 use crate::types::{AccType, ElemType, MmaType};
 use crate::Mode;
 
@@ -478,14 +476,8 @@ fn run_workgroup(
                     for kk in 0..bk_steps {
                         let ak = kt + kk * 16;
                         for mi in 0..wm_sub {
-                            let af = load_global_16x16(
-                                a,
-                                m0 + mi as u32 * 16,
-                                ak,
-                                lda,
-                                eb,
-                                transpose.0,
-                            );
+                            let af =
+                                load_global_16x16(a, m0 + mi as u32 * 16, ak, lda, eb, transpose.0);
                             for ni in 0..wn_sub {
                                 let bf = load_global_16x16(
                                     b,
@@ -556,76 +548,72 @@ fn run_workgroup(
                                 bf[kk][cc] = lds_read_elem(&lds_a, 64 + cc * row_u2, kk, eb);
                             }
                         }
-                        wmma_step(
-                            ty,
-                            &af,
-                            &bf,
-                            &mut acc_f[0][mi][ni],
-                            &mut acc_i[0][mi][ni],
-                        );
+                        wmma_step(ty, &af, &bf, &mut acc_f[0][mi][ni], &mut acc_i[0][mi][ni]);
                     }
                 }
                 kt += 16;
             }
         }
         Tier::B => {
-            let compute_stage = |stage: u32,
-                                 lds_a: &[[u32; 2]],
-                                 lds_b: &[[u32; 2]],
-                                 acc_f: &mut Vec<Vec<Vec<[[f64; 16]; 16]>>>,
-                                 acc_i: &mut Vec<Vec<Vec<[[i64; 16]; 16]>>>| {
-                for sg in 0..tile.simdgroups {
-                    let (wm_off, wn_off) = wave_origin(sg, tile);
-                    for kk in 0..bk_steps {
-                        let k_u2 = (kk * 16 * eb / 8) as usize;
-                        let mut a_frags = vec![[[0u16; 16]; 16]; wm_sub];
-                        let mut b_frags = vec![[[0u16; 16]; 16]; wn_sub];
-                        for mi in 0..wm_sub {
-                            for r in 0..16 {
-                                let row_u2 = lds_uvec2_offset(
-                                    stage,
-                                    wm_off + mi as u32 * 16 + r as u32,
-                                    k_u2 as u32,
-                                    tile.bm,
-                                ) as usize;
-                                for c in 0..16 {
-                                    a_frags[mi][r][c] = lds_read_elem(lds_a, row_u2, c, eb);
+            let compute_stage =
+                |stage: u32,
+                 lds_a: &[[u32; 2]],
+                 lds_b: &[[u32; 2]],
+                 acc_f: &mut Vec<Vec<Vec<[[f64; 16]; 16]>>>,
+                 acc_i: &mut Vec<Vec<Vec<[[i64; 16]; 16]>>>| {
+                    for sg in 0..tile.simdgroups {
+                        let (wm_off, wn_off) = wave_origin(sg, tile);
+                        for kk in 0..bk_steps {
+                            let k_u2 = (kk * 16 * eb / 8) as usize;
+                            let mut a_frags = vec![[[0u16; 16]; 16]; wm_sub];
+                            let mut b_frags = vec![[[0u16; 16]; 16]; wn_sub];
+                            for mi in 0..wm_sub {
+                                for r in 0..16 {
+                                    let row_u2 = lds_uvec2_offset(
+                                        stage,
+                                        wm_off + mi as u32 * 16 + r as u32,
+                                        k_u2 as u32,
+                                        tile.bm,
+                                    ) as usize;
+                                    for c in 0..16 {
+                                        a_frags[mi][r][c] = lds_read_elem(lds_a, row_u2, c, eb);
+                                    }
                                 }
-                            }
-                        }
-                        for ni in 0..wn_sub {
-                            for cc in 0..16 {
-                                let row_u2 = lds_uvec2_offset(
-                                    stage,
-                                    wn_off + ni as u32 * 16 + cc as u32,
-                                    k_u2 as u32,
-                                    tile.bn,
-                                ) as usize;
-                                for kk_i in 0..16 {
-                                    b_frags[ni][kk_i][cc] = lds_read_elem(lds_b, row_u2, kk_i, eb);
-                                }
-                            }
-                        }
-                        for mi in 0..wm_sub {
-                            if m0 + wm_off + mi as u32 * 16 >= m {
-                                continue;
                             }
                             for ni in 0..wn_sub {
-                                if n0 + wn_off + ni as u32 * 16 >= n {
+                                for cc in 0..16 {
+                                    let row_u2 = lds_uvec2_offset(
+                                        stage,
+                                        wn_off + ni as u32 * 16 + cc as u32,
+                                        k_u2 as u32,
+                                        tile.bn,
+                                    ) as usize;
+                                    for kk_i in 0..16 {
+                                        b_frags[ni][kk_i][cc] =
+                                            lds_read_elem(lds_b, row_u2, kk_i, eb);
+                                    }
+                                }
+                            }
+                            for mi in 0..wm_sub {
+                                if m0 + wm_off + mi as u32 * 16 >= m {
                                     continue;
                                 }
-                                wmma_step(
-                                    ty,
-                                    &a_frags[mi],
-                                    &b_frags[ni],
-                                    &mut acc_f[sg as usize][mi][ni],
-                                    &mut acc_i[sg as usize][mi][ni],
-                                );
+                                for ni in 0..wn_sub {
+                                    if n0 + wn_off + ni as u32 * 16 >= n {
+                                        continue;
+                                    }
+                                    wmma_step(
+                                        ty,
+                                        &a_frags[mi],
+                                        &b_frags[ni],
+                                        &mut acc_f[sg as usize][mi][ni],
+                                        &mut acc_i[sg as usize][mi][ni],
+                                    );
+                                }
                             }
                         }
                     }
-                }
-            };
+                };
 
             if interior {
                 if n_full > 0 {
@@ -803,7 +791,8 @@ fn run_workgroup(
                                             wm_off + mi as u32 * 16 + r as u32,
                                             k_u2 as u32,
                                             tile.bm,
-                                        ) as usize;
+                                        )
+                                            as usize;
                                         for c in 0..16 {
                                             af[r][c] = lds_read_elem(&lds_a, row_u2, c, eb);
                                         }
@@ -923,8 +912,8 @@ fn run_workgroup(
                 if full_c {
                     for r in 0..16u32 {
                         for cc in 0..16u32 {
-                            let off =
-                                ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize) * ab as usize;
+                            let off = ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize)
+                                * ab as usize;
                             let raw = encode_acc(
                                 ty.spv_acc(),
                                 acc_f[sg as usize][mi][ni][r as usize][cc as usize],
@@ -958,12 +947,11 @@ fn run_workgroup(
                         for r in 0..16u32 {
                             for cc in 0..16u32 {
                                 if r0 + r < m && c0 + cc < n {
-                                    let u2 = lds_a
-                                        [scratch_base + r as usize * 8 + (cc as usize >> 1)];
+                                    let u2 =
+                                        lds_a[scratch_base + r as usize * 8 + (cc as usize >> 1)];
                                     let val = u2[(cc & 1) as usize];
-                                    let off = ((r0 + r) as usize * ldc as usize
-                                        + (c0 + cc) as usize)
-                                        * 4;
+                                    let off =
+                                        ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize) * 4;
                                     c.write_u32(off, val);
                                 }
                             }
@@ -985,13 +973,12 @@ fn run_workgroup(
                         for r in 0..16u32 {
                             for cc in 0..16u32 {
                                 if r0 + r < m && c0 + cc < n {
-                                    let u2 = lds_a
-                                        [scratch_base + r as usize * 4 + (cc as usize >> 2)];
+                                    let u2 =
+                                        lds_a[scratch_base + r as usize * 4 + (cc as usize >> 2)];
                                     let word = u2[((cc >> 1) & 1) as usize];
                                     let val = ((word >> ((cc & 1) * 16)) & 0xFFFF) as u16;
-                                    let off = ((r0 + r) as usize * ldc as usize
-                                        + (c0 + cc) as usize)
-                                        * 2;
+                                    let off =
+                                        ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize) * 2;
                                     c.write_u16(off, val);
                                 }
                             }
@@ -1176,21 +1163,7 @@ fn verify_case_with_buffers(
 
     for &(wx, wy) in &wgs {
         run_workgroup(
-            tile,
-            ty,
-            transpose,
-            mode,
-            swizzle_g,
-            m,
-            n,
-            k,
-            lda,
-            ldb,
-            ldc,
-            wx,
-            wy,
-            a_buf,
-            b_buf,
+            tile, ty, transpose, mode, swizzle_g, m, n, k, lda, ldb, ldc, wx, wy, a_buf, b_buf,
             &mut c_buf,
         );
     }

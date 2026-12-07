@@ -757,7 +757,11 @@ impl<'a> EmitCx<'a> {
                 return Ok(word);
             }
             let bias = access::psb::k64(fb, access::SLOT_ADDRESS_BIAS)?;
-            let op = if want_biased { BinOp::ISub } else { BinOp::IAdd };
+            let op = if want_biased {
+                BinOp::ISub
+            } else {
+                BinOp::IAdd
+            };
             fb.binary(op, word, bias)
         };
         let entry = fb.entry_block();

@@ -177,8 +177,7 @@ impl DeviceProfile {
             let words = relocate(artifact, &linked.table)?;
             let mut locs = BTreeMap::new();
             for (k, &lc) in &linked.table.locations {
-                if !k.0 .0.is_empty()
-                    && *k == crate::pipeline::sym::VaryingKey::user(&k.0 .0[1..])
+                if !k.0 .0.is_empty() && *k == crate::pipeline::sym::VaryingKey::user(&k.0 .0[1..])
                 {
                     locs.insert(k.0 .0[1..].to_vec(), lc);
                 }

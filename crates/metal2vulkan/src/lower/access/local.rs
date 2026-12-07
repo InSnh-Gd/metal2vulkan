@@ -670,9 +670,7 @@ fn callee_tg_effect(
         } => (false, false),
         Callee::Air {
             op:
-                AirIntrinsic::SimdMatrix(
-                    SimdMatrix::Load8x8 { .. } | SimdMatrix::Load8x8Legacy { .. },
-                ),
+                AirIntrinsic::SimdMatrix(SimdMatrix::Load8x8 { .. } | SimdMatrix::Load8x8Legacy { .. }),
             ..
         } => (args.iter().any(|&v| targets(v)), false),
         Callee::Air {
@@ -1850,7 +1848,9 @@ fn typed_access_offset(
             Shape::Exact(x.checked_add(i64::from(byte_offset)).ok_or_else(refuse)?)
         }
         Sh::Is(Shape::Strided { base, strides }) => Shape::Strided {
-            base: base.checked_add(i64::from(byte_offset)).ok_or_else(refuse)?,
+            base: base
+                .checked_add(i64::from(byte_offset))
+                .ok_or_else(refuse)?,
             strides,
         },
         Sh::Empty => return Err(refuse()),
@@ -1922,8 +1922,14 @@ fn typed_access_offset(
 /// ([`emit_intrinsic_store`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IntrinsicStore {
-    Arena { access: LocalAccess, byte_offset: u32 },
-    Typed { access: TypedAccess, byte_offset: u32 },
+    Arena {
+        access: LocalAccess,
+        byte_offset: u32,
+    },
+    Typed {
+        access: TypedAccess,
+        byte_offset: u32,
+    },
 }
 
 impl IntrinsicStore {

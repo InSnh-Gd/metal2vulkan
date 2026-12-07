@@ -119,8 +119,8 @@ fn dynamic_i64_offsets_past_2_gib_and_4_gib_execute_exact_64bit_bda() {
             push,
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
         };
-        let got = run(&module, &Config::default(), res)
-            .unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
+        let got =
+            run(&module, &Config::default(), res).unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
         let written = u32::from_le_bytes(got.buffers[2][0..4].try_into().unwrap());
         assert_eq!(written, MAGIC ^ 0x5A5A_5A5A, "{stem}: 6 GiB -> 3 GiB copy");
     }
@@ -179,8 +179,8 @@ fn constant_offsets_past_2_gib_and_4_gib_execute_exact_64bit_bda() {
             push,
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
         };
-        let got = run(&module, &Config::default(), res)
-            .unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
+        let got =
+            run(&module, &Config::default(), res).unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
         let written = u32::from_le_bytes(got.buffers[1][0..4].try_into().unwrap());
         assert_eq!(written, 49, "{stem}: constant 3 GiB -> 6 GiB");
     }
@@ -216,9 +216,8 @@ fn psb_slots_widens_u32_indexed_buffer_past_4_gib() {
         .iter()
         .filter(|(s, _)| s == "lavapipe" || s == "amd-780m-radv")
     {
-        let (a, plan, module) =
-            crate::pipeline::testing::compile_kept_with(&bc, name, p, &inputs)
-                .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let (a, plan, module) = crate::pipeline::testing::compile_kept_with(&bc, name, p, &inputs)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
         link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
         let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
         for f in &plan.push.fields {
@@ -259,8 +258,8 @@ fn psb_slots_widens_u32_indexed_buffer_past_4_gib() {
             push,
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
         };
-        let got = run(&module, &Config::default(), res)
-            .unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
+        let got =
+            run(&module, &Config::default(), res).unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
         let written = u32::from_le_bytes(got.buffers[2][0..4].try_into().unwrap());
         assert_eq!(written, 0x1357_9BDF, "{stem}: psb_slots u32 index at 5 GiB");
     }
@@ -288,7 +287,10 @@ fn object_and_mesh_stages_compile_under_identity_domains_and_pass_spirv_val() {
         }
         checked += 1;
     }
-    assert!(checked > 0, "expected at least one mesh-capable identity profile");
+    assert!(
+        checked > 0,
+        "expected at least one mesh-capable identity profile"
+    );
 }
 
 #[test]
@@ -305,8 +307,7 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
         for (stem, p) in &profiles {
             let art = compile_identity(&bc, "unk_read_depth_cube", p, &inputs)
                 .unwrap_or_else(|e| panic!("{stem} cube-as-array: {e}"));
-            link_and_validate(&art, p)
-                .unwrap_or_else(|e| panic!("{stem} cube-as-array L3: {e}"));
+            link_and_validate(&art, p).unwrap_or_else(|e| panic!("{stem} cube-as-array L3: {e}"));
         }
     }
 
@@ -366,10 +367,10 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
             let art = compile_identity(&bc, "a2_sparse_status", p, &inputs)
                 .unwrap_or_else(|e| panic!("{stem} sparse: {e}"));
             assert!(
-                !art.interface.descriptors.iter().any(|d| matches!(
-                    d.slot.kind,
-                    crate::pipeline::sym::ResourceKind::TileMap
-                )),
+                !art.interface
+                    .descriptors
+                    .iter()
+                    .any(|d| matches!(d.slot.kind, crate::pipeline::sym::ResourceKind::TileMap)),
                 "{stem} sparse: expected zero TileMap descriptors under IdentityDomains"
             );
             assert!(
@@ -664,13 +665,23 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let region = region_bytes([0; 3], [1, 1, 1], [1, 1, 1]).expect("packs");
     for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else { continue };
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
         let o = offset as usize;
         match f.field {
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 0, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 0,
+                ..
+            }) => {
                 push[o..o + 8].copy_from_slice(&slot_word(desc_addr).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 1, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 1,
+                ..
+            }) => {
                 push[o..o + 8].copy_from_slice(&slot_word(out_addr).to_le_bytes());
             }
             PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
@@ -679,9 +690,21 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     }
     let res = Resources {
         buffers: vec![
-            Buffer { slot: None, address: Some(desc_addr), bytes: desc },
-            Buffer { slot: None, address: Some(data_addr), bytes: backing },
-            Buffer { slot: None, address: Some(out_addr), bytes: vec![0u8; 32] },
+            Buffer {
+                slot: None,
+                address: Some(desc_addr),
+                bytes: desc,
+            },
+            Buffer {
+                slot: None,
+                address: Some(data_addr),
+                bytes: backing,
+            },
+            Buffer {
+                slot: None,
+                address: Some(out_addr),
+                bytes: vec![0u8; 32],
+            },
         ],
         push,
         spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
@@ -716,19 +739,37 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     let b_out = 0x0003_0000_0000u64;
     let mut push2 = vec![0u8; plan2.push.push_range.map_or(0, |(_, end)| end as usize)];
     for f in &plan2.push.fields {
-        let PushLoc::Push { offset } = f.loc else { continue };
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
         let o = offset as usize;
         match f.field {
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 0, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 0,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(d_nib).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 1, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 1,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(d_16).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 2, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 2,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(d_bf).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 3, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 3,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(b_out).to_le_bytes());
             }
             PushField::DispatchRegion => push2[o..o + 32].copy_from_slice(&region),
@@ -737,15 +778,43 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     }
     let res2 = Resources {
         buffers: vec![
-            Buffer { slot: None, address: Some(d_nib), bytes: make_tensor_desc(b_nib, &[2], &[1], 0) },
-            Buffer { slot: None, address: Some(d_16), bytes: make_tensor_desc(b_16, &[1; 16], &[4; 16], 4) },
-            Buffer { slot: None, address: Some(d_bf), bytes: make_tensor_desc(b_bf, &[2], &[2], 2) },
+            Buffer {
+                slot: None,
+                address: Some(d_nib),
+                bytes: make_tensor_desc(b_nib, &[2], &[1], 0),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_16),
+                bytes: make_tensor_desc(b_16, &[1; 16], &[4; 16], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_bf),
+                bytes: make_tensor_desc(b_bf, &[2], &[2], 2),
+            },
             // Packed nibble byte: low = 0xD (-3 as signed i4), high = 0x5 (5 as u4) -> 0x5D
-            Buffer { slot: None, address: Some(b_nib), bytes: vec![0x5D, 0, 0, 0] },
-            Buffer { slot: None, address: Some(b_16), bytes: 777i32.to_le_bytes().to_vec() },
+            Buffer {
+                slot: None,
+                address: Some(b_nib),
+                bytes: vec![0x5D, 0, 0, 0],
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_16),
+                bytes: 777i32.to_le_bytes().to_vec(),
+            },
             // bf16: [0] = 0, [1] = 6.0f32 (0x40C0)
-            Buffer { slot: None, address: Some(b_bf), bytes: [0u16.to_le_bytes(), 0x40C0u16.to_le_bytes()].concat() },
-            Buffer { slot: None, address: Some(b_out), bytes: vec![0u8; 32] },
+            Buffer {
+                slot: None,
+                address: Some(b_bf),
+                bytes: [0u16.to_le_bytes(), 0x40C0u16.to_le_bytes()].concat(),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_out),
+                bytes: vec![0u8; 32],
+            },
         ],
         push: push2,
         spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),

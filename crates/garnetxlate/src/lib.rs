@@ -32,8 +32,8 @@ use metal2vulkan::metal::{
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, EntryDescriptor,
     EntryRef, FunctionDescriptor, LinkedFunction, LinkedFunctions, LinkedSource, LoweringInputs,
-    RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
-    VertexBufferLayoutDescriptor, VertexDescriptor,
+    RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
+    VertexDescriptor,
 };
 use metal2vulkan::{vk, Budget};
 
@@ -228,7 +228,11 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn ffi_guard(err: *mut c_char, err_len: usize, f: impl FnOnce() -> Result<(), (i32, String)>) -> i32 {
+fn ffi_guard(
+    err: *mut c_char,
+    err_len: usize,
+    f: impl FnOnce() -> Result<(), (i32, String)>,
+) -> i32 {
     clear_err(err, err_len);
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => GARNETX_RC_OK,
@@ -253,7 +257,11 @@ fn read_bytes<'a>(ptr: *const u8, len: usize, label: &str) -> Result<&'a [u8], (
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-fn read_opt_utf8<'a>(ptr: *const u8, len: usize, label: &str) -> Result<Option<&'a str>, (i32, String)> {
+fn read_opt_utf8<'a>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> Result<Option<&'a str>, (i32, String)> {
     if ptr.is_null() || len == 0 {
         return Ok(None);
     }
@@ -265,13 +273,21 @@ fn read_opt_utf8<'a>(ptr: *const u8, len: usize, label: &str) -> Result<Option<&
 
 fn read_profile(
     profile: *const GarnetxV4DeviceProfile,
-) -> Result<(Device, device_profile::GarnetProfileExtras, GarnetxV4DeviceProfile), (i32, String)> {
+) -> Result<
+    (
+        Device,
+        device_profile::GarnetProfileExtras,
+        GarnetxV4DeviceProfile,
+    ),
+    (i32, String),
+> {
     let p = if profile.is_null() {
         GarnetxV4DeviceProfile::default_radv()
     } else {
         unsafe { *profile }
     };
-    let (device, extras) = device_profile::build_device(&p).map_err(|e| (GARNETX_RC_BAD_ARGS, e))?;
+    let (device, extras) =
+        device_profile::build_device(&p).map_err(|e| (GARNETX_RC_BAD_ARGS, e))?;
     Ok((device, extras, p))
 }
 
@@ -328,7 +344,10 @@ fn read_vertex_descriptor(
                 .ok_or_else(|| {
                     (
                         GARNETX_RC_BAD_ARGS,
-                        format!("unknown MTLVertexStepFunction raw value {}", l.step_function),
+                        format!(
+                            "unknown MTLVertexStepFunction raw value {}",
+                            l.step_function
+                        ),
                     )
                 })?;
             let stride = (l.stride != GARNETX_V4_STRIDE_DYNAMIC).then_some(l.stride);
@@ -360,7 +379,9 @@ fn read_vertex_descriptor(
     Ok(Some(out))
 }
 
-fn read_options(opts: *const GarnetxV4CompileOptions) -> Result<GarnetxV4CompileOptions, (i32, String)> {
+fn read_options(
+    opts: *const GarnetxV4CompileOptions,
+) -> Result<GarnetxV4CompileOptions, (i32, String)> {
     let o = if opts.is_null() {
         GarnetxV4CompileOptions::default()
     } else {
@@ -486,7 +507,8 @@ pub extern "C" fn garnetx_v4_inspect_air(
         let bytes = read_bytes(air, air_len, "air")?;
         let inspection =
             air_inspect::inspect_air_bytes(bytes).map_err(|e| (GARNETX_RC_REFUSED, e))?;
-        let json = serde_json::to_vec(&inspection).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+        let json =
+            serde_json::to_vec(&inspection).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
         alloc_out_buffer(json, out_json, out_json_len);
         Ok(())
     })
@@ -519,8 +541,8 @@ impl CachedModule {
             .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
         match parsed {
             metal2vulkan_air::container::Library::Metallib(_) => {
-                let library =
-                    Library::from_metallib(bytes).map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+                let library = Library::from_metallib(bytes)
+                    .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
                 let slots = (0..library.len() as usize)
                     .map(|_| OnceLock::new())
                     .collect::<Vec<_>>()
@@ -692,16 +714,19 @@ fn populate_linked_library_resolved(
         if let Ok(lfn) = cm.library.function(sym) {
             if seen_fns.insert((*sym).to_owned()) {
                 lf.functions
-                    .push(LinkedFunction::new(attach_predecoded_if_needed(cm, lfn, budget)?));
+                    .push(LinkedFunction::new(attach_predecoded_if_needed(
+                        cm, lfn, budget,
+                    )?));
             }
             continue;
         }
         if let Some(stripped) = sym.strip_prefix("binfn:") {
             if let Ok(lfn) = cm.library.function(stripped) {
                 if seen_fns.insert(stripped.to_owned()) {
-                    lf.functions.push(LinkedFunction::new(attach_predecoded_if_needed(
-                        cm, lfn, budget,
-                    )?));
+                    lf.functions
+                        .push(LinkedFunction::new(attach_predecoded_if_needed(
+                            cm, lfn, budget,
+                        )?));
                 }
                 continue;
             }
@@ -712,15 +737,13 @@ fn populate_linked_library_resolved(
             matched = true;
         }
         for (idx, info) in cm.library.functions().enumerate() {
-            if matches!(
-                info.stage,
-                FunctionStage::Visible | FunctionStage::Exported
-            ) {
+            if matches!(info.stage, FunctionStage::Visible | FunctionStage::Exported) {
                 if seen_fns.insert(info.name.to_owned()) {
                     if let Ok(lfn) = cm.library.function_at(idx as u32) {
-                        lf.functions.push(LinkedFunction::new(attach_predecoded_if_needed(
-                            cm, lfn, budget,
-                        )?));
+                        lf.functions
+                            .push(LinkedFunction::new(attach_predecoded_if_needed(
+                                cm, lfn, budget,
+                            )?));
                     }
                 }
                 matched = true;
@@ -799,10 +822,7 @@ fn expand_linked_sources_resolved<'a>(
                     }
                 } else {
                     for (idx, info) in cm.library.functions().enumerate() {
-                        if matches!(
-                            info.stage,
-                            FunctionStage::Visible | FunctionStage::Exported
-                        ) {
+                        if matches!(info.stage, FunctionStage::Visible | FunctionStage::Exported) {
                             let fname = info.name.to_owned();
                             if let Ok(lfn) = cm.library.function_at(idx as u32) {
                                 push_fn(fname, lfn)?;
@@ -925,10 +945,8 @@ fn translate_stage_core(
     let wide_buffers = (options.flags & GARNETX_V4_OPT_WIDE_BUFFERS) != 0;
     let open_cl = (options.flags & GARNETX_V4_OPT_OPENCL_MODE) != 0;
     let no_fold_matmul2d = (options.flags & GARNETX_V4_OPT_NO_FOLD_MATMUL2D) != 0;
-    let rt_curves =
-        (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0 && entry_cd.caps.uses_ray_query;
-    let rt_motion =
-        (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0 && entry_cd.caps.uses_ray_query;
+    let rt_curves = (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0 && entry_cd.caps.uses_ray_query;
+    let rt_motion = (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0 && entry_cd.caps.uses_ray_query;
     let rt_ift = (options.flags & GARNETX_V4_OPT_RT_IFT) != 0 && entry_cd.caps.uses_ray_query;
     let custom_inputs = wide_buffers || rt_curves || rt_motion || rt_ift;
 
@@ -1790,10 +1808,7 @@ pub extern "C" fn garnetx_v4_translate_render_modules(
 ) -> i32 {
     ffi_guard(err, err_len, || {
         if vert_module.is_null() {
-            return Err((
-                GARNETX_RC_BAD_ARGS,
-                "vert_module handle is null".to_owned(),
-            ));
+            return Err((GARNETX_RC_BAD_ARGS, "vert_module handle is null".to_owned()));
         }
         if out_vert_spv.is_null()
             || out_vert_spv_len.is_null()
@@ -1854,7 +1869,11 @@ pub extern "C" fn garnetx_v4_translate_render_modules(
                 &[]
             };
             let flinked_entries = resolve_handle_linked(flinked_slice)?;
-            (Some(unsafe { &*(*frag_module).inner }), fname, flinked_entries)
+            (
+                Some(unsafe { &*(*frag_module).inner }),
+                fname,
+                flinked_entries,
+            )
         } else {
             (None, None, Vec::new())
         };
@@ -1903,7 +1922,10 @@ pub extern "C" fn garnetx_v4_specialize_spirv(
             *out_spv_len = 0;
         }
         if count > 4096 || (count > 0 && (spec_ids.is_null() || spec_vals.is_null())) {
-            return Err((GARNETX_RC_BAD_ARGS, "invalid specialization array".to_owned()));
+            return Err((
+                GARNETX_RC_BAD_ARGS,
+                "invalid specialization array".to_owned(),
+            ));
         }
         let bytes = read_bytes(spv, spv_len, "spv")?;
         if bytes.len() < 20 || (bytes.len() & 3) != 0 {
@@ -1948,7 +1970,10 @@ pub extern "C" fn garnetx_v4_texture_word(
             return GARNETX_RC_REFUSED;
         };
         let lookup_swz = |raw: u32| -> Option<TextureSwizzle> {
-            TextureSwizzle::ALL.iter().copied().find(|s| s.as_raw() == raw)
+            TextureSwizzle::ALL
+                .iter()
+                .copied()
+                .find(|s| s.as_raw() == raw)
         };
         let (Some(r), Some(g), Some(b), Some(a)) = (
             lookup_swz(swz_r),
@@ -2053,17 +2078,40 @@ pub extern "C" fn garnetx_v4_sampler_word(
                 .copied()
                 .find(|v| v.as_raw() == raw)
         };
-        let (Some(min_f), Some(mag_f), Some(mip_f), Some(sa), Some(ta), Some(ra), Some(bc), Some(cf), Some(rm)) = (
+        let (
+            Some(min_f),
+            Some(mag_f),
+            Some(mip_f),
+            Some(sa),
+            Some(ta),
+            Some(ra),
+            Some(bc),
+            Some(cf),
+            Some(rm),
+        ) = (
             find_filter(min_filter),
             find_filter(mag_filter),
-            SamplerMipFilter::ALL.iter().copied().find(|v| v.as_raw() == mip_filter),
+            SamplerMipFilter::ALL
+                .iter()
+                .copied()
+                .find(|v| v.as_raw() == mip_filter),
             find_addr(s_addr),
             find_addr(t_addr),
             find_addr(r_addr),
-            SamplerBorderColor::ALL.iter().copied().find(|v| v.as_raw() == border_color),
-            CompareFunction::ALL.iter().copied().find(|v| v.as_raw() == compare_func),
-            SamplerReductionMode::ALL.iter().copied().find(|v| v.as_raw() == reduction_mode),
-        ) else {
+            SamplerBorderColor::ALL
+                .iter()
+                .copied()
+                .find(|v| v.as_raw() == border_color),
+            CompareFunction::ALL
+                .iter()
+                .copied()
+                .find(|v| v.as_raw() == compare_func),
+            SamplerReductionMode::ALL
+                .iter()
+                .copied()
+                .find(|v| v.as_raw() == reduction_mode),
+        )
+        else {
             return GARNETX_RC_BAD_ARGS;
         };
         let mut d = SamplerDescriptor::new();
@@ -2234,7 +2282,12 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
         {
-            child.stdin.as_mut().unwrap().write_all(ll.as_bytes()).unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(ll.as_bytes())
+                .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
                 out.status.success(),
@@ -2264,7 +2317,12 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("either llvm-as or clang must be on PATH");
-        child.stdin.as_mut().unwrap().write_all(ll.as_bytes()).unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(ll.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
@@ -2467,7 +2525,12 @@ exit:
         let mut fp_base = [0u8; 32];
         let mut err = [0i8; 256];
         assert_eq!(
-            garnetx_v4_profile_fingerprint(&base, fp_base.as_mut_ptr(), err.as_mut_ptr(), err.len()),
+            garnetx_v4_profile_fingerprint(
+                &base,
+                fp_base.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
             GARNETX_RC_OK
         );
 
@@ -2774,13 +2837,10 @@ exit:
 
     #[test]
     fn format_word_ffi_exports_match_metal2vulkan_format_helpers() {
-        let pack_swz = |r: TextureSwizzle,
-                        g: TextureSwizzle,
-                        b: TextureSwizzle,
-                        a: TextureSwizzle|
-         -> u32 {
-            r.as_raw() | (g.as_raw() << 8) | (b.as_raw() << 16) | (a.as_raw() << 24)
-        };
+        let pack_swz =
+            |r: TextureSwizzle, g: TextureSwizzle, b: TextureSwizzle, a: TextureSwizzle| -> u32 {
+                r.as_raw() | (g.as_raw() << 8) | (b.as_raw() << 16) | (a.as_raw() << 24)
+            };
         let identity = pack_swz(
             TextureSwizzle::Red,
             TextureSwizzle::Green,
@@ -2790,7 +2850,10 @@ exit:
         assert_eq!(identity, 0x0504_0302);
 
         // Unbound (0): neutral bicubic word, zero integer channels.
-        assert_eq!(garnetx_v4_bicubic_texels(0, identity), BICUBIC_TEXELS_UNBOUND);
+        assert_eq!(
+            garnetx_v4_bicubic_texels(0, identity),
+            BICUBIC_TEXELS_UNBOUND
+        );
         assert_ne!(BICUBIC_TEXELS_UNBOUND, 0);
         assert_eq!(garnetx_v4_bicubic_texels(0, 0), BICUBIC_TEXELS_UNBOUND);
         assert_eq!(garnetx_v4_int_channels(0), 0);
@@ -2814,7 +2877,11 @@ exit:
             let got = garnetx_v4_bicubic_texels(pf.as_raw(), identity);
             assert_eq!(got, expected, "{pf:?} identity");
             assert_ne!(got, 0, "{pf:?} bicubic must be non-zero");
-            assert_eq!(garnetx_v4_int_channels(pf.as_raw()), 0, "{pf:?} int_channels");
+            assert_eq!(
+                garnetx_v4_int_channels(pf.as_raw()),
+                0,
+                "{pf:?} int_channels"
+            );
         }
 
         // Non-identity swizzles alter border bits exactly as bicubic_texels_word does.
@@ -2868,7 +2935,11 @@ exit:
             let got = garnetx_v4_int_channels(pf.as_raw());
             assert_eq!(got, expected, "{pf:?}");
             assert_ne!(got, 0, "{pf:?} <32-bit int must be non-zero");
-            assert_eq!(garnetx_v4_bicubic_texels(pf.as_raw(), identity), 0, "{pf:?} bicubic");
+            assert_eq!(
+                garnetx_v4_bicubic_texels(pf.as_raw(), identity),
+                0,
+                "{pf:?} bicubic"
+            );
         }
         assert_eq!(garnetx_v4_int_channels(PixelFormat::RGBA32Uint.as_raw()), 0);
         assert_eq!(garnetx_v4_int_channels(PixelFormat::RGBA32Sint.as_raw()), 0);
@@ -2932,12 +3003,9 @@ declare float @air.atomic.global.cmpxchg.weak.f32(ptr addrspace(1), ptr, float, 
             err.as_mut_ptr(),
             err.len(),
         );
-        assert_eq!(
-            rc,
-            GARNETX_RC_OK,
-            "f32 cmpxchg.weak failed: {}",
-            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()).to_string_lossy() }
-        );
+        assert_eq!(rc, GARNETX_RC_OK, "f32 cmpxchg.weak failed: {}", unsafe {
+            std::ffi::CStr::from_ptr(err.as_ptr()).to_string_lossy()
+        });
         let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
         check_spv_header_and_val(spv);
         garnetx_free(spv_ptr, spv_len);
@@ -3495,7 +3563,11 @@ entry:
             assert_eq!(mj["kernel_dispatch"], "Workgroups", "{entry}");
             assert_eq!(mj["tensor_matrix"], exp_tag, "{entry}");
             assert_eq!(mj["local_size"], serde_json::json!(exp_local), "{entry}");
-            assert_eq!(mj["wmma"]["version"], garnet_wmma_spv::WMMA_VERSION, "{entry}");
+            assert_eq!(
+                mj["wmma"]["version"],
+                garnet_wmma_spv::WMMA_VERSION,
+                "{entry}"
+            );
 
             let bp = &mj["bind_plan"];
             let pw = bp["push_window"].as_u64().expect("push_window");
@@ -3532,7 +3604,10 @@ entry:
                 assert_eq!(b["binding"], i as u64, "{entry} bindings[{i}]");
                 assert_eq!(b["metal_index"], i as u64, "{entry} bindings[{i}]");
                 assert_eq!(b["descriptor"]["set"], 0, "{entry} bindings[{i}]");
-                assert_eq!(b["descriptor"]["binding"], i as u64, "{entry} bindings[{i}]");
+                assert_eq!(
+                    b["descriptor"]["binding"], i as u64,
+                    "{entry} bindings[{i}]"
+                );
                 assert_eq!(b["descriptor"]["count"], 1, "{entry} bindings[{i}]");
                 assert_eq!(
                     b["access"],
@@ -3705,7 +3780,10 @@ if.end:
             let hdr = words[idx];
             let wc = (hdr >> 16) as usize;
             let op = (hdr & 0xFFFF) as u16;
-            assert!(wc >= 1 && idx + wc <= words.len(), "malformed SPIR-V word stream");
+            assert!(
+                wc >= 1 && idx + wc <= words.len(),
+                "malformed SPIR-V word stream"
+            );
             if op == 17 && wc >= 2 {
                 // OpCapability (SampleRateShading = 35, InterpolationFunction = 52)
                 if words[idx + 1] == 35 {
@@ -3723,7 +3801,10 @@ if.end:
             }
             idx += wc;
         }
-        assert!(has_interp_cap, "expected OpCapability InterpolationFunction");
+        assert!(
+            has_interp_cap,
+            "expected OpCapability InterpolationFunction"
+        );
         assert!(
             has_sample_mask_builtin,
             "expected BuiltIn SampleMask for pixel-rate coverage loop"
@@ -3968,8 +4049,14 @@ entry:
             let f_spv_bytes = unsafe { slice::from_raw_parts(f_spv, f_spv_len) };
             let d_meta_bytes = unsafe { slice::from_raw_parts(d_meta, d_meta_len) };
             let f_meta_bytes = unsafe { slice::from_raw_parts(f_meta, f_meta_len) };
-            assert_eq!(f_spv_bytes, d_spv_bytes, "folded SPIR-V diverged for {name}");
-            assert_eq!(f_meta_bytes, d_meta_bytes, "folded meta diverged for {name}");
+            assert_eq!(
+                f_spv_bytes, d_spv_bytes,
+                "folded SPIR-V diverged for {name}"
+            );
+            assert_eq!(
+                f_meta_bytes, d_meta_bytes,
+                "folded meta diverged for {name}"
+            );
             check_spv_header_and_val(f_spv_bytes);
 
             // Also verify cached module handle produces identical folded output.
@@ -4135,7 +4222,10 @@ entry:
             GARNETX_RC_OK
         );
         let cached = unsafe { &(*handle).inner };
-        assert!(cached.whole.is_none(), "metallib must use lazy per-function slots");
+        assert!(
+            cached.whole.is_none(),
+            "metallib must use lazy per-function slots"
+        );
         assert_eq!(cached.slots.len(), 17);
         assert_eq!(
             cached.slots.iter().filter(|s| s.get().is_some()).count(),
@@ -4257,10 +4347,19 @@ entry:
 
         // Fresh Shared::Nothing compile via Library::parse must be bit-identical.
         let (dev, _, _) = read_profile(&prof).unwrap();
-        let fresh_caller = Library::parse(&caller_bc).unwrap().function("caller_kernel").unwrap();
-        let fresh_helper = Library::parse(&helper_bc).unwrap().function("helper_scale").unwrap();
+        let fresh_caller = Library::parse(&caller_bc)
+            .unwrap()
+            .function("caller_kernel")
+            .unwrap();
+        let fresh_helper = Library::parse(&helper_bc)
+            .unwrap()
+            .function("helper_scale")
+            .unwrap();
         let mut fdesc = FunctionDescriptor::new(fresh_caller);
-        fdesc.linked.functions.push(LinkedFunction::new(fresh_helper));
+        fdesc
+            .linked
+            .functions
+            .push(LinkedFunction::new(fresh_helper));
         let fresh_pipe = dev
             .compile_compute_pipeline(
                 &ComputePipelineDescriptor::new(StageSource::Function(fdesc)),
@@ -4317,8 +4416,14 @@ entry:
             ),
             GARNETX_RC_OK
         );
-        assert_eq!(unsafe { slice::from_raw_parts(m_spv, m_spv_len) }, r_spv_bytes.as_slice());
-        assert_eq!(unsafe { slice::from_raw_parts(m_meta, m_meta_len) }, r_meta_bytes.as_slice());
+        assert_eq!(
+            unsafe { slice::from_raw_parts(m_spv, m_spv_len) },
+            r_spv_bytes.as_slice()
+        );
+        assert_eq!(
+            unsafe { slice::from_raw_parts(m_meta, m_meta_len) },
+            r_meta_bytes.as_slice()
+        );
         garnetx_free(m_spv, m_spv_len);
         garnetx_free(m_meta, m_meta_len);
 
@@ -4482,9 +4587,15 @@ entry:
             ),
             GARNETX_RC_OK
         );
-        assert_eq!(unsafe { slice::from_raw_parts(hv, hvl) }, unsafe { slice::from_raw_parts(rv, rvl) });
-        assert_eq!(unsafe { slice::from_raw_parts(hf, hfl) }, unsafe { slice::from_raw_parts(rf, rfl) });
-        assert_eq!(unsafe { slice::from_raw_parts(hm, hml) }, unsafe { slice::from_raw_parts(rm, rml) });
+        assert_eq!(unsafe { slice::from_raw_parts(hv, hvl) }, unsafe {
+            slice::from_raw_parts(rv, rvl)
+        });
+        assert_eq!(unsafe { slice::from_raw_parts(hf, hfl) }, unsafe {
+            slice::from_raw_parts(rf, rfl)
+        });
+        assert_eq!(unsafe { slice::from_raw_parts(hm, hml) }, unsafe {
+            slice::from_raw_parts(rm, rml)
+        });
         garnetx_free(rv, rvl);
         garnetx_free(rf, rfl);
         garnetx_free(rm, rml);
@@ -4538,7 +4649,13 @@ entry:
         );
         let mut out_h: *mut GarnetxV4Module = ptr::null_mut();
         assert_eq!(
-            garnetx_v4_module_create(b"not-air".as_ptr(), 7, &mut out_h, err.as_mut_ptr(), err.len()),
+            garnetx_v4_module_create(
+                b"not-air".as_ptr(),
+                7,
+                &mut out_h,
+                err.as_mut_ptr(),
+                err.len()
+            ),
             GARNETX_RC_REFUSED
         );
         assert!(out_h.is_null());
@@ -4710,13 +4827,19 @@ entry:
         zero_opts.timeout_ms = 0;
         let now = Instant::now();
         let b_zero = zero_opts.budget();
-        let rem_zero = b_zero.deadline.expect("deadline").saturating_duration_since(now);
+        let rem_zero = b_zero
+            .deadline
+            .expect("deadline")
+            .saturating_duration_since(now);
         assert!(rem_zero >= Duration::from_secs(40));
 
         let mut custom = def;
         custom.timeout_ms = 1_500;
         let b_custom = custom.budget();
-        let rem_custom = b_custom.deadline.expect("deadline").saturating_duration_since(now);
+        let rem_custom = b_custom
+            .deadline
+            .expect("deadline")
+            .saturating_duration_since(now);
         assert!(rem_custom <= Duration::from_secs(3));
     }
 

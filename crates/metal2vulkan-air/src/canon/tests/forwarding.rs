@@ -394,11 +394,20 @@ fn intra_block_byte_forwarding_eliminates_type_puns_and_multi_stores() {
         name: Some(DiagName::new(name)),
     };
     let abi = abi(
-        vec![kernel(k, vec![builtin(0, "a"), builtin(1, "b"), buffer(2, 0)])],
+        vec![kernel(
+            k,
+            vec![builtin(0, "a"), builtin(1, "b"), buffer(2, 0)],
+        )],
         Vec::new(),
     );
     let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
     let text = body_text(&e);
-    assert!(!text.contains("alloca"), "expected all allocas eliminated:\n{text}");
-    assert!(!text.contains("load "), "expected all private loads forwarded:\n{text}");
+    assert!(
+        !text.contains("alloca"),
+        "expected all allocas eliminated:\n{text}"
+    );
+    assert!(
+        !text.contains("load "),
+        "expected all private loads forwarded:\n{text}"
+    );
 }

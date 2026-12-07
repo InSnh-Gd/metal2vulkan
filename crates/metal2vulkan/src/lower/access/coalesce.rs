@@ -102,7 +102,9 @@ fn ptr_root_offset(plan: &Plan, mut ptr: ValueId) -> (ValueId, u32) {
             Some(Strategy::Access(AccessStrategy::Pointer(PtrOp::Copy { of }))) => {
                 ptr = *of;
             }
-            Some(Strategy::Access(AccessStrategy::Pointer(PtrOp::Gep(g)))) if g.terms.is_empty() => {
+            Some(Strategy::Access(AccessStrategy::Pointer(PtrOp::Gep(g))))
+                if g.terms.is_empty() =>
+            {
                 off = off.wrapping_add(g.konst);
                 ptr = g.base;
             }
@@ -116,7 +118,12 @@ fn has_fragment_hook(plan: &Plan, id: InstId) -> bool {
     plan.families.fragment.guarded.contains(&id) || plan.families.fragment.quad_exits.contains(&id)
 }
 
-fn eligible_access(plan: &Plan, id: InstId, a: &Access, is_first: bool) -> Option<(ElemKind, Target)> {
+fn eligible_access(
+    plan: &Plan,
+    id: InstId,
+    a: &Access,
+    is_first: bool,
+) -> Option<(ElemKind, Target)> {
     if has_fragment_hook(plan, id) {
         return None;
     }
@@ -125,7 +132,12 @@ fn eligible_access(plan: &Plan, id: InstId, a: &Access, is_first: bool) -> Optio
     }
     let target = a.targets[0];
     if !matches!(
-        plan.families.access.slots.get(target.slot).copied().flatten(),
+        plan.families
+            .access
+            .slots
+            .get(target.slot)
+            .copied()
+            .flatten(),
         Some(SlotLowering::Psb { .. })
     ) {
         return None;
@@ -135,7 +147,11 @@ fn eligible_access(plan: &Plan, id: InstId, a: &Access, is_first: bool) -> Optio
     }
     let kind = match (a.leaf.form.held, a.leaf.bytes, a.leaf.path) {
         (
-            h @ (Held::Float(FloatFmt::F32) | Held::Int { bits: 32, container: 32 }),
+            h @ (Held::Float(FloatFmt::F32)
+            | Held::Int {
+                bits: 32,
+                container: 32,
+            }),
             4,
             Path::Aligned,
         ) => ElemKind::Native32(h),
@@ -337,8 +353,14 @@ fn prepare_psb_unchecked(
     let Some(choice) = cx.plan.slots.get(target.slot).copied().flatten() else {
         return Err(cx.fail("coalesced access names an unplanned slot"));
     };
-    let Some(SlotLowering::Psb { start }) =
-        cx.plan.families.access.slots.get(target.slot).copied().flatten()
+    let Some(SlotLowering::Psb { start }) = cx
+        .plan
+        .families
+        .access
+        .slots
+        .get(target.slot)
+        .copied()
+        .flatten()
     else {
         return Err(cx.fail("coalesced access target is not PSB"));
     };
@@ -359,7 +381,10 @@ fn prepare_psb_unchecked(
     };
     let units = cx.plan.families.access.psb_units;
     let read_only = cx.plan.families.access.unwritten.contains(&target.slot);
-    Ok((a.mem.with(ops).with_units(units).read_only(read_only), a.off))
+    Ok((
+        a.mem.with(ops).with_units(units).read_only(read_only),
+        a.off,
+    ))
 }
 
 fn load_vec_lanes(
@@ -588,8 +613,14 @@ pub(crate) fn emit_load(
         let limit_all = cx.slot_limit(fb, choice.slot, total_bytes)?;
         psb::in_buffer(fb, m0, limit_all)?
     } else {
-        let Some(SlotLowering::Psb { start }) =
-            cx.plan.families.access.slots.get(target.slot).copied().flatten()
+        let Some(SlotLowering::Psb { start }) = cx
+            .plan
+            .families
+            .access
+            .slots
+            .get(target.slot)
+            .copied()
+            .flatten()
         else {
             return Err(cx.fail("coalesced load target is not PSB"));
         };
@@ -699,8 +730,14 @@ pub(crate) fn emit_store(
         let limit_all = cx.slot_limit(fb, choice.slot, total_bytes)?;
         psb::in_buffer(fb, m0, limit_all)?
     } else {
-        let Some(SlotLowering::Psb { start }) =
-            cx.plan.families.access.slots.get(target.slot).copied().flatten()
+        let Some(SlotLowering::Psb { start }) = cx
+            .plan
+            .families
+            .access
+            .slots
+            .get(target.slot)
+            .copied()
+            .flatten()
         else {
             return Err(cx.fail("coalesced store target is not PSB"));
         };

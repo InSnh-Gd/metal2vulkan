@@ -147,11 +147,7 @@ fn classify_texture_type(type_name: Option<&str>) -> (&'static str, &'static str
         "texture_buffer" => "texture_buffer",
         _ => "2d",
     };
-    let elem = rest
-        .split([',', '>'])
-        .next()
-        .map(str::trim)
-        .unwrap_or("");
+    let elem = rest.split([',', '>']).next().map(str::trim).unwrap_or("");
     let data_type = match elem {
         "float" => "float",
         "half" => "half",
@@ -169,11 +165,7 @@ fn classify_texture_type(type_name: Option<&str>) -> (&'static str, &'static str
 fn extract_entry_arguments(entry: &EntryPoint) -> Vec<AirReflectArg> {
     let mut out = Vec::new();
     for p in &entry.params {
-        let arg_name = p
-            .name
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let arg_name = p.name.as_ref().map(ToString::to_string).unwrap_or_default();
         let type_name = p.ty.name.as_ref().map(ToString::to_string);
         let active = !p.unused;
         match &p.role {
@@ -211,8 +203,7 @@ fn extract_entry_arguments(entry: &EntryPoint) -> Vec<AirReflectArg> {
                     AbiInt::Const(c) if c > 0 => c,
                     _ => 1,
                 };
-                let (tex_type, data_type, is_depth) =
-                    classify_texture_type(type_name.as_deref());
+                let (tex_type, data_type, is_depth) = classify_texture_type(type_name.as_deref());
                 out.push(AirReflectArg {
                     name: arg_name,
                     kind: "texture",

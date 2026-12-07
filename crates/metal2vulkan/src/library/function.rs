@@ -172,7 +172,9 @@ impl Library {
         hash: Hash256,
         decoded: Arc<crate::air::Decoded>,
     ) -> Result<Library, Error> {
-        crate::pipeline::compile::guarded(|| from_decoded_inner(bytes, hash, &decoded, Some(decoded.clone())))
+        crate::pipeline::compile::guarded(|| {
+            from_decoded_inner(bytes, hash, &decoded, Some(decoded.clone()))
+        })
     }
 
     /// A metallib as a library, parsed from its container tags alone, as [`Library::parse`]

@@ -14,7 +14,9 @@ use std::collections::HashMap;
 
 use metal2vulkan_air::bitcode::{decode_module, DecodeOptions};
 use metal2vulkan_air::budget::{Budget, Meter};
-use metal2vulkan_air::container::{bitcode_stream, parse as parse_container, FunctionStage, Library};
+use metal2vulkan_air::container::{
+    bitcode_stream, parse as parse_container, FunctionStage, Library,
+};
 use metal2vulkan_air::intrinsics::{AirIntrinsic, LlvmIntrinsic, Tensor};
 use metal2vulkan_air::ir::{
     AddrSpace, ArgIdx, BinOp, BlockId, Body, Call, Callee, CastOp, Const, ConstExpr, FuncId,
@@ -139,7 +141,12 @@ pub fn match_module(parts: &ModuleParts, entry: Option<&str>) -> Result<MatchedK
         let pty = fn_params
             .get(t.param_idx as usize)
             .and_then(|&tid| parts.types.get(tid));
-        if !matches!(pty, Some(Type::Ptr { space: AddrSpace::Device })) {
+        if !matches!(
+            pty,
+            Some(Type::Ptr {
+                space: AddrSpace::Device
+            })
+        ) {
             return Err(Refuse::InvalidBindings(
                 "tensor parameter is not device pointer".into(),
             ));
@@ -173,7 +180,10 @@ struct KernelMeta {
 }
 
 fn sym_str(parts: &ModuleParts, sym: metal2vulkan_air::ir::Sym) -> Option<&str> {
-    parts.symbols.get(sym).and_then(|b| std::str::from_utf8(b).ok())
+    parts
+        .symbols
+        .get(sym)
+        .and_then(|b| std::str::from_utf8(b).ok())
 }
 
 fn md_str<'a>(parts: &'a ModuleParts, id: MdId) -> Option<&'a str> {
@@ -239,7 +249,11 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
         let Some(ops) = md_node(parts, k_id) else {
             continue;
         };
-        let Some(func_id) = ops.first().and_then(|o| *o).and_then(|id| md_func(parts, id)) else {
+        let Some(func_id) = ops
+            .first()
+            .and_then(|o| *o)
+            .and_then(|id| md_func(parts, id))
+        else {
             continue;
         };
         let func = parts
@@ -264,8 +278,9 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
         matched = Some((func_id, fname.to_owned(), inputs_id));
     }
 
-    let (func, entry_name, inputs_id) = matched
-        .ok_or_else(|| Refuse::InvalidAir("requested kernel entry not found in !air.kernel".into()))?;
+    let (func, entry_name, inputs_id) = matched.ok_or_else(|| {
+        Refuse::InvalidAir("requested kernel entry not found in !air.kernel".into())
+    })?;
     let input_nodes = md_node(parts, inputs_id)
         .ok_or_else(|| Refuse::InvalidAir("kernel inputs metadata is not a node".into()))?;
 
@@ -322,8 +337,11 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
                     }
                     i += 1;
                 }
-                Some("air.read") | Some("air.write") | Some("air.read_write")
-                | Some("air.arg_name") | Some("air.arg_type_size")
+                Some("air.read")
+                | Some("air.write")
+                | Some("air.read_write")
+                | Some("air.arg_name")
+                | Some("air.arg_type_size")
                 | Some("air.arg_type_align_size") => {
                     if matches!(
                         key,
@@ -396,11 +414,7 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
     Ok(KernelMeta {
         func,
         entry_name,
-        tensors: [
-            tensors[0].clone(),
-            tensors[1].clone(),
-            tensors[2].clone(),
-        ],
+        tensors: [tensors[0].clone(), tensors[1].clone(), tensors[2].clone()],
         tgid_param,
     })
 }
@@ -490,7 +504,11 @@ struct RawDesc {
 impl RawDesc {
     fn from_fields(fields: [u64; 7]) -> Option<Self> {
         let [m, n, k, tl, tr, _relaxed, mode] = fields;
-        let pos = |v: u64| u32::try_from(v).ok().filter(|&x| x > 0 && x <= i32::MAX as u32);
+        let pos = |v: u64| {
+            u32::try_from(v)
+                .ok()
+                .filter(|&x| x > 0 && x <= i32::MAX as u32)
+        };
         let flag = |v: u64| match v {
             0 => Some(false),
             1 => Some(true),
@@ -541,7 +559,9 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
             ..
         } => Ok(MmCall::TensorExtent),
         Callee::Llvm {
-            op: LlvmIntrinsic::Memcpy { volatile: false, .. },
+            op: LlvmIntrinsic::Memcpy {
+                volatile: false, ..
+            },
             ..
         } => Ok(MmCall::MemcpyDesc),
         Callee::UnknownIntrinsic(fid) => {
@@ -580,7 +600,8 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
                     MatMul2dFn::Unmodeled => {
                         if let Some(rest) = name.strip_prefix(PREFIX) {
                             if let Ok(rest_s) = std::str::from_utf8(rest) {
-                                if let Some(tok) = rest_s.strip_prefix("cooperative_tensor_load_dv_")
+                                if let Some(tok) =
+                                    rest_s.strip_prefix("cooperative_tensor_load_dv_")
                                 {
                                     if let Some(dt) = AirDataType::from_token(tok) {
                                         return Ok(MmCall::CoopLoadDv(dt));
@@ -610,7 +631,9 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
                 "disallowed call to '{name_str}'"
             )))
         }
-        _ => Err(Refuse::SideEffect("disallowed indirect or unbound call".into())),
+        _ => Err(Refuse::SideEffect(
+            "disallowed indirect or unbound call".into(),
+        )),
     }
 }
 
@@ -915,10 +938,10 @@ fn detect_f2_loop(
                     }
                 }
             }
-            let k_phi = phi_id
-                .ok_or_else(|| Refuse::UnsupportedForm("missing K induction PHI".into()))?;
-            let k_step = k_step
-                .ok_or_else(|| Refuse::UnsupportedForm("non-constant K loop step".into()))?;
+            let k_phi =
+                phi_id.ok_or_else(|| Refuse::UnsupportedForm("missing K induction PHI".into()))?;
+            let k_step =
+                k_step.ok_or_else(|| Refuse::UnsupportedForm("non-constant K loop step".into()))?;
 
             // Validate loop exit condition: `icmp ult/slt k_phi, bound`.
             let Value::Inst(cid) = *cond else {
@@ -1181,10 +1204,10 @@ fn analyze_body(
                                 .get(1)
                                 .and_then(|&v| read_desc_global(parts, v))
                                 .ok_or_else(|| {
-                                    Refuse::UnsupportedForm(
-                                        "matmul2d_descriptor is not a constant global".into(),
-                                    )
-                                })?;
+                                Refuse::UnsupportedForm(
+                                    "matmul2d_descriptor is not a constant global".into(),
+                                )
+                            })?;
                             desc_allocas.insert(dst, desc);
                         }
                         MmCall::CoopInit => {
@@ -1214,10 +1237,7 @@ fn analyze_body(
                                     "coop load before coop init".into(),
                                 ));
                             }
-                            let storage = call
-                                .args
-                                .get(8)
-                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let storage = call.args.get(8).and_then(|&v| resolve_ptr(v, &aliases));
                             if storage != coop_storage_alloca {
                                 return Err(Refuse::UnsupportedForm(
                                     "coop load storage mismatch".into(),
@@ -1226,10 +1246,7 @@ fn analyze_body(
                             f2_loaded = true;
                         }
                         MmCall::CoopGetElemPtr => {
-                            let storage = call
-                                .args
-                                .get(8)
-                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let storage = call.args.get(8).and_then(|&v| resolve_ptr(v, &aliases));
                             let idx = call
                                 .args
                                 .get(9)
@@ -1251,10 +1268,7 @@ fn analyze_body(
                                     ));
                                 }
                             }
-                            let storage = call
-                                .args
-                                .get(8)
-                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let storage = call.args.get(8).and_then(|&v| resolve_ptr(v, &aliases));
                             if storage != coop_storage_alloca {
                                 return Err(Refuse::UnsupportedForm(
                                     "coop store storage mismatch".into(),
@@ -1483,12 +1497,10 @@ fn analyze_body(
                         "tensor view backing mismatch".into(),
                     ));
                 }
-                let o0 = view.origin[0].ok_or_else(|| {
-                    Refuse::NonAffineOrigin("missing slice origin dim 0".into())
-                })?;
-                let o1 = view.origin[1].ok_or_else(|| {
-                    Refuse::NonAffineOrigin("missing slice origin dim 1".into())
-                })?;
+                let o0 = view.origin[0]
+                    .ok_or_else(|| Refuse::NonAffineOrigin("missing slice origin dim 0".into()))?;
+                let o1 = view.origin[1]
+                    .ok_or_else(|| Refuse::NonAffineOrigin("missing slice origin dim 1".into()))?;
                 if o0 != exp_o0 || o1 != exp_o1 {
                     return Err(Refuse::NonAffineOrigin(format!(
                         "slice origin ({o0:?}, {o1:?}) != expected ({exp_o0:?}, {exp_o1:?})"
@@ -1496,7 +1508,9 @@ fn analyze_body(
                 }
                 Ok(())
             }
-            _ => Err(Refuse::UnsupportedForm("unsupported descriptor type".into())),
+            _ => Err(Refuse::UnsupportedForm(
+                "unsupported descriptor type".into(),
+            )),
         }
     };
 
@@ -1549,7 +1563,11 @@ fn analyze_body(
                 mode: desc.mode,
                 iface: Interface::GarnetTensorV1 {
                     entry: meta.entry_name.clone(),
-                    slots: [meta.tensors[0].slot, meta.tensors[1].slot, meta.tensors[2].slot],
+                    slots: [
+                        meta.tensors[0].slot,
+                        meta.tensors[1].slot,
+                        meta.tensors[2].slot,
+                    ],
                 },
                 swizzle_group_m,
             },
@@ -1618,7 +1636,13 @@ fn analyze_body(
         };
         check_operand(op_vals[0], op_dtypes[0], tensor_args[0], a_o0, a_o1)?;
         check_operand(op_vals[1], op_dtypes[1], tensor_args[1], b_o0, b_o1)?;
-        check_operand(store_view, store_dtype, tensor_args[2], tgid_x_bn, tgid_y_bm)?;
+        check_operand(
+            store_view,
+            store_dtype,
+            tensor_args[2],
+            tgid_x_bn,
+            tgid_y_bm,
+        )?;
 
         let swizzle_group_m = if tile.bm >= 64 { 4 } else { 0 };
         return Ok(MatchedKernel {
@@ -1631,7 +1655,11 @@ fn analyze_body(
                 mode: final_mode,
                 iface: Interface::GarnetTensorV1 {
                     entry: meta.entry_name.clone(),
-                    slots: [meta.tensors[0].slot, meta.tensors[1].slot, meta.tensors[2].slot],
+                    slots: [
+                        meta.tensors[0].slot,
+                        meta.tensors[1].slot,
+                        meta.tensors[2].slot,
+                    ],
                 },
                 swizzle_group_m,
             },
@@ -1649,12 +1677,12 @@ fn build_and_check_type(
     dest: AirDataType,
     tensors: &[TensorParam; 3],
 ) -> Result<MmaType, Refuse> {
-    let a = map_elem(left)
-        .ok_or_else(|| Refuse::UnsupportedType(format!("left operand {left:?}")))?;
+    let a =
+        map_elem(left).ok_or_else(|| Refuse::UnsupportedType(format!("left operand {left:?}")))?;
     let b = map_elem(right)
         .ok_or_else(|| Refuse::UnsupportedType(format!("right operand {right:?}")))?;
-    let out = map_acc(dest)
-        .ok_or_else(|| Refuse::UnsupportedType(format!("dest operand {dest:?}")))?;
+    let out =
+        map_acc(dest).ok_or_else(|| Refuse::UnsupportedType(format!("dest operand {dest:?}")))?;
     let acc = if matches!((a, b, out), (ElemType::U8, ElemType::U8, AccType::I32)) {
         AccType::U32
     } else {
@@ -1769,20 +1797,8 @@ mod tests {
         let c_arg = fb.arg(2);
         let tgid = fb.arg(3);
 
-        let tgid_x = fb.push(
-            i32t,
-            InstKind::ExtractElement {
-                vec: tgid,
-                idx: c0,
-            },
-        );
-        let tgid_y = fb.push(
-            i32t,
-            InstKind::ExtractElement {
-                vec: tgid,
-                idx: c1,
-            },
-        );
+        let tgid_x = fb.push(i32t, InstKind::ExtractElement { vec: tgid, idx: c0 });
+        let tgid_y = fb.push(i32t, InstKind::ExtractElement { vec: tgid, idx: c1 });
         let gx = fb.push(
             i32t,
             InstKind::BinOp {
@@ -1806,10 +1822,7 @@ mod tests {
 
         let tl = desc_fields[3] != 0;
         let tr = desc_fields[4] != 0;
-        let make_view = |fb: &mut FunctionBuilder<'_>,
-                         backing: Value,
-                         o0: Value,
-                         o1: Value| {
+        let make_view = |fb: &mut FunctionBuilder<'_>, backing: Value, o0: Value, o1: Value| {
             let v = fb.push(
                 p_th,
                 InstKind::Alloca {
@@ -1878,8 +1891,18 @@ mod tests {
             v
         };
 
-        let va = make_view(&mut fb, a_arg, if tl { gy } else { c0 }, if tl { c0 } else { gy });
-        let vb = make_view(&mut fb, b_arg, if tr { c0 } else { gx }, if tr { gx } else { c0 });
+        let va = make_view(
+            &mut fb,
+            a_arg,
+            if tl { gy } else { c0 },
+            if tl { c0 } else { gy },
+        );
+        let vb = make_view(
+            &mut fb,
+            b_arg,
+            if tr { c0 } else { gx },
+            if tr { gx } else { c0 },
+        );
         let vc = make_view(&mut fb, c_arg, gx, gy);
 
         let sg_sz = fb.push(
@@ -1944,7 +1967,11 @@ mod tests {
             let m_slot = mb.md(Md::Value(slot_c));
             let one_c = mb.constant(i32t, Const::Int(1));
             let m_one = mb.md(Md::Value(one_c));
-            let m_acc = mb.md_string(if idx == 2 { "air.read_write" } else { "air.read" });
+            let m_acc = mb.md_string(if idx == 2 {
+                "air.read_write"
+            } else {
+                "air.read"
+            });
             let m_as = mb.md_string("air.address_space");
             let m_tn_k = mb.md_string("air.arg_type_name");
             let m_tn_v = mb.md_string(&format!("tensor<{ty_name}, dextents<int, 2>>"));
@@ -2076,7 +2103,10 @@ mod tests {
                 i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i32t, i32t, i32t, i32t,
             ],
         );
-        let init_decl = mb.declare("__tensorops_impl_matmul2d_op_cooperative_tensor_init", init_ty);
+        let init_decl = mb.declare(
+            "__tensorops_impl_matmul2d_op_cooperative_tensor_init",
+            init_ty,
+        );
         mb.func_mut(init_decl).unwrap().section = Some(Section::Other(sec));
 
         let gep_ty = mb.fn_ty(
@@ -2252,11 +2282,11 @@ mod tests {
         // Let's switch back to header and compute exact provisional IDs:
         fb.switch_to(b_hdr);
         let k_phi_prov = InstId::new(11); // Wait: let's avoid brittle index math!
-        // Push a placeholder-free loop by switching to body only AFTER we know k_next's id?
-        // No: k_next depends on k_phi, k_phi depends on k_next. We can push k_next first? No,
-        // k_next needs k_phi's Value. Let's inspect `fb.push` return value!
-        // Wait: `k_phi` is the very next push, so `k_phi`'s Value is `Value::Inst(k_phi_id)`,
-        // and we can compute `k_next_id` deterministically as `k_phi_id + 3` (phi, icmp, condbr, then k_next is the first inst of b_body)!
+                                          // Push a placeholder-free loop by switching to body only AFTER we know k_next's id?
+                                          // No: k_next depends on k_phi, k_phi depends on k_next. We can push k_next first? No,
+                                          // k_next needs k_phi's Value. Let's inspect `fb.push` return value!
+                                          // Wait: `k_phi` is the very next push, so `k_phi`'s Value is `Value::Inst(k_phi_id)`,
+                                          // and we can compute `k_next_id` deterministically as `k_phi_id + 3` (phi, icmp, condbr, then k_next is the first inst of b_body)!
         let _ = k_phi_prov;
         let phi_id_est = match fb.push(
             i32t,
@@ -2313,10 +2343,7 @@ mod tests {
         );
         assert_eq!(k_next, Value::Inst(k_next_id));
 
-        let push_view = |fb: &mut FunctionBuilder<'_>,
-                         backing: Value,
-                         o0: Value,
-                         o1: Value| {
+        let push_view = |fb: &mut FunctionBuilder<'_>, backing: Value, o0: Value, o1: Value| {
             let v = fb.push(
                 p_th,
                 InstKind::Alloca {
@@ -2437,7 +2464,11 @@ mod tests {
             let m_slot = mb.md(Md::Value(slot_c));
             let one_c = mb.constant(i32t, Const::Int(1));
             let m_one = mb.md(Md::Value(one_c));
-            let m_acc = mb.md_string(if idx == 2 { "air.read_write" } else { "air.read" });
+            let m_acc = mb.md_string(if idx == 2 {
+                "air.read_write"
+            } else {
+                "air.read"
+            });
             let m_as = mb.md_string("air.address_space");
             let m_tn_k = mb.md_string("air.arg_type_name");
             let m_tn_v = mb.md_string(&format!("tensor<{ty_name}, dextents<int, 2>>"));

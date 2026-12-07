@@ -95,19 +95,18 @@ fn a_kernels_plain_draw_compiles_and_unrepresented_icb_ops_fail_closed() {
 
 #[test]
 fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_size() {
-    use std::collections::BTreeMap;
     use super::engine_pointer_memory::assemble as assemble_text;
     use super::engine_word_phases::slot_word;
     use crate::lower::dispatch::region_bytes;
     use crate::pipeline::testing::compile_kept;
     use crate::spirv::interp::{run, Buffer, Config, Resources};
+    use std::collections::BTreeMap;
 
     let Some(bc) = assemble("icb_replay_encode") else {
         return;
     };
     let p = profile("lavapipe", identity()).expect("lavapipe");
-    let (a, plan, module) =
-        compile_kept(&bc, "icb_replay_encode", &p).expect("icb_replay_encode");
+    let (a, plan, module) = compile_kept(&bc, "icb_replay_encode", &p).expect("icb_replay_encode");
     link_and_validate(&a, &p).expect("icb_replay_encode L3");
 
     let enc_addr = 0x0001_0000_0000u64;
@@ -132,7 +131,9 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
     let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let region = region_bytes([0; 3], [2, 1, 1], [2, 1, 1]).expect("region");
     for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else { continue };
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
         let o = offset as usize;
         match f.field {
             PushField::SlotGuestBase(s) => {
@@ -150,10 +151,26 @@ fn compute_icb_encoding_executes_exact_icb1_slot_layout_and_refuses_imageblock_s
     }
     let res = Resources {
         buffers: vec![
-            Buffer { slot: None, address: Some(enc_addr), bytes: enc_bytes },
-            Buffer { slot: None, address: Some(params_addr), bytes: vec![0u8; 512] },
-            Buffer { slot: None, address: Some(out_addr), bytes: vec![0u8; 512] },
-            Buffer { slot: None, address: Some(icb_addr), bytes: icb_bytes },
+            Buffer {
+                slot: None,
+                address: Some(enc_addr),
+                bytes: enc_bytes,
+            },
+            Buffer {
+                slot: None,
+                address: Some(params_addr),
+                bytes: vec![0u8; 512],
+            },
+            Buffer {
+                slot: None,
+                address: Some(out_addr),
+                bytes: vec![0u8; 512],
+            },
+            Buffer {
+                slot: None,
+                address: Some(icb_addr),
+                bytes: icb_bytes,
+            },
         ],
         push,
         spec: BTreeMap::from(crate::pipeline::threadgroup_constants([2, 1, 1])),

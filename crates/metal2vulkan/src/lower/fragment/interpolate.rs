@@ -145,7 +145,10 @@ pub(super) fn select(
             if divergent {
                 if let Some(Source::Interpolant { link, .. }) = planned {
                     let max_s = super::coverage::most_samples(&cx.profile.fields().limits);
-                    cx.families.stage_io.divergent_sample_objects.insert(link.object);
+                    cx.families
+                        .stage_io
+                        .divergent_sample_objects
+                        .insert(link.object);
                     cx.families.stage_io.divergent_max_samples = Some(
                         cx.families
                             .stage_io
@@ -218,7 +221,10 @@ pub(super) fn select(
                         }));
                     }
                     let offset = operand(cx)?;
-                    cx.families.stage_io.divergent_offset_planes.insert(link.object);
+                    cx.families
+                        .stage_io
+                        .divergent_offset_planes
+                        .insert(link.object);
                     return Ok(FragmentStrategy::Interpolate(InterpolantRead {
                         param,
                         at: InterpolantAt::PlaneOffset {

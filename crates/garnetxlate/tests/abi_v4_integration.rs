@@ -24,9 +24,9 @@ use garnetxlate::{
     garnetx_v4_sampler_word, garnetx_v4_specialize_spirv, garnetx_v4_texture_word,
     garnetx_v4_translate_matmul2d, garnetx_v4_translate_render, garnetx_v4_translate_stage,
     GarnetxV4CompileOptions, GarnetxV4DeviceProfile, GarnetxV4LinkedModule,
-    GarnetxV4VertexAttribute, GarnetxV4VertexBufferLayout, GarnetxV4VertexDescriptor, GARNETX_RC_OK,
-    GARNETX_RC_REFUSED, GARNETX_V4_OPT_RT_CURVES, GARNETX_V4_OPT_RT_IFT, GARNETX_V4_OPT_RT_MOTION,
-    GARNETX_V4_OPT_STANDALONE_STAGE,
+    GarnetxV4VertexAttribute, GarnetxV4VertexBufferLayout, GarnetxV4VertexDescriptor,
+    GARNETX_RC_OK, GARNETX_RC_REFUSED, GARNETX_V4_OPT_RT_CURVES, GARNETX_V4_OPT_RT_IFT,
+    GARNETX_V4_OPT_RT_MOTION, GARNETX_V4_OPT_STANDALONE_STAGE,
 };
 
 fn repo_root() -> PathBuf {
@@ -132,7 +132,12 @@ fn compute_stage_translates_and_validates_with_spirv_val() {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc, GARNETX_RC_OK, "translate_stage failed: {}", err_str(&err));
+    assert_eq!(
+        rc,
+        GARNETX_RC_OK,
+        "translate_stage failed: {}",
+        err_str(&err)
+    );
     assert!(!spv_ptr.is_null() && spv_len >= 20 && (spv_len & 3) == 0);
     assert!(!meta_ptr.is_null() && meta_len > 2);
 
@@ -174,7 +179,12 @@ fn compute_stage_translates_and_validates_with_spirv_val() {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(wrc, GARNETX_RC_OK, "wide translate_stage failed: {}", err_str(&err));
+    assert_eq!(
+        wrc,
+        GARNETX_RC_OK,
+        "wide translate_stage failed: {}",
+        err_str(&err)
+    );
     run_spirv_val(unsafe { slice::from_raw_parts(wspv_ptr, wspv_len) });
     let wmeta: serde_json::Value =
         serde_json::from_slice(unsafe { slice::from_raw_parts(wmeta_ptr, wmeta_len) }).unwrap();
@@ -267,7 +277,12 @@ fn render_pipeline_translates_and_validates_with_spirv_val() {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_f, GARNETX_RC_OK, "standalone frag failed: {}", err_str(&err));
+    assert_eq!(
+        rc_f,
+        GARNETX_RC_OK,
+        "standalone frag failed: {}",
+        err_str(&err)
+    );
     let fspv = unsafe { slice::from_raw_parts(fspv_ptr, fspv_len) };
     run_spirv_val(fspv);
     garnetx_free(fspv_ptr, fspv_len);
@@ -290,17 +305,11 @@ fn render_pipeline_translates_and_validates_with_spirv_val() {
         serde_json::from_slice(unsafe { slice::from_raw_parts(jptr, jlen) }).unwrap();
     assert_eq!(json["container_kind"], "air_module");
     let entries = json["entries"].as_array().unwrap();
-    let vert_entry = entries
-        .iter()
-        .find(|e| e["stage"] == "vertex")
-        .unwrap()["name"]
+    let vert_entry = entries.iter().find(|e| e["stage"] == "vertex").unwrap()["name"]
         .as_str()
         .unwrap()
         .to_owned();
-    let frag_entry = entries
-        .iter()
-        .find(|e| e["stage"] == "fragment")
-        .unwrap()["name"]
+    let frag_entry = entries.iter().find(|e| e["stage"] == "fragment").unwrap()["name"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -330,7 +339,12 @@ fn render_pipeline_translates_and_validates_with_spirv_val() {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_r, GARNETX_RC_OK, "translate_render failed: {}", err_str(&err));
+    assert_eq!(
+        rc_r,
+        GARNETX_RC_OK,
+        "translate_render failed: {}",
+        err_str(&err)
+    );
     let vspv = unsafe { slice::from_raw_parts(vspv_ptr, vspv_len) };
     let fspv2 = unsafe { slice::from_raw_parts(fspv_ptr, fspv_len) };
     run_spirv_val(vspv);
@@ -352,7 +366,10 @@ fn resource_words_match_upstream_tsv_bit_for_bit() {
     let tsv_path = repo_root().join("crates/metal2vulkan/tests/resource_words.tsv");
     let text = std::fs::read_to_string(&tsv_path).expect("resource_words.tsv");
     let mut checked = 0usize;
-    for line in text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
         let cols: Vec<&str> = line.split('\t').collect();
         let expected = u32::from_str_radix(cols.last().unwrap().strip_prefix("0x").unwrap(), 16)
             .expect("hex word");
@@ -408,7 +425,12 @@ fn assemble_ll_text(text: &str) -> Vec<u8> {
         .stderr(Stdio::piped())
         .spawn()
     {
-        child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
@@ -437,7 +459,12 @@ fn assemble_ll_text(text: &str) -> Vec<u8> {
         .stderr(Stdio::piped())
         .spawn()
         .expect("either llvm-as or clang must be on PATH");
-    child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -494,7 +521,12 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_i, GARNETX_RC_OK, "inspect ml_rt_kernel failed: {}", err_str(&err));
+    assert_eq!(
+        rc_i,
+        GARNETX_RC_OK,
+        "inspect ml_rt_kernel failed: {}",
+        err_str(&err)
+    );
     let json: serde_json::Value =
         serde_json::from_slice(unsafe { slice::from_raw_parts(jptr, jlen) }).unwrap();
     assert_eq!(json["capabilities"]["uses_ray_query"], true);
@@ -526,7 +558,12 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_s, GARNETX_RC_OK, "translate single-level fallback failed: {}", err_str(&err));
+    assert_eq!(
+        rc_s,
+        GARNETX_RC_OK,
+        "translate single-level fallback failed: {}",
+        err_str(&err)
+    );
     let spv_s = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
     run_spirv_val(spv_s);
     garnetx_free(spv_ptr, spv_len);
@@ -554,7 +591,12 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_t, GARNETX_RC_OK, "translate ml_rt_kernel failed: {}", err_str(&err));
+    assert_eq!(
+        rc_t,
+        GARNETX_RC_OK,
+        "translate ml_rt_kernel failed: {}",
+        err_str(&err)
+    );
     let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
     assert!(spv.len() >= 20 && spv.len() % 4 == 0);
     let words: Vec<u32> = spv
@@ -573,10 +615,22 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
         }
         at += wc;
     }
-    assert!(has_cap_5192, "expected RayQueryMultiLevelAccelerationStructureAMDX (5192)");
-    assert!(ops.contains(&5197), "expected OpRayQueryGetIntersectionInstanceLevelAMDX (5197)");
-    assert!(ops.contains(&5198), "expected OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX (5198)");
-    assert!(ops.contains(&5199), "expected OpRayQueryGetIntersectionInstanceIdAtLevelAMDX (5199)");
+    assert!(
+        has_cap_5192,
+        "expected RayQueryMultiLevelAccelerationStructureAMDX (5192)"
+    );
+    assert!(
+        ops.contains(&5197),
+        "expected OpRayQueryGetIntersectionInstanceLevelAMDX (5197)"
+    );
+    assert!(
+        ops.contains(&5198),
+        "expected OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX (5198)"
+    );
+    assert!(
+        ops.contains(&5199),
+        "expected OpRayQueryGetIntersectionInstanceIdAtLevelAMDX (5199)"
+    );
     let meta: serde_json::Value =
         serde_json::from_slice(unsafe { slice::from_raw_parts(meta_ptr, meta_len) }).unwrap();
     assert_eq!(meta["uses_multi_level_rt"], true);
@@ -721,20 +775,31 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc, GARNETX_RC_OK, "vertex descriptor render failed: {}", err_str(&err));
+    assert_eq!(
+        rc,
+        GARNETX_RC_OK,
+        "vertex descriptor render failed: {}",
+        err_str(&err)
+    );
     run_spirv_val(unsafe { slice::from_raw_parts(vspv, vlen) });
     run_spirv_val(unsafe { slice::from_raw_parts(fspv, flen) });
     let mjson: serde_json::Value =
         serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) }).unwrap();
     // Shader-side pulling for UChar3Normalized requests vertex buffer 0 push address or vertex binding.
     let vstage = &mjson["bind_plan"]["stages"][0];
-    let has_pull_or_vb = !mjson["bind_plan"]["vertex_bindings"].as_array().unwrap().is_empty()
+    let has_pull_or_vb = !mjson["bind_plan"]["vertex_bindings"]
+        .as_array()
+        .unwrap()
+        .is_empty()
         || vstage["push"]
             .as_array()
             .unwrap()
             .iter()
             .any(|e| e["kind"] == 2 && e["slot_index"] == 0);
-    assert!(has_pull_or_vb, "expected vertex binding or shader-pull push field in {mjson}");
+    assert!(
+        has_pull_or_vb,
+        "expected vertex binding or shader-pull push field in {mjson}"
+    );
     garnetx_free(vspv, vlen);
     garnetx_free(fspv, flen);
     garnetx_free(meta, mlen);
@@ -798,9 +863,18 @@ entry:
     let mjson: serde_json::Value =
         serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) }).unwrap();
     let st = &mjson["bind_plan"]["stages"][0];
-    assert_eq!(st["required_subgroup_size"], 32, "expected Wave32 pin in {st}");
-    assert_eq!(st["require_full_subgroups"], 1, "expected full subgroups in {st}");
-    assert_eq!(st["allow_varying_subgroup_size"], 0, "VUID-02755: varying must be 0 when pinned");
+    assert_eq!(
+        st["required_subgroup_size"], 32,
+        "expected Wave32 pin in {st}"
+    );
+    assert_eq!(
+        st["require_full_subgroups"], 1,
+        "expected full subgroups in {st}"
+    );
+    assert_eq!(
+        st["allow_varying_subgroup_size"], 0,
+        "VUID-02755: varying must be 0 when pinned"
+    );
     garnetx_free(spv, slen);
     garnetx_free(meta, mlen);
 }
@@ -928,7 +1002,10 @@ define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2) {
                 .unwrap()
                 .iter()
                 .any(|e| e["kind"] == 32);
-            assert!(has_sc, "flag={flag} missing RtSidecarAddress (kind 32) in {mjson}");
+            assert!(
+                has_sc,
+                "flag={flag} missing RtSidecarAddress (kind 32) in {mjson}"
+            );
         }
         garnetx_free(spv, slen);
         garnetx_free(meta, mlen);
@@ -996,7 +1073,12 @@ define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid)
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc, GARNETX_RC_OK, "trace_tri translate failed: {}", err_str(&err));
+    assert_eq!(
+        rc,
+        GARNETX_RC_OK,
+        "trace_tri translate failed: {}",
+        err_str(&err)
+    );
     let mut rg_ptr = ptr::null_mut();
     let mut rg_len = 0usize;
     let rc_rg = garnetx_v4_lower_rt_raygen(
@@ -1008,7 +1090,12 @@ define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid)
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_rg, GARNETX_RC_OK, "lower_rt_raygen failed: {}", err_str(&err));
+    assert_eq!(
+        rc_rg,
+        GARNETX_RC_OK,
+        "lower_rt_raygen failed: {}",
+        err_str(&err)
+    );
     run_spirv_val(unsafe { slice::from_raw_parts(rg_ptr, rg_len) });
     garnetx_free(rg_ptr, rg_len);
     garnetx_free(spv, slen);
@@ -1052,7 +1139,12 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_is, GARNETX_RC_OK, "lower_rt_stage(Intersection) failed: {}", err_str(&err));
+    assert_eq!(
+        rc_is,
+        GARNETX_RC_OK,
+        "lower_rt_stage(Intersection) failed: {}",
+        err_str(&err)
+    );
     run_spirv_val(unsafe { slice::from_raw_parts(s_ptr, s_len) });
     garnetx_free(s_ptr, s_len);
 
@@ -1091,7 +1183,12 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_ah, GARNETX_RC_OK, "lower_rt_stage(AnyHit) failed: {}", err_str(&err));
+    assert_eq!(
+        rc_ah,
+        GARNETX_RC_OK,
+        "lower_rt_stage(AnyHit) failed: {}",
+        err_str(&err)
+    );
     run_spirv_val(unsafe { slice::from_raw_parts(s_ptr, s_len) });
     garnetx_free(s_ptr, s_len);
 
@@ -1120,7 +1217,12 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_cb, GARNETX_RC_OK, "lower_rt_stage(Callable) failed: {}", err_str(&err));
+    assert_eq!(
+        rc_cb,
+        GARNETX_RC_OK,
+        "lower_rt_stage(Callable) failed: {}",
+        err_str(&err)
+    );
     run_spirv_val(unsafe { slice::from_raw_parts(s_ptr, s_len) });
     garnetx_free(s_ptr, s_len);
 }
@@ -1279,7 +1381,10 @@ fn matmul2d_refuses_non_pure_fixtures_and_fingerprint_matches_meta() {
     let fp_hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
 
     // Non-matmul2d kernel and multi-variant raw-buffer matmul2d must fail closed to canon path.
-    for (stem, entry) in [("sampling", "sample_level"), ("tns_mm_float", "tns_mm_float")] {
+    for (stem, entry) in [
+        ("sampling", "sample_level"),
+        ("tns_mm_float", "tns_mm_float"),
+    ] {
         let bc = assemble_fixture(stem);
         let mut spv = ptr::null_mut();
         let mut spv_len = 0usize;
@@ -1300,7 +1405,10 @@ fn matmul2d_refuses_non_pure_fixtures_and_fingerprint_matches_meta() {
                 err.len(),
             )
         };
-        assert_eq!(rc, GARNETX_RC_REFUSED, "expected {stem} to refuse fast path");
+        assert_eq!(
+            rc, GARNETX_RC_REFUSED,
+            "expected {stem} to refuse fast path"
+        );
         assert!(spv.is_null() && meta.is_null());
     }
 
@@ -1328,7 +1436,12 @@ fn matmul2d_refuses_non_pure_fixtures_and_fingerprint_matches_meta() {
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc, GARNETX_RC_OK, "translate_stage failed: {}", err_str(&err));
+    assert_eq!(
+        rc,
+        GARNETX_RC_OK,
+        "translate_stage failed: {}",
+        err_str(&err)
+    );
     let meta_json: serde_json::Value =
         serde_json::from_slice(unsafe { slice::from_raw_parts(meta, meta_len) }).unwrap();
     assert_eq!(meta_json["profile_fingerprint"], fp_hex);
@@ -1406,7 +1519,11 @@ fn rt_pipeline_mlas_stages_and_raygen_isolation() {
                 continue;
             }
             if matches!(op, 5193..=5196) {
-                assert_eq!(ops.len(), 3, "AMDX op {op} must have 3 operands [ty, id, level]");
+                assert_eq!(
+                    ops.len(),
+                    3,
+                    "AMDX op {op} must have 3 operands [ty, id, level]"
+                );
                 assert!(ops[0] < bound && ops[1] < bound && ops[2] < bound);
                 // Project to OpUndef of the exact same ResultType + ResultId so all downstream
                 // OpCompositeExtract / OpBitcast / arithmetic instructions are type-checked!
@@ -1443,7 +1560,10 @@ fn rt_pipeline_mlas_stages_and_raygen_isolation() {
         while at < words.len() {
             let wc = (words[at] >> 16) as usize;
             let op = (words[at] & 0xffff) as u16;
-            assert!(wc > 0 && at + wc <= words.len(), "malformed SPIR-V word count");
+            assert!(
+                wc > 0 && at + wc <= words.len(),
+                "malformed SPIR-V word count"
+            );
             ops.push(op);
             if op == 17 && wc == 2 {
                 caps.push(words[at + 1]);
@@ -1511,15 +1631,35 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_s, GARNETX_RC_OK, "single-level xform_isect failed: {}", err_str(&err));
+    assert_eq!(
+        rc_s,
+        GARNETX_RC_OK,
+        "single-level xform_isect failed: {}",
+        err_str(&err)
+    );
     let single_spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
     run_spirv_val_v14(single_spv);
     let (s_ops, s_caps, s_bis, s_exts) = scan_spv(&parse_words(single_spv));
-    assert!(s_bis.contains(&5330), "expected BuiltIn ObjectToWorldKHR (5330)");
-    assert!(s_bis.contains(&5331), "expected BuiltIn WorldToObjectKHR (5331)");
-    assert!(!s_caps.contains(&5191) && !s_caps.contains(&5192), "single-level must emit zero SPV_AMDX caps");
-    assert!(!s_exts.iter().any(|e| e.contains("AMDX")), "single-level must emit zero SPV_AMDX extensions");
-    assert!(!s_ops.iter().any(|&op| (5193..=5201).contains(&op)), "single-level must emit zero AMDX ops");
+    assert!(
+        s_bis.contains(&5330),
+        "expected BuiltIn ObjectToWorldKHR (5330)"
+    );
+    assert!(
+        s_bis.contains(&5331),
+        "expected BuiltIn WorldToObjectKHR (5331)"
+    );
+    assert!(
+        !s_caps.contains(&5191) && !s_caps.contains(&5192),
+        "single-level must emit zero SPV_AMDX caps"
+    );
+    assert!(
+        !s_exts.iter().any(|e| e.contains("AMDX")),
+        "single-level must emit zero SPV_AMDX extensions"
+    );
+    assert!(
+        !s_ops.iter().any(|&op| (5193..=5201).contains(&op)),
+        "single-level must emit zero AMDX ops"
+    );
     garnetx_free(spv_ptr, spv_len);
 
     // 2. Multi-level IntersectionKHR using ALL 5 RT-MLAS features (5190, 5193, 5194, 5195, 5196):
@@ -1570,7 +1710,10 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_ref, GARNETX_RC_REFUSED, "MLAS stage must fail closed without FEAT_MULTI_LEVEL_RT");
+    assert_eq!(
+        rc_ref, GARNETX_RC_REFUSED,
+        "MLAS stage must fail closed without FEAT_MULTI_LEVEL_RT"
+    );
     assert!(spv_ptr.is_null());
 
     let rc_m = garnetx_v4_lower_rt_stage(
@@ -1585,18 +1728,49 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_m, GARNETX_RC_OK, "MLAS mlas_isect failed: {}", err_str(&err));
+    assert_eq!(
+        rc_m,
+        GARNETX_RC_OK,
+        "MLAS mlas_isect failed: {}",
+        err_str(&err)
+    );
     let mlas_spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
     let (m_ops, m_caps, m_bis, m_exts) = scan_spv(&parse_words(mlas_spv));
-    assert!(m_caps.contains(&5191), "expected RayTracingMultiLevelAccelerationStructureAMDX (5191)");
-    assert!(!m_caps.contains(&5192), "hit stage must not emit RayQuery AMDX cap (5192)");
-    assert!(m_exts.iter().any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
-    assert!(m_bis.contains(&5190), "expected BuiltIn HitInstanceLevelAMDX (5190)");
-    assert!(m_ops.contains(&5193), "expected OpGetInstanceCustomIndexAtLevelAMDX (5193)");
-    assert!(m_ops.contains(&5194), "expected OpGetInstanceIdAtLevelAMDX (5194)");
-    assert!(m_ops.contains(&5195), "expected OpGetObjectToWorldAtLevelAMDX (5195)");
-    assert!(m_ops.contains(&5196), "expected OpGetWorldToObjectAtLevelAMDX (5196)");
-    assert!(!m_ops.iter().any(|&op| (5197..=5201).contains(&op)), "hit stage must not emit RayQuery AMDX ops");
+    assert!(
+        m_caps.contains(&5191),
+        "expected RayTracingMultiLevelAccelerationStructureAMDX (5191)"
+    );
+    assert!(
+        !m_caps.contains(&5192),
+        "hit stage must not emit RayQuery AMDX cap (5192)"
+    );
+    assert!(m_exts
+        .iter()
+        .any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
+    assert!(
+        m_bis.contains(&5190),
+        "expected BuiltIn HitInstanceLevelAMDX (5190)"
+    );
+    assert!(
+        m_ops.contains(&5193),
+        "expected OpGetInstanceCustomIndexAtLevelAMDX (5193)"
+    );
+    assert!(
+        m_ops.contains(&5194),
+        "expected OpGetInstanceIdAtLevelAMDX (5194)"
+    );
+    assert!(
+        m_ops.contains(&5195),
+        "expected OpGetObjectToWorldAtLevelAMDX (5195)"
+    );
+    assert!(
+        m_ops.contains(&5196),
+        "expected OpGetWorldToObjectAtLevelAMDX (5196)"
+    );
+    assert!(
+        !m_ops.iter().any(|&op| (5197..=5201).contains(&op)),
+        "hit stage must not emit RayQuery AMDX ops"
+    );
     validate_mlas_module_structure(mlas_spv);
     garnetx_free(spv_ptr, spv_len);
 
@@ -1638,11 +1812,18 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_ma, GARNETX_RC_OK, "MLAS mlas_anyhit failed: {}", err_str(&err));
+    assert_eq!(
+        rc_ma,
+        GARNETX_RC_OK,
+        "MLAS mlas_anyhit failed: {}",
+        err_str(&err)
+    );
     let mlas_ahit_spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
     let (ma_ops, ma_caps, ma_bis, ma_exts) = scan_spv(&parse_words(mlas_ahit_spv));
     assert!(ma_caps.contains(&5191) && !ma_caps.contains(&5192));
-    assert!(ma_exts.iter().any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
+    assert!(ma_exts
+        .iter()
+        .any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
     assert!(ma_bis.contains(&5190));
     assert!(ma_ops.contains(&5193) && ma_ops.contains(&5194));
     validate_mlas_module_structure(mlas_ahit_spv);
@@ -1699,7 +1880,12 @@ define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid)
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_t, GARNETX_RC_OK, "trace_tri translate failed: {}", err_str(&err));
+    assert_eq!(
+        rc_t,
+        GARNETX_RC_OK,
+        "trace_tri translate failed: {}",
+        err_str(&err)
+    );
     let base_bytes = unsafe { slice::from_raw_parts(base_spv, base_len) };
 
     // 3a. Single-level raygen must have ZERO SPV_AMDX caps/extensions and pass spirv-val.
@@ -1714,7 +1900,12 @@ define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid)
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_rg_s, GARNETX_RC_OK, "single-level raygen failed: {}", err_str(&err));
+    assert_eq!(
+        rc_rg_s,
+        GARNETX_RC_OK,
+        "single-level raygen failed: {}",
+        err_str(&err)
+    );
     let rg_single = unsafe { slice::from_raw_parts(rg_ptr, rg_len) };
     run_spirv_val_v14(rg_single);
     let (_, rgs_caps, _, rgs_exts) = scan_spv(&parse_words(rg_single));
@@ -1758,12 +1949,22 @@ define void @trace_tri(ptr addrspace(1) %out, ptr addrspace(1) %scene, i32 %tid)
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc_rg_m, GARNETX_RC_OK, "MLAS raygen failed: {}", err_str(&err));
+    assert_eq!(
+        rc_rg_m,
+        GARNETX_RC_OK,
+        "MLAS raygen failed: {}",
+        err_str(&err)
+    );
     let rg_mlas = unsafe { slice::from_raw_parts(rg_ptr, rg_len) };
     let (rgm_ops, rgm_caps, _, rgm_exts) = scan_spv(&parse_words(rg_mlas));
-    assert!(rgm_caps.contains(&5191), "expected promoted cap 5191 in RayGenerationKHR");
+    assert!(
+        rgm_caps.contains(&5191),
+        "expected promoted cap 5191 in RayGenerationKHR"
+    );
     assert!(!rgm_caps.contains(&5192), "must remove RayQuery cap 5192");
-    assert!(rgm_exts.iter().any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
+    assert!(rgm_exts
+        .iter()
+        .any(|e| e == "SPV_AMDX_multi_level_acceleration_structure"));
     assert!(!rgm_ops.iter().any(|&op| (5193..=5201).contains(&op)));
     validate_mlas_module_structure(rg_mlas);
     garnetx_free(rg_ptr, rg_len);
@@ -1779,7 +1980,12 @@ fn assemble_inline_ll(ll_src: &str) -> Vec<u8> {
         .stderr(Stdio::piped())
         .spawn()
         .expect("llvm-as must be on PATH");
-    child.stdin.as_mut().unwrap().write_all(ll_src.as_bytes()).unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(ll_src.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -1902,7 +2108,12 @@ entry:
         err.as_mut_ptr(),
         err.len(),
     );
-    assert_eq!(rc, GARNETX_RC_OK, "OpenGL __main/__main render translate failed: {}", err_str(&err));
+    assert_eq!(
+        rc,
+        GARNETX_RC_OK,
+        "OpenGL __main/__main render translate failed: {}",
+        err_str(&err)
+    );
     let vbytes = unsafe { slice::from_raw_parts(vspv, vlen) };
     let fbytes = unsafe { slice::from_raw_parts(fspv, flen) };
     run_spirv_val(vbytes);
@@ -1930,7 +2141,9 @@ entry:
         assert_eq!(irc, GARNETX_RC_OK, "inspect_air failed: {}", err_str(&err));
         let jbytes = unsafe { slice::from_raw_parts(jp, jl) };
         let val: serde_json::Value = serde_json::from_slice(jbytes).expect("valid inspect JSON");
-        let args = val["entries"][0]["arguments"].as_array().expect("arguments array");
+        let args = val["entries"][0]["arguments"]
+            .as_array()
+            .expect("arguments array");
         let names: Vec<&str> = args.iter().map(|a| a["name"].as_str().unwrap()).collect();
         assert_eq!(names, want_names);
         if want_names.contains(&"vs_tex_0") {

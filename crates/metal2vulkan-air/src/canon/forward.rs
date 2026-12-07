@@ -60,7 +60,9 @@ use crate::budget::Meter;
 use crate::error::{Error, InternalError, InternalKind};
 use crate::graph::{Cfg, DomTree};
 use crate::intrinsics::LlvmIntrinsic;
-use crate::ir::{AddrSpace, BinOp, Block, Const, Constant, FastMath, IntFlags, Type, TypeId, TypeLayouts, Value};
+use crate::ir::{
+    AddrSpace, BinOp, Block, Const, Constant, FastMath, IntFlags, Type, TypeId, TypeLayouts, Value,
+};
 use crate::ir::{BlockId, Body, Callee, CastOp, Idx, Inst, InstId, InstKind, Layout, ModuleParts};
 
 use super::pieces::{gep_offset, int};
@@ -924,9 +926,7 @@ fn plan_byte_forward(
                         continue;
                     };
                     let nb = load_bytes as usize;
-                    let Some(slice) = at_u
-                        .checked_add(nb)
-                        .and_then(|end| state.get(at_u..end))
+                    let Some(slice) = at_u.checked_add(nb).and_then(|end| state.get(at_u..end))
                     else {
                         unforwarded[idx] += 1;
                         continue;
@@ -1045,7 +1045,13 @@ fn rebuild_byte_forward(
         let v = match src {
             SynthOp::Old(v) | SynthOp::New(v) => v,
         };
-        let id = out.push_inst(Inst { ty, kind: InstKind::Cast { op, v } }, m)?;
+        let id = out.push_inst(
+            Inst {
+                ty,
+                kind: InstKind::Cast { op, v },
+            },
+            m,
+        )?;
         if let SynthOp::Old(Value::Inst(old)) = src {
             fixups.push((id, false, old));
         }
@@ -1090,10 +1096,7 @@ fn rebuild_byte_forward(
 
     for b in body.blocks.ids() {
         m.tick(1)?;
-        let block = *body
-            .blocks
-            .get(b)
-            .ok_or_else(|| past_index())?;
+        let block = *body.blocks.get(b).ok_or_else(|| past_index())?;
         let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| past_index())?);
         for (i, inst) in body.block_insts(b) {
             if dead[i.index()] {

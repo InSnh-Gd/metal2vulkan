@@ -213,10 +213,7 @@ pub enum HandleStrategy {
     /// Under the identity domains, storing a texture or sampler handle's 8-byte `gpuResourceID`
     /// (`uvec2`) into a device buffer (e.g. writing a runtime sampler/texture into an argument
     /// buffer).
-    Store {
-        to: Box<IdLoad>,
-        val: StoreId,
-    },
+    Store { to: Box<IdLoad>, val: StoreId },
 }
 
 /// The `uvec2` `gpuResourceID` written by [`HandleStrategy::Store`].
@@ -1181,10 +1178,10 @@ fn store_identity_handle(
                             class: SlotClass::Sampler,
                             index,
                         })),
-                        Candidate::Constexpr { .. } => {
-                            Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures)
-                                .into())
-                        }
+                        Candidate::Constexpr { .. } => Err(Unsupported::not_implemented(
+                            Feature::ArgumentBufferTextures,
+                        )
+                        .into()),
                     }
                 };
                 match cands.as_slice() {

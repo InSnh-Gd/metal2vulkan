@@ -32,12 +32,16 @@ pub(crate) fn emit_load_initial_c(ctx: &mut EmitCtx) -> Vec<u32> {
             let c0 = ctx.spv.result(Op::IAdd, u32t, &[ctx.n0, c_rel]);
 
             // Subgroup-uniform full-subtile check: r0+16 <= m_c && c0+16 <= n_c && c_aligned16.
-            let r_le = ctx.spv.result(Op::ULessThanEqual, boolt, &[r0, ctx.args.m_c]);
+            let r_le = ctx
+                .spv
+                .result(Op::ULessThanEqual, boolt, &[r0, ctx.args.m_c]);
             let r_rem = ctx.spv.result(Op::ISub, u32t, &[ctx.args.m_c, r0]);
             let r_full = ctx.spv.result(Op::UGreaterThanEqual, boolt, &[r_rem, c16]);
             let r_ok = ctx.spv.result(Op::LogicalAnd, boolt, &[r_le, r_full]);
 
-            let c_le = ctx.spv.result(Op::ULessThanEqual, boolt, &[c0, ctx.args.n_c]);
+            let c_le = ctx
+                .spv
+                .result(Op::ULessThanEqual, boolt, &[c0, ctx.args.n_c]);
             let c_rem = ctx.spv.result(Op::ISub, u32t, &[ctx.args.n_c, c0]);
             let c_full = ctx.spv.result(Op::UGreaterThanEqual, boolt, &[c_rem, c16]);
             let c_ok = ctx.spv.result(Op::LogicalAnd, boolt, &[c_le, c_full]);
@@ -81,9 +85,9 @@ pub(crate) fn emit_load_initial_c(ctx: &mut EmitCtx) -> Vec<u32> {
             ctx.set_block(part_blk);
             stage_c_to_lds_safe(ctx, scratch_base, r0, c0);
             ctx.spv.sg_barrier();
-            let lds_ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, scratch_base]);
+            let lds_ptr =
+                ctx.spv
+                    .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, scratch_base]);
             let part_mat = ctx.spv.result(
                 Op::CooperativeMatrixLoadKHR,
                 ctx.mat_c,
@@ -252,7 +256,9 @@ pub(crate) fn emit_store_c(ctx: &mut EmitCtx, accs: &[u32]) {
     let lane_c_quad = ctx.spv.result(Op::ShiftRightLogical, u32t, &[lane_c, c2]);
     let lane_c_bit1 = ctx.spv.result(Op::BitwiseAnd, u32t, &[lane_c, c2]);
     let lane_c_lo_word = ctx.spv.result(Op::IEqual, boolt, &[lane_c_bit1, c0_u]);
-    let shift16 = ctx.spv.result(Op::ShiftLeftLogical, u32t, &[lane_c_bit0, c4]);
+    let shift16 = ctx
+        .spv
+        .result(Op::ShiftLeftLogical, u32t, &[lane_c_bit0, c4]);
 
     for mi in 0..wm_sub {
         let mi_off = ctx.spv.const_u32(mi * 16);
@@ -319,9 +325,9 @@ pub(crate) fn emit_store_c(ctx: &mut EmitCtx, accs: &[u32]) {
 
             // Partial / unaligned subtile: CoopStore to per-wave LDS scratch + subgroup barrier + masked store
             ctx.set_block(part_blk);
-            let lds_ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, scratch_base]);
+            let lds_ptr =
+                ctx.spv
+                    .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, scratch_base]);
             ctx.spv.emit(
                 Op::CooperativeMatrixStoreKHR,
                 &[lds_ptr, acc, c_row_major, c_scratch_stride],

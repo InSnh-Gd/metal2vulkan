@@ -258,6 +258,9 @@ mod tests {
             iface: Interface::VulkanPush48,
             swizzle_group_m: 0,
         };
-        assert!(matches!(emit(&bad_tile), Err(Refuse::UnsupportedTile { .. })));
+        assert!(matches!(
+            emit(&bad_tile),
+            Err(Refuse::UnsupportedTile { .. })
+        ));
     }
 }
