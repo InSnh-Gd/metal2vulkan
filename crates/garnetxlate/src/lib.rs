@@ -4898,8 +4898,7 @@ entry:
                 let out = child.wait_with_output().unwrap();
                 assert!(
                     out.status.success(),
-                    "{label} spirv-val ({target_env}) failed:
-{}",
+                    "{label} spirv-val ({target_env}) failed:\n{}",
                     String::from_utf8_lossy(&out.stderr)
                 );
             }
