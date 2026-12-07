@@ -4719,4 +4719,193 @@ entry:
         let rem_custom = b_custom.deadline.expect("deadline").saturating_duration_since(now);
         assert!(rem_custom <= Duration::from_secs(3));
     }
+
+    #[test]
+    fn xe3_anv_profile_vk14_and_vk12_ffi_fingerprint_and_spirv_val() {
+        use crate::device_profile::{
+            FEAT_DYNAMIC_RENDERING_LOCAL_READ, FEAT_NO_STORAGE_IMAGE_MULTISAMPLE,
+        };
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let radv = GarnetxV4DeviceProfile::default_radv();
+        let mut xe3_vk14 = radv;
+        xe3_vk14.api_version = (1 << 22) | (4 << 12);
+        xe3_vk14.subgroup_size = 16;
+        xe3_vk14.min_subgroup_size = 16;
+        xe3_vk14.max_subgroup_size = 32;
+        xe3_vk14.feature_flags |=
+            FEAT_NO_STORAGE_IMAGE_MULTISAMPLE | FEAT_DYNAMIC_RENDERING_LOCAL_READ;
+
+        let mut xe3_vk12 = xe3_vk14;
+        xe3_vk12.api_version = (1 << 22) | (2 << 12);
+
+        // 1. C FFI fingerprint round-trip: RADV 1.3 vs Xe3 Vulkan 1.4 vs Xe3 Vulkan 1.2.
+        let mut fp_radv = [0u8; 32];
+        let mut fp_xe3_14 = [0u8; 32];
+        let mut fp_xe3_14_repeat = [0u8; 32];
+        let mut fp_xe3_12 = [0u8; 32];
+        let mut err = [0 as c_char; 512];
+
+        assert_eq!(
+            garnetx_v4_profile_fingerprint(
+                &radv,
+                fp_radv.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(
+            garnetx_v4_profile_fingerprint(
+                &xe3_vk14,
+                fp_xe3_14.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(
+            garnetx_v4_profile_fingerprint(
+                &xe3_vk14,
+                fp_xe3_14_repeat.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(
+            garnetx_v4_profile_fingerprint(
+                &xe3_vk12,
+                fp_xe3_12.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            GARNETX_RC_OK
+        );
+        assert_eq!(fp_xe3_14, fp_xe3_14_repeat);
+        assert_ne!(fp_radv, fp_xe3_14);
+        assert_ne!(fp_radv, fp_xe3_12);
+        assert_ne!(fp_xe3_14, fp_xe3_12);
+
+        // 2. Garnet-reserved bits (37..=39) and unallocated bit 42 fail closed via C FFI.
+        for bit in [37u32, 38, 39, 42] {
+            let mut bad = radv;
+            bad.feature_flags |= 1u64 << bit;
+            let mut fp_bad = [0u8; 32];
+            err.fill(0);
+            let rc = garnetx_v4_profile_fingerprint(
+                &bad,
+                fp_bad.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc, GARNETX_RC_BAD_ARGS, "bit {bit} must return BAD_ARGS");
+            assert_ne!(err[0], 0);
+        }
+
+        // 3. End-to-end AIR -> SPIR-V translation under Xe3 Vulkan 1.4 and Vulkan 1.2,
+        //    verifying valid SPIR-V, absence of StorageImageMultisample capability,
+        //    and spirv-val pass against the matching target-env.
+        let ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @k_xe3_add(ptr addrspace(1) %buf, i32 %gid) {
+entry:
+  %idx = zext i32 %gid to i64
+  %p = getelementptr inbounds float, ptr addrspace(1) %buf, i64 %idx
+  %v = load float, ptr addrspace(1) %p, align 4
+  %out = fadd float %v, 1.0
+  store float %out, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k_xe3_add, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#;
+        let bc = assemble_ir_to_bitcode(ll);
+
+        for (label, prof, target_env) in [
+            ("xe3-vk14", &xe3_vk14, "vulkan1.4"),
+            ("xe3-vk12", &xe3_vk12, "vulkan1.2"),
+        ] {
+            let mut spv_ptr: *mut u8 = ptr::null_mut();
+            let mut spv_len: usize = 0;
+            let mut meta_ptr: *mut u8 = ptr::null_mut();
+            let mut meta_len: usize = 0;
+            err.fill(0);
+            let rc = garnetx_v4_translate_stage(
+                bc.as_ptr(),
+                bc.len(),
+                b"k_xe3_add".as_ptr(),
+                9,
+                ptr::null(),
+                0,
+                prof,
+                ptr::null(),
+                &mut spv_ptr,
+                &mut spv_len,
+                &mut meta_ptr,
+                &mut meta_len,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            let err_str = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()).to_string_lossy() };
+            assert_eq!(rc, GARNETX_RC_OK, "{label} translate failed: {err_str}");
+            let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+            assert!(spv.len() >= 20 && (spv.len() & 3) == 0);
+            let magic = u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]);
+            assert_eq!(magic, garnet_wmma_spv::spirv::SPIRV_MAGIC);
+
+            // Ensure OpCapability StorageImageMultisample (27) is never emitted.
+            let words: Vec<u32> = spv
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            let mut idx = 5usize;
+            while idx < words.len() {
+                let word_count = (words[idx] >> 16) as usize;
+                let opcode = words[idx] & 0xffff;
+                assert!(word_count > 0 && idx + word_count <= words.len());
+                if opcode == 17 && word_count == 2 {
+                    assert_ne!(
+                        words[idx + 1],
+                        27,
+                        "{label} must not emit OpCapability StorageImageMultisample"
+                    );
+                }
+                idx += word_count;
+            }
+
+            if let Ok(mut child) = Command::new("spirv-val")
+                .args(["--target-env", target_env, "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                child.stdin.as_mut().unwrap().write_all(spv).unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{label} spirv-val ({target_env}) failed:
+{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+
+            garnetx_free(spv_ptr, spv_len);
+            garnetx_free(meta_ptr, meta_len);
+        }
+    }
 }
