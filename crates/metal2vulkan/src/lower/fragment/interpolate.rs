@@ -81,13 +81,16 @@ fn const_f32x2(cx: &SelectCx<'_>, v: Value) -> Option<(u32, u32)> {
     let consts = cx.entry.module.consts();
     match &consts.get(c)?.value {
         Const::Null => Some((0, 0)),
-        Const::Aggregate(parts) if parts.len() == 2 => {
+        Const::Aggregate(parts) => {
+            let &[p0, p1] = parts.as_ref() else {
+                return None;
+            };
             let elem = |id| match &consts.get(id)?.value {
                 Const::Float(bits) => u32::try_from(*bits).ok(),
                 Const::Null => Some(0),
                 _ => None,
             };
-            Some((elem(parts[0])?, elem(parts[1])?))
+            Some((elem(p0)?, elem(p1)?))
         }
         _ => None,
     }

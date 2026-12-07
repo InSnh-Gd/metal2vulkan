@@ -3801,11 +3801,11 @@ fn barrier_guards(text: &str) -> (usize, usize) {
 /// product is exact in any order.
 fn simd_input(t: u32) -> f32 {
     let lane = t % 32;
-    let sign = if lane % 2 == 0 { 1.0 } else { -1.0 };
+    let sign = if lane.is_multiple_of(2) { 1.0 } else { -1.0 };
     match lane {
         0..8 => 2.0 * sign,
         8..14 => 0.5 * sign,
-        _ if lane % 3 == 0 => -1.0,
+        _ if lane.is_multiple_of(3) => -1.0,
         _ => 1.0,
     }
 }

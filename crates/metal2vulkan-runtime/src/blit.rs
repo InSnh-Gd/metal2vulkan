@@ -1538,7 +1538,7 @@ pub(crate) fn fill_range(base: u64, len: u64, range: Range<u64>) -> Result<(u64,
     }
     let offset = base + start;
     let length = end - start;
-    if offset % 4 != 0 || length % 4 != 0 {
+    if !offset.is_multiple_of(4) || !length.is_multiple_of(4) {
         return Err(Error::Unsupported(Gap::FillAlignment { start, end }));
     }
     Ok((offset, length))

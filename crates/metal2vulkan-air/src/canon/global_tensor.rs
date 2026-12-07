@@ -80,7 +80,7 @@ fn declares_global_tensor(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Er
     Ok(false)
 }
 
-fn md_str<'a>(parts: &'a ModuleParts, id: MdId) -> Option<&'a [u8]> {
+fn md_str(parts: &ModuleParts, id: MdId) -> Option<&[u8]> {
     match parts.metadata.get(id)? {
         Md::String(s) => parts.symbols.get(*s),
         _ => None,

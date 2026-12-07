@@ -2380,7 +2380,7 @@ impl RenderCommandEncoder {
         }
         let bytes = indirect_bytes(indices.is_some());
         let length = arguments.length();
-        if offset % 4 != 0 {
+        if !offset.is_multiple_of(4) {
             return Err(Error::Refused(Refusal::IndirectOffset { offset, length }));
         }
         if offset.checked_add(bytes).is_none_or(|end| end > length) {
@@ -3013,7 +3013,7 @@ impl RenderCommandEncoder {
         if !buffer.is_of(device) || !range_buffer.is_of(device) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
-        if offset % 4 != 0
+        if !offset.is_multiple_of(4)
             || offset
                 .checked_add(8)
                 .is_none_or(|end| end > range_buffer.length())

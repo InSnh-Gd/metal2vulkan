@@ -3,7 +3,7 @@
 //! - `rt_pipeline_profile`: classifies raw AIR bitcode / `.metallib` without `libLLVM`.
 //! - `lower_rt_pipeline_raygen`: retargets a ray-query compute SPIR-V module to `RayGenerationKHR`
 //!   + `OpTraceRayKHR` using Garnet's 8-field `RayPayloadKHR` ABI (fails closed on multi-level
-//!   `SPV_AMDX` / overlapping queries / unsupported builtins so compute ray-query remains intact).
+//!     `SPV_AMDX` / overlapping queries / unsupported builtins so compute ray-query remains intact).
 //! - `lower_rt_stage`: lowers Metal `[[intersection(bounding_box)]]`, `[[intersection(triangle)]]`,
 //!   or `[[visible]]` functions directly from raw AIR bitcode to `IntersectionKHR` / `AnyHitKHR` /
 //!   `CallableKHR` SPIR-V modules via `metal2vulkan`'s own lowerer + pure-Rust SPIR-V retargeting.
@@ -426,8 +426,8 @@ impl SpvModule {
             return Err("invalid SPIR-V byte length".into());
         }
         let mut words = Vec::with_capacity(bytes.len() / 4);
-        for c in bytes.chunks_exact(4) {
-            words.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for &c in bytes.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(c));
         }
         Self::parse_words(&words)
     }
@@ -1384,7 +1384,7 @@ fn is_transform_4x3(parts: &metal2vulkan_air::ir::ModuleParts, ty: TypeId) -> bo
     }
 }
 
-fn md_string<'a>(parts: &'a metal2vulkan_air::ir::ModuleParts, id: MdId) -> Option<&'a str> {
+fn md_string(parts: &metal2vulkan_air::ir::ModuleParts, id: MdId) -> Option<&str> {
     match parts.metadata.get(id)? {
         Md::String(sym) => parts
             .symbols
@@ -1614,12 +1614,14 @@ fn map_air_role_to_param_plan(
     }
 }
 
+type IntersectionMdPlan = (Vec<StageParamPlan>, Option<usize>, Option<usize>);
+
 fn decode_intersection_md(
     parts: &metal2vulkan_air::ir::ModuleParts,
     target_fid: FuncId,
     param_tys: &[TypeId],
     stage_kind: u32,
-) -> Result<(Vec<StageParamPlan>, Option<usize>, Option<usize>), String> {
+) -> Result<IntersectionMdPlan, String> {
     let mut param_plans: Vec<Option<StageParamPlan>> = vec![None; param_tys.len()];
     let mut accept_idx = None;
     let mut dist_idx = None;
@@ -1783,7 +1785,7 @@ pub fn lower_rt_stage(
             let valid_ty = match tables.parts.types.get(ret_ty) {
                 Some(Type::Int(32)) | Some(Type::Float) => true,
                 Some(Type::Vector { elem, len }) => {
-                    matches!(len, 2 | 3 | 4)
+                    matches!(len, 2..=4)
                         && matches!(
                             tables.parts.types.get(*elem),
                             Some(Type::Int(32)) | Some(Type::Float)

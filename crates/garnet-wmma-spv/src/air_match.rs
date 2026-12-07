@@ -186,7 +186,7 @@ fn sym_str(parts: &ModuleParts, sym: metal2vulkan_air::ir::Sym) -> Option<&str> 
         .and_then(|b| std::str::from_utf8(b).ok())
 }
 
-fn md_str<'a>(parts: &'a ModuleParts, id: MdId) -> Option<&'a str> {
+fn md_str(parts: &ModuleParts, id: MdId) -> Option<&str> {
     match parts.metadata.get(id)? {
         Md::String(s) => sym_str(parts, *s),
         _ => None,
@@ -1042,18 +1042,20 @@ fn analyze_body(
     let mut coop_storage_alloca: Option<InstId> = None;
     let mut coop_elem_ptr: Option<InstId> = None;
 
-    let mut f1_run: Option<(RunForm, RawDesc, u32, [Value; 3], [DescriptorType; 3])> = None;
-    let mut f2_init = false;
-    let mut f2_loaded = false;
-    let mut f2_stored: Option<(AirDataType, Value, DescriptorType)> = None;
-    let mut f2_run: Option<(
+    type F1Run = (RunForm, RawDesc, u32, [Value; 3], [DescriptorType; 3]);
+    type F2Run = (
         BlockId,
         RunForm,
         RawDesc,
         u32,
         [Value; 2],
         [DescriptorType; 2],
-    )> = None;
+    );
+    let mut f1_run: Option<F1Run> = None;
+    let mut f2_init = false;
+    let mut f2_loaded = false;
+    let mut f2_stored: Option<(AirDataType, Value, DescriptorType)> = None;
+    let mut f2_run: Option<F2Run> = None;
 
     let resolve_ptr = |v: Value, aliases: &HashMap<InstId, InstId>| -> Option<InstId> {
         let Value::Inst(mut id) = v else {

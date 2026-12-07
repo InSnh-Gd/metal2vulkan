@@ -311,15 +311,15 @@ const _: () = {
     while i < ALL_TILES.len() {
         let t = ALL_TILES[i];
         assert!(t.wave_m * t.wave_n == t.simdgroups);
-        assert!(t.bm % (t.wave_m * WMMA_DIM) == 0);
-        assert!(t.bn % (t.wave_n * WMMA_DIM) == 0);
+        assert!(t.bm.is_multiple_of(t.wave_m * WMMA_DIM));
+        assert!(t.bn.is_multiple_of(t.wave_n * WMMA_DIM));
         assert!(t.allocated_lds_bytes() <= MAX_LDS_BYTES);
         // Per-wave 1024 B C-epilogue/init scratch fits inside lds_A for every tile.
         assert!(t.simdgroups * WAVE_SCRATCH_BYTES <= t.lds_a_uvec2() * 8);
         if matches!(t.tier, Tier::B | Tier::BDirect) {
             // Direct 16-byte global->LDS staging divides workgroup threads evenly.
-            assert!((t.bm * (BK_PAYLOAD_BYTES / 16)) % t.threads() == 0);
-            assert!((t.bn * (BK_PAYLOAD_BYTES / 16)) % t.threads() == 0);
+            assert!((t.bm * (BK_PAYLOAD_BYTES / 16)).is_multiple_of(t.threads()));
+            assert!((t.bn * (BK_PAYLOAD_BYTES / 16)).is_multiple_of(t.threads()));
         }
         if matches!(t.tier, Tier::BDirect) {
             // Single-buffered 16-wide edge/tail staging for both A and B fits inside lds_A.

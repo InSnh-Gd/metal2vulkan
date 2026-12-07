@@ -157,8 +157,10 @@ fn compute_stage_translates_and_validates_with_spirv_val() {
     assert!(meta["bind_plan"]["stages"][0]["spec"].is_array());
 
     // Verify GARNETX_V4_OPT_WIDE_BUFFERS translates cleanly and emits zero Set-0 buffer bindings.
-    let mut wopts = GarnetxV4CompileOptions::default();
-    wopts.flags = garnetxlate::GARNETX_V4_OPT_WIDE_BUFFERS;
+    let wopts = GarnetxV4CompileOptions {
+        flags: garnetxlate::GARNETX_V4_OPT_WIDE_BUFFERS,
+        ..GarnetxV4CompileOptions::default()
+    };
     let mut wspv_ptr = ptr::null_mut();
     let mut wspv_len = 0usize;
     let mut wmeta_ptr = ptr::null_mut();
@@ -199,9 +201,8 @@ fn compute_stage_translates_and_validates_with_spirv_val() {
         for c in arr {
             let id = c["id"].as_u64().unwrap() as u32;
             let key = &c["key"];
-            let val = if key == "FlatLocalSize" {
-                64u32
-            } else if key.get("LocalSize").and_then(|v| v.as_str()) == Some("X")
+            let val = if key == "FlatLocalSize"
+                || key.get("LocalSize").and_then(|v| v.as_str()) == Some("X")
                 || key.get("WorkgroupSize").and_then(|v| v.as_str()) == Some("X")
             {
                 64u32
@@ -244,11 +245,13 @@ fn render_pipeline_translates_and_validates_with_spirv_val() {
     let vname = b"stage_io_vertex";
     let fname = b"stage_io_fragment";
     let profile = GarnetxV4DeviceProfile::default_radv();
-    let mut opts = GarnetxV4CompileOptions::default();
-    opts.color_format_count = 3;
+    let mut opts = GarnetxV4CompileOptions {
+        color_format_count: 3,
+        depth_format: 252, // MTLPixelFormatDepth32Float
+        ..GarnetxV4CompileOptions::default()
+    };
     opts.color_formats[0] = 70; // MTLPixelFormatRGBA8Unorm
     opts.color_formats[2] = 123; // MTLPixelFormatRGBA32Uint
-    opts.depth_format = 252; // MTLPixelFormatDepth32Float
 
     let mut vspv_ptr = ptr::null_mut();
     let mut vspv_len = 0usize;
@@ -316,8 +319,10 @@ fn render_pipeline_translates_and_validates_with_spirv_val() {
     garnetx_free(jptr, jlen);
     let _ = vname;
 
-    let mut ropts = GarnetxV4CompileOptions::default();
-    ropts.color_format_count = 1;
+    let mut ropts = GarnetxV4CompileOptions {
+        color_format_count: 1,
+        ..GarnetxV4CompileOptions::default()
+    };
     ropts.color_formats[0] = 70; // RGBA8Unorm
     let rc_r = garnetx_v4_translate_render(
         render_bc.as_ptr(),
@@ -598,10 +603,12 @@ define void @ml_rt_kernel(ptr addrspace(1) %0, ptr addrspace(1) %1) {
         err_str(&err)
     );
     let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
-    assert!(spv.len() >= 20 && spv.len() % 4 == 0);
+    assert!(spv.len() >= 20 && spv.len().is_multiple_of(4));
     let words: Vec<u32> = spv
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
         .collect();
     let mut ops = Vec::new();
     let mut has_cap_5192 = false;
@@ -743,10 +750,12 @@ entry:
         layouts: layouts.as_ptr(),
         attributes: attrs.as_ptr(),
     };
-    let mut opts = GarnetxV4CompileOptions::default();
-    opts.color_format_count = 1;
+    let mut opts = GarnetxV4CompileOptions {
+        color_format_count: 1,
+        vertex_descriptor: &vd,
+        ..GarnetxV4CompileOptions::default()
+    };
     opts.color_formats[0] = 80; // MTLPixelFormatBGRA8Unorm
-    opts.vertex_descriptor = &vd;
 
     let mut vspv = ptr::null_mut();
     let mut vlen = 0usize;
@@ -969,8 +978,10 @@ define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2) {
 
     for (ll, flag, expect_sidecar) in cases {
         let bc = assemble_ll_text(ll);
-        let mut opts = GarnetxV4CompileOptions::default();
-        opts.flags = flag;
+        let opts = GarnetxV4CompileOptions {
+            flags: flag,
+            ..GarnetxV4CompileOptions::default()
+        };
         let mut spv = ptr::null_mut();
         let mut slen = 0usize;
         let mut meta = ptr::null_mut();
@@ -1542,13 +1553,15 @@ fn rt_pipeline_mlas_stages_and_raygen_isolation() {
         run_spirv_val_v14(&bytes);
     }
     fn parse_words(spv: &[u8]) -> Vec<u32> {
-        assert!(spv.len() >= 20 && spv.len() % 4 == 0);
+        assert!(spv.len() >= 20 && spv.len().is_multiple_of(4));
         assert_eq!(
             u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]),
             0x0723_0203
         );
-        spv.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        spv.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     }
     fn scan_spv(words: &[u32]) -> (Vec<u16>, Vec<u32>, Vec<u32>, Vec<String>) {
@@ -2075,9 +2088,11 @@ entry:
     let fs_bc = assemble_inline_ll(fs_ll);
 
     let prof = GarnetxV4DeviceProfile::default_radv();
-    let mut opts = GarnetxV4CompileOptions::default();
-    opts.raster_samples = 1;
-    opts.color_format_count = 1;
+    let mut opts = GarnetxV4CompileOptions {
+        raster_samples: 1,
+        color_format_count: 1,
+        ..GarnetxV4CompileOptions::default()
+    };
     opts.color_formats[0] = 70; // RGBA8Unorm
 
     let mut vspv = ptr::null_mut();

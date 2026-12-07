@@ -1454,7 +1454,7 @@ pub fn store(
     // Whole words moved directly: no partial word to merge.
     if mem.whole()
         && matches!(leaf.path, Path::Vec4 | Path::Vec2 | Path::Aligned)
-        && leaf.bytes % 4 == 0
+        && leaf.bytes.is_multiple_of(4)
     {
         store_whole(fb, mem, leaf, off, v)?;
         return Ok(false);

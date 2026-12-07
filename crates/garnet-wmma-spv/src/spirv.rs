@@ -161,7 +161,7 @@ pub fn encode_string(value: &str) -> Vec<u32> {
         word[..chunk.len()].copy_from_slice(chunk);
         out.push(u32::from_le_bytes(word));
     }
-    if value.len() % 4 == 0 {
+    if value.len().is_multiple_of(4) {
         out.push(0);
     }
     out
@@ -188,6 +188,12 @@ pub struct SpvBuilder {
     pub entry_fn: u32,
     u32_consts: HashMap<u32, u32>,
     u64_consts: HashMap<u64, u32>,
+}
+
+impl Default for SpvBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SpvBuilder {

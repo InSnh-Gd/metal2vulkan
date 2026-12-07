@@ -11,8 +11,9 @@ use ash::vk::{Handle, TaggedStructure};
 
 use super::convert::sampler_create_info;
 use super::query::{
-    DepthClampControlFeatures, Maintenance10Properties, Maintenance8Features, ShaderFloat8Features,
-    ShaderFmaFeatures, ALL_FEATURES,
+    DepthClampControlFeatures, Maintenance10Properties, Maintenance8Features,
+    MultiLevelAccelerationStructureAmdxFeatures, ShaderFloat8Features, ShaderFmaFeatures,
+    ALL_FEATURES,
 };
 use crate::device::description::FormatProperties;
 use crate::device::profile::Independence;
@@ -172,6 +173,7 @@ fn feature_struct_size(ty: avk::StructureType) -> usize {
         avk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
         avk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static>,
         avk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
+        MultiLevelAccelerationStructureAmdxFeatures,
     );
     panic!(
         "query chained an unexpected feature structure {}",
@@ -470,6 +472,7 @@ const EVERY_EXTENSION: &[&CStr] = &[
     c"VK_KHR_deferred_host_operations",
     c"VK_KHR_portability_subset",
     c"VK_EXT_mesh_shader",
+    c"VK_AMDX_multi_level_acceleration_structure",
 ];
 
 fn duplicates(chain: &[i32]) -> Vec<i32> {

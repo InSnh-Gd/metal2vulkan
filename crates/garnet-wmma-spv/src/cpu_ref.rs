@@ -422,8 +422,8 @@ fn run_workgroup(
     let ab = ty.acc_bytes();
     let bk = tile.bk(eb);
     let bk_steps = tile.bk_steps(eb);
-    let aligned16 = (lda * eb) % 16 == 0 && (ldb * eb) % 16 == 0;
-    let c_aligned16 = (ldc * ab) % 16 == 0;
+    let aligned16 = (lda * eb).is_multiple_of(16) && (ldb * eb).is_multiple_of(16);
+    let c_aligned16 = (ldc * ab).is_multiple_of(16);
     let interior = is_interior(m0, n0, m, m, n, n, tile, aligned16);
 
     let mut lds_a = vec![[0u32; 2]; tile.lds_a_uvec2() as usize];
@@ -520,12 +520,9 @@ fn run_workgroup(
                         eb,
                         !transpose.0,
                     );
-                    let mut af = [[0u16; 16]; 16];
-                    for r in 0..16 {
-                        for kk in 0..16 {
-                            af[r][kk] = lds_read_elem(&lds_a, r * row_u2, kk, eb);
-                        }
-                    }
+                    let af: [[u16; 16]; 16] = std::array::from_fn(|r| {
+                        std::array::from_fn(|kk| lds_read_elem(&lds_a, r * row_u2, kk, eb))
+                    });
                     for ni in 0..wn_sub {
                         stage_tile_safe(
                             b,
@@ -544,8 +541,8 @@ fn run_workgroup(
                         );
                         let mut bf = [[0u16; 16]; 16];
                         for cc in 0..16 {
-                            for kk in 0..16 {
-                                bf[kk][cc] = lds_read_elem(&lds_a, 64 + cc * row_u2, kk, eb);
+                            for (kk, row) in bf.iter_mut().enumerate() {
+                                row[cc] = lds_read_elem(&lds_a, 64 + cc * row_u2, kk, eb);
                             }
                         }
                         wmma_step(ty, &af, &bf, &mut acc_f[0][mi][ni], &mut acc_i[0][mi][ni]);
@@ -565,35 +562,38 @@ fn run_workgroup(
                         let (wm_off, wn_off) = wave_origin(sg, tile);
                         for kk in 0..bk_steps {
                             let k_u2 = (kk * 16 * eb / 8) as usize;
-                            let mut a_frags = vec![[[0u16; 16]; 16]; wm_sub];
-                            let mut b_frags = vec![[[0u16; 16]; 16]; wn_sub];
-                            for mi in 0..wm_sub {
-                                for r in 0..16 {
-                                    let row_u2 = lds_uvec2_offset(
-                                        stage,
-                                        wm_off + mi as u32 * 16 + r as u32,
-                                        k_u2 as u32,
-                                        tile.bm,
-                                    ) as usize;
-                                    for c in 0..16 {
-                                        a_frags[mi][r][c] = lds_read_elem(lds_a, row_u2, c, eb);
+                            let a_frags: Vec<[[u16; 16]; 16]> = (0..wm_sub)
+                                .map(|mi| {
+                                    std::array::from_fn(|r| {
+                                        let row_u2 = lds_uvec2_offset(
+                                            stage,
+                                            wm_off + mi as u32 * 16 + r as u32,
+                                            k_u2 as u32,
+                                            tile.bm,
+                                        )
+                                            as usize;
+                                        std::array::from_fn(|c| lds_read_elem(lds_a, row_u2, c, eb))
+                                    })
+                                })
+                                .collect();
+                            let b_frags: Vec<[[u16; 16]; 16]> = (0..wn_sub)
+                                .map(|ni| {
+                                    let mut frag = [[0u16; 16]; 16];
+                                    for cc in 0..16 {
+                                        let row_u2 = lds_uvec2_offset(
+                                            stage,
+                                            wn_off + ni as u32 * 16 + cc as u32,
+                                            k_u2 as u32,
+                                            tile.bn,
+                                        )
+                                            as usize;
+                                        for (kk_i, row) in frag.iter_mut().enumerate() {
+                                            row[cc] = lds_read_elem(lds_b, row_u2, kk_i, eb);
+                                        }
                                     }
-                                }
-                            }
-                            for ni in 0..wn_sub {
-                                for cc in 0..16 {
-                                    let row_u2 = lds_uvec2_offset(
-                                        stage,
-                                        wn_off + ni as u32 * 16 + cc as u32,
-                                        k_u2 as u32,
-                                        tile.bn,
-                                    ) as usize;
-                                    for kk_i in 0..16 {
-                                        b_frags[ni][kk_i][cc] =
-                                            lds_read_elem(lds_b, row_u2, kk_i, eb);
-                                    }
-                                }
-                            }
+                                    frag
+                                })
+                                .collect();
                             for mi in 0..wm_sub {
                                 if m0 + wm_off + mi as u32 * 16 >= m {
                                     continue;
@@ -746,79 +746,73 @@ fn run_workgroup(
             }
         }
         Tier::BDirect => {
-            if interior {
-                if n_full > 0 {
-                    stage_tile_full(
-                        a,
-                        &mut lds_a,
-                        0,
-                        tile.bm,
-                        m0,
-                        0,
-                        lda,
-                        eb,
-                        !transpose.0,
-                        tile.threads(),
-                    );
-                    let mut cur = 0u32;
-                    for iter in 0..n_full {
-                        let kt = iter * bk;
-                        if iter + 1 < n_full {
-                            let nxt = cur ^ 1;
-                            stage_tile_full(
-                                a,
-                                &mut lds_a,
-                                nxt,
-                                tile.bm,
-                                m0,
-                                (iter + 1) * bk,
-                                lda,
-                                eb,
-                                !transpose.0,
-                                tile.threads(),
-                            );
-                        }
-                        for sg in 0..tile.simdgroups {
-                            let (wm_off, wn_off) = wave_origin(sg, tile);
-                            for kk in 0..bk_steps {
-                                let k_u2 = (kk * 16 * eb / 8) as usize;
-                                let ak = kt + kk * 16;
-                                for mi in 0..wm_sub {
-                                    let mut af = [[0u16; 16]; 16];
-                                    for r in 0..16 {
-                                        let row_u2 = lds_uvec2_offset(
-                                            cur,
-                                            wm_off + mi as u32 * 16 + r as u32,
-                                            k_u2 as u32,
-                                            tile.bm,
-                                        )
-                                            as usize;
-                                        for c in 0..16 {
-                                            af[r][c] = lds_read_elem(&lds_a, row_u2, c, eb);
-                                        }
-                                    }
-                                    for ni in 0..wn_sub {
-                                        let bf = load_global_16x16(
-                                            b,
-                                            ak,
-                                            n0 + wn_off + ni as u32 * 16,
-                                            ldb,
-                                            eb,
-                                            transpose.1,
-                                        );
-                                        wmma_step(
-                                            ty,
-                                            &af,
-                                            &bf,
-                                            &mut acc_f[sg as usize][mi][ni],
-                                            &mut acc_i[sg as usize][mi][ni],
-                                        );
-                                    }
+            if interior && n_full > 0 {
+                stage_tile_full(
+                    a,
+                    &mut lds_a,
+                    0,
+                    tile.bm,
+                    m0,
+                    0,
+                    lda,
+                    eb,
+                    !transpose.0,
+                    tile.threads(),
+                );
+                let mut cur = 0u32;
+                for iter in 0..n_full {
+                    let kt = iter * bk;
+                    if iter + 1 < n_full {
+                        let nxt = cur ^ 1;
+                        stage_tile_full(
+                            a,
+                            &mut lds_a,
+                            nxt,
+                            tile.bm,
+                            m0,
+                            (iter + 1) * bk,
+                            lda,
+                            eb,
+                            !transpose.0,
+                            tile.threads(),
+                        );
+                    }
+                    for sg in 0..tile.simdgroups {
+                        let (wm_off, wn_off) = wave_origin(sg, tile);
+                        for kk in 0..bk_steps {
+                            let k_u2 = (kk * 16 * eb / 8) as usize;
+                            let ak = kt + kk * 16;
+                            for mi in 0..wm_sub {
+                                let af: [[u16; 16]; 16] = std::array::from_fn(|r| {
+                                    let row_u2 = lds_uvec2_offset(
+                                        cur,
+                                        wm_off + mi as u32 * 16 + r as u32,
+                                        k_u2 as u32,
+                                        tile.bm,
+                                    ) as usize;
+                                    std::array::from_fn(|c| lds_read_elem(&lds_a, row_u2, c, eb))
+                                });
+                                for ni in 0..wn_sub {
+                                    let bf = load_global_16x16(
+                                        b,
+                                        ak,
+                                        n0 + wn_off + ni as u32 * 16,
+                                        ldb,
+                                        eb,
+                                        transpose.1,
+                                    );
+                                    wmma_step(
+                                        ty,
+                                        &af,
+                                        &bf,
+                                        &mut acc_f[sg as usize][mi][ni],
+                                        &mut acc_i[sg as usize][mi][ni],
+                                    );
                                 }
                             }
                         }
-                        cur ^= 1;
                     }
+                    cur ^= 1;
                 }
             }
             // K-tail or edge path: single-buffered 16-wide A+B inside lds_a.
@@ -863,13 +857,10 @@ fn run_workgroup(
                         if m0 + wm_off + mi as u32 * 16 >= m {
                             continue;
                         }
-                        let mut af = [[0u16; 16]; 16];
-                        for r in 0..16 {
+                        let af: [[u16; 16]; 16] = std::array::from_fn(|r| {
                             let row_idx = (wm_off + mi as u32 * 16 + r as u32) as usize * row_u2;
-                            for kk in 0..16 {
-                                af[r][kk] = lds_read_elem(&lds_a, row_idx, kk, eb);
-                            }
-                        }
+                            std::array::from_fn(|kk| lds_read_elem(&lds_a, row_idx, kk, eb))
+                        });
                         for ni in 0..wn_sub {
                             if n0 + wn_off + ni as u32 * 16 >= n {
                                 continue;
@@ -878,8 +869,8 @@ fn run_workgroup(
                             for cc in 0..16 {
                                 let row_idx = b_base_u2
                                     + (wn_off + ni as u32 * 16 + cc as u32) as usize * row_u2;
-                                for kk in 0..16 {
-                                    bf[kk][cc] = lds_read_elem(&lds_a, row_idx, kk, eb);
+                                for (kk, row) in bf.iter_mut().enumerate() {
+                                    row[cc] = lds_read_elem(&lds_a, row_idx, kk, eb);
                                 }
                             }
                             wmma_step(
@@ -999,15 +990,18 @@ fn gen_val(ty: MmaType, idx0: u32, idx1: u32, is_b: bool) -> i32 {
         // Alternating sign along K keeps partial sums tightly bounded (|sum| <= 16) at K=4096.
         let k_idx = if is_b { idx0 } else { idx1 };
         let other = if is_b { idx1 } else { idx0 };
-        let mag = if (other + k_idx) % 3 == 0 { 0 } else { 1 };
+        let mag = if (other + k_idx).is_multiple_of(3) {
+            0
+        } else {
+            1
+        };
         if (k_idx & 1) == 0 {
             mag
         } else {
             -mag
         }
     } else {
-        let v = ((idx0.wrapping_mul(5) + idx1.wrapping_mul(7) + u32::from(is_b)) % 5) as i32 - 2;
-        v
+        ((idx0.wrapping_mul(5) + idx1.wrapping_mul(7) + u32::from(is_b)) % 5) as i32 - 2
     }
 }
 
@@ -1037,13 +1031,13 @@ fn build_ab_buffers(
         let mut tmpl = vec![0u8; tmpl_rows * row_bytes];
         for r in 0..tmpl_rows {
             let mut c_tmpl = [0u16; 30];
-            for c_mod in 0..period.min(cols as usize) {
+            for (c_mod, slot) in c_tmpl.iter_mut().take(cols as usize).enumerate() {
                 let (i0, i1) = if tr {
                     (c_mod as u32, r as u32)
                 } else {
                     (r as u32, c_mod as u32)
                 };
-                c_tmpl[c_mod] = encode_elem(elem_ty, gen_val(ty, i0, i1, is_b));
+                *slot = encode_elem(elem_ty, gen_val(ty, i0, i1, is_b));
             }
             let base = r * row_bytes;
             for c in 0..(cols as usize) {
