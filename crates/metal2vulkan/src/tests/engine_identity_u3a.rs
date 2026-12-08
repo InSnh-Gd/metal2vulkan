@@ -119,8 +119,8 @@ fn dynamic_i64_offsets_past_2_gib_and_4_gib_execute_exact_64bit_bda() {
             push,
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
         };
-        let got = run(&module, &Config::default(), res)
-            .unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
+        let got =
+            run(&module, &Config::default(), res).unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
         let written = u32::from_le_bytes(got.buffers[2][0..4].try_into().unwrap());
         assert_eq!(written, MAGIC ^ 0x5A5A_5A5A, "{stem}: 6 GiB -> 3 GiB copy");
     }
@@ -179,8 +179,8 @@ fn constant_offsets_past_2_gib_and_4_gib_execute_exact_64bit_bda() {
             push,
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
         };
-        let got = run(&module, &Config::default(), res)
-            .unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
+        let got =
+            run(&module, &Config::default(), res).unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
         let written = u32::from_le_bytes(got.buffers[1][0..4].try_into().unwrap());
         assert_eq!(written, 49, "{stem}: constant 3 GiB -> 6 GiB");
     }
@@ -216,9 +216,8 @@ fn psb_slots_widens_u32_indexed_buffer_past_4_gib() {
         .iter()
         .filter(|(s, _)| s == "lavapipe" || s == "amd-780m-radv")
     {
-        let (a, plan, module) =
-            crate::pipeline::testing::compile_kept_with(&bc, name, p, &inputs)
-                .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let (a, plan, module) = crate::pipeline::testing::compile_kept_with(&bc, name, p, &inputs)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
         link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
         let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
         for f in &plan.push.fields {
@@ -259,8 +258,8 @@ fn psb_slots_widens_u32_indexed_buffer_past_4_gib() {
             push,
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
         };
-        let got = run(&module, &Config::default(), res)
-            .unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
+        let got =
+            run(&module, &Config::default(), res).unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
         let written = u32::from_le_bytes(got.buffers[2][0..4].try_into().unwrap());
         assert_eq!(written, 0x1357_9BDF, "{stem}: psb_slots u32 index at 5 GiB");
     }
@@ -288,7 +287,10 @@ fn object_and_mesh_stages_compile_under_identity_domains_and_pass_spirv_val() {
         }
         checked += 1;
     }
-    assert!(checked > 0, "expected at least one mesh-capable identity profile");
+    assert!(
+        checked > 0,
+        "expected at least one mesh-capable identity profile"
+    );
 }
 
 #[test]
@@ -305,8 +307,7 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
         for (stem, p) in &profiles {
             let art = compile_identity(&bc, "unk_read_depth_cube", p, &inputs)
                 .unwrap_or_else(|e| panic!("{stem} cube-as-array: {e}"));
-            link_and_validate(&art, p)
-                .unwrap_or_else(|e| panic!("{stem} cube-as-array L3: {e}"));
+            link_and_validate(&art, p).unwrap_or_else(|e| panic!("{stem} cube-as-array L3: {e}"));
         }
     }
 
@@ -366,10 +367,10 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
             let art = compile_identity(&bc, "a2_sparse_status", p, &inputs)
                 .unwrap_or_else(|e| panic!("{stem} sparse: {e}"));
             assert!(
-                !art.interface.descriptors.iter().any(|d| matches!(
-                    d.slot.kind,
-                    crate::pipeline::sym::ResourceKind::TileMap
-                )),
+                !art.interface
+                    .descriptors
+                    .iter()
+                    .any(|d| matches!(d.slot.kind, crate::pipeline::sym::ResourceKind::TileMap)),
                 "{stem} sparse: expected zero TileMap descriptors under IdentityDomains"
             );
             assert!(
@@ -664,13 +665,23 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let region = region_bytes([0; 3], [1, 1, 1], [1, 1, 1]).expect("packs");
     for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else { continue };
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
         let o = offset as usize;
         match f.field {
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 0, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 0,
+                ..
+            }) => {
                 push[o..o + 8].copy_from_slice(&slot_word(desc_addr).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 1, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 1,
+                ..
+            }) => {
                 push[o..o + 8].copy_from_slice(&slot_word(out_addr).to_le_bytes());
             }
             PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
@@ -679,9 +690,21 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     }
     let res = Resources {
         buffers: vec![
-            Buffer { slot: None, address: Some(desc_addr), bytes: desc },
-            Buffer { slot: None, address: Some(data_addr), bytes: backing },
-            Buffer { slot: None, address: Some(out_addr), bytes: vec![0u8; 32] },
+            Buffer {
+                slot: None,
+                address: Some(desc_addr),
+                bytes: desc,
+            },
+            Buffer {
+                slot: None,
+                address: Some(data_addr),
+                bytes: backing,
+            },
+            Buffer {
+                slot: None,
+                address: Some(out_addr),
+                bytes: vec![0u8; 32],
+            },
         ],
         push,
         spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
@@ -716,19 +739,37 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     let b_out = 0x0003_0000_0000u64;
     let mut push2 = vec![0u8; plan2.push.push_range.map_or(0, |(_, end)| end as usize)];
     for f in &plan2.push.fields {
-        let PushLoc::Push { offset } = f.loc else { continue };
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
         let o = offset as usize;
         match f.field {
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 0, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 0,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(d_nib).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 1, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 1,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(d_16).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 2, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 2,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(d_bf).to_le_bytes());
             }
-            PushField::SlotGuestBase(SlotRef { class: SlotClass::Buffer, index: 3, .. }) => {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 3,
+                ..
+            }) => {
                 push2[o..o + 8].copy_from_slice(&slot_word(b_out).to_le_bytes());
             }
             PushField::DispatchRegion => push2[o..o + 32].copy_from_slice(&region),
@@ -737,15 +778,43 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     }
     let res2 = Resources {
         buffers: vec![
-            Buffer { slot: None, address: Some(d_nib), bytes: make_tensor_desc(b_nib, &[2], &[1], 0) },
-            Buffer { slot: None, address: Some(d_16), bytes: make_tensor_desc(b_16, &[1; 16], &[4; 16], 4) },
-            Buffer { slot: None, address: Some(d_bf), bytes: make_tensor_desc(b_bf, &[2], &[2], 2) },
+            Buffer {
+                slot: None,
+                address: Some(d_nib),
+                bytes: make_tensor_desc(b_nib, &[2], &[1], 0),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_16),
+                bytes: make_tensor_desc(b_16, &[1; 16], &[4; 16], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_bf),
+                bytes: make_tensor_desc(b_bf, &[2], &[2], 2),
+            },
             // Packed nibble byte: low = 0xD (-3 as signed i4), high = 0x5 (5 as u4) -> 0x5D
-            Buffer { slot: None, address: Some(b_nib), bytes: vec![0x5D, 0, 0, 0] },
-            Buffer { slot: None, address: Some(b_16), bytes: 777i32.to_le_bytes().to_vec() },
+            Buffer {
+                slot: None,
+                address: Some(b_nib),
+                bytes: vec![0x5D, 0, 0, 0],
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_16),
+                bytes: 777i32.to_le_bytes().to_vec(),
+            },
             // bf16: [0] = 0, [1] = 6.0f32 (0x40C0)
-            Buffer { slot: None, address: Some(b_bf), bytes: [0u16.to_le_bytes(), 0x40C0u16.to_le_bytes()].concat() },
-            Buffer { slot: None, address: Some(b_out), bytes: vec![0u8; 32] },
+            Buffer {
+                slot: None,
+                address: Some(b_bf),
+                bytes: [0u16.to_le_bytes(), 0x40C0u16.to_le_bytes()].concat(),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_out),
+                bytes: vec![0u8; 32],
+            },
         ],
         push: push2,
         spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
@@ -865,5 +934,608 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
         );
         assert_eq!(fdivs, expect_fdiv, "{fast_flag}: unexpected OpFDiv count");
         assert_eq!(fmuls, expect_fmul, "{fast_flag}: unexpected OpFMul count");
+    }
+}
+
+#[test]
+fn global_air_tensor_int4_2d_stride_and_oob_write_validate_and_execute() {
+    let profiles = identity_profiles();
+    assert!(!profiles.is_empty(), "need at least one identity profile");
+    let (_, p) = &profiles[0];
+
+    const INT4_2D_LL: &str = r#"target triple = "air64_v28-apple-macosx26.7.0"
+
+define void @tensor_int4_2d(ptr addrspace(1) %t, ptr addrspace(1) %out) {
+entry:
+  %c = alloca [2 x i32], align 4
+  %c0 = getelementptr [2 x i32], ptr %c, i64 0, i64 0
+  %c1 = getelementptr [2 x i32], ptr %c, i64 0, i64 1
+
+  ; Query 4-bit logical element strides (dim 0 -> 1, dim 1 -> byte_stride[1]*2 = 4).
+  %s0 = call i32 @air.get_stride_global_tensor.i32(ptr addrspace(1) %t, i16 2, i16 0)
+  %s1 = call i32 @air.get_stride_global_tensor.i32(ptr addrspace(1) %t, i16 2, i16 1)
+
+  ; Read signed i4 at (1, 1) -> high nibble of byte 2 (0xB -> -5).
+  store i32 1, ptr %c0, align 4
+  store i32 1, ptr %c1, align 4
+  %v11 = call i8 @air.read_tensor.i4(ptr addrspace(1) %t, i16 2, ptr %c)
+
+  ; Write signed i4 (-2 = 0xE) at (2, 1) -> low nibble of byte 3.
+  store i32 2, ptr %c0, align 4
+  store i32 1, ptr %c1, align 4
+  call void @air.write_tensor.i4(ptr addrspace(1) %t, i16 2, ptr %c, i8 -2)
+  %v21 = call i8 @air.read_tensor.i4(ptr addrspace(1) %t, i16 2, ptr %c)
+
+  ; Out-of-bounds writes must be silently discarded.
+  store i32 4, ptr %c0, align 4
+  store i32 0, ptr %c1, align 4
+  call void @air.write_tensor.i4(ptr addrspace(1) %t, i16 2, ptr %c, i8 7)
+  store i32 -1, ptr %c0, align 4
+  store i32 0, ptr %c1, align 4
+  call void @air.write_tensor.i4(ptr addrspace(1) %t, i16 2, ptr %c, i8 7)
+
+  %v11_32 = sext i8 %v11 to i32
+  %v21_32 = sext i8 %v21 to i32
+  %o0 = getelementptr i32, ptr addrspace(1) %out, i64 0
+  %o1 = getelementptr i32, ptr addrspace(1) %out, i64 1
+  %o2 = getelementptr i32, ptr addrspace(1) %out, i64 2
+  %o3 = getelementptr i32, ptr addrspace(1) %out, i64 3
+  store i32 %s0, ptr addrspace(1) %o0, align 4
+  store i32 %s1, ptr addrspace(1) %o1, align 4
+  store i32 %v11_32, ptr addrspace(1) %o2, align 4
+  store i32 %v21_32, ptr addrspace(1) %o3, align 4
+  ret void
+}
+
+declare i32 @air.get_stride_global_tensor.i32(ptr addrspace(1), i16, i16)
+declare i8 @air.read_tensor.i4(ptr addrspace(1), i16, ptr)
+declare void @air.write_tensor.i4(ptr addrspace(1), i16, ptr, i8)
+
+!air.kernel = !{!0}
+!0 = !{ptr @tensor_int4_2d, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<int4_t, dextents<int, 2>>"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int"}
+"#;
+
+    let Some(bc) = assemble("tensor_int4_2d_suite", INT4_2D_LL) else {
+        return;
+    };
+    let (art, plan, module) = compile_kept(&bc, "tensor_int4_2d", p).expect("compile int4_2d");
+    link_and_validate(&art, p).expect("validate int4_2d");
+
+    let desc_addr = 0x0001_0000_0000u64;
+    let data_addr = 0x0002_0000_0000u64;
+    let out_addr = 0x0003_0000_0000u64;
+    let region = region_bytes([0; 3], [1, 1, 1], [1, 1, 1]).expect("packs");
+    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+    for f in &plan.push.fields {
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
+        let o = offset as usize;
+        match f.field {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 0,
+                ..
+            }) => {
+                push[o..o + 8].copy_from_slice(&slot_word(desc_addr).to_le_bytes());
+            }
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 1,
+                ..
+            }) => {
+                push[o..o + 8].copy_from_slice(&slot_word(out_addr).to_le_bytes());
+            }
+            PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
+            _ => {}
+        }
+    }
+    // Shape (4, 2): row 0 = bytes [0, 1], row 1 = bytes [2, 3]. Guard byte 4 = 0xAA.
+    // Byte 2 = 0xB3 (low=3, high=0xB=-5); Byte 3 = 0x62 (low=2 -> overwritten with 0xE, high=6 preserved -> 0x6E).
+    let res = Resources {
+        buffers: vec![
+            Buffer {
+                slot: None,
+                address: Some(desc_addr),
+                bytes: make_tensor_desc(data_addr, &[4, 2], &[0, 2], 0),
+            },
+            Buffer {
+                slot: None,
+                address: Some(data_addr),
+                bytes: vec![0x10, 0x32, 0xB3, 0x62, 0xAA, 0, 0, 0],
+            },
+            Buffer {
+                slot: None,
+                address: Some(out_addr),
+                bytes: vec![0u8; 16],
+            },
+        ],
+        push,
+        spec: BTreeMap::from(crate::pipeline::threadgroup_constants([1, 1, 1])),
+    };
+    let out = run(&module, &Config::default(), res).expect("run int4_2d");
+    let ob = &out.buffers[2];
+    assert_eq!(i32::from_le_bytes(ob[0..4].try_into().unwrap()), 1);
+    assert_eq!(i32::from_le_bytes(ob[4..8].try_into().unwrap()), 4);
+    assert_eq!(i32::from_le_bytes(ob[8..12].try_into().unwrap()), -5);
+    assert_eq!(i32::from_le_bytes(ob[12..16].try_into().unwrap()), -2);
+    assert_eq!(
+        out.buffers[1][3], 0x6E,
+        "low nibble written, high nibble preserved"
+    );
+    assert_eq!(
+        out.buffers[1][4], 0xAA,
+        "OOB write must not corrupt guard byte"
+    );
+}
+
+#[test]
+fn metal4_convolution2d_direct_dynamic_and_cooperative_validate_and_execute() {
+    let profiles = identity_profiles();
+    assert!(!profiles.is_empty(), "need at least one identity profile");
+    let (_, p) = &profiles[0];
+
+    const CONV2D_LL: &str = r#"target triple = "air64_v28-apple-macosx26.7.0"
+
+%"struct.mpp::tensor_ops::convolution2d_descriptor" = type <{ <4 x i32>, <4 x i32>, <2 x i32>, i32, i32, <2 x i32>, <2 x i32>, i32, i8, [3 x i8], i32, [4 x i8] }>
+%"struct.metal::tensor" = type { ptr addrspace(1) }
+%"struct.metal::tensor.off" = type { [4 x i32], ptr addrspace(1) }
+
+; Static 2x2 output, 3x3 input, C=2, O=2, KW=2, KH=2, stride=(1,1), dil=(1,1), mode=multiply (0).
+@desc_direct = internal unnamed_addr constant { <4 x i32>, <4 x i32>, <2 x i32>, i32, i32, <2 x i32>, <2 x i32>, i32, i8, i32 } {
+  <4 x i32> <i32 2, i32 2, i32 2, i32 1>,
+  <4 x i32> <i32 2, i32 3, i32 3, i32 1>,
+  <2 x i32> <i32 2, i32 2>,
+  i32 0, i32 0,
+  <2 x i32> <i32 1, i32 1>,
+  <2 x i32> <i32 1, i32 1>,
+  i32 1, i8 0, i32 0
+}
+
+; Dynamic extents + multiply_accumulate (1) + stride=(2,1), dil=(1,1).
+@desc_dynamic = internal unnamed_addr constant { <4 x i32>, <4 x i32>, <2 x i32>, i32, i32, <2 x i32>, <2 x i32>, i32, i8, i32 } {
+  <4 x i32> <i32 2, i32 -1, i32 -1, i32 1>,
+  <4 x i32> <i32 -1, i32 -1, i32 -1, i32 1>,
+  <2 x i32> <i32 2, i32 2>,
+  i32 0, i32 0,
+  <2 x i32> <i32 2, i32 1>,
+  <2 x i32> <i32 1, i32 1>,
+  i32 1, i8 0, i32 1
+}
+
+; Unsupported groups=2 descriptor (must fail closed).
+@desc_bad_groups = internal unnamed_addr constant { <4 x i32>, <4 x i32>, <2 x i32>, i32, i32, <2 x i32>, <2 x i32>, i32, i8, i32 } {
+  <4 x i32> <i32 2, i32 2, i32 2, i32 1>,
+  <4 x i32> <i32 2, i32 3, i32 3, i32 1>,
+  <2 x i32> <i32 2, i32 2>,
+  i32 0, i32 0,
+  <2 x i32> <i32 1, i32 1>,
+  <2 x i32> <i32 1, i32 1>,
+  i32 2, i8 0, i32 0
+}
+
+; 1) Direct f32 conv2d with tensor_offset slice wrapper (desc_type=1) on dst.
+define void @conv2d_direct_f32(ptr addrspace(1) %src.0, ptr addrspace(1) %w.0, ptr addrspace(1) %dst.0) {
+entry:
+  %off = alloca <2 x i32>, align 8
+  %desc = alloca %"struct.mpp::tensor_ops::convolution2d_descriptor", align 16
+  %s = alloca %"struct.metal::tensor", align 8
+  %w = alloca %"struct.metal::tensor", align 8
+  %d = alloca %"struct.metal::tensor.off", align 8
+  store ptr addrspace(1) %src.0, ptr %s, align 8
+  store ptr addrspace(1) %w.0, ptr %w, align 8
+  %d_o0 = getelementptr inbounds %"struct.metal::tensor.off", ptr %d, i64 0, i32 0, i64 0
+  %d_o1 = getelementptr inbounds %"struct.metal::tensor.off", ptr %d, i64 0, i32 0, i64 1
+  %d_o2 = getelementptr inbounds %"struct.metal::tensor.off", ptr %d, i64 0, i32 0, i64 2
+  %d_o3 = getelementptr inbounds %"struct.metal::tensor.off", ptr %d, i64 0, i32 0, i64 3
+  %d_p = getelementptr inbounds %"struct.metal::tensor.off", ptr %d, i64 0, i32 1
+  store i32 0, ptr %d_o0, align 8
+  store i32 0, ptr %d_o1, align 4
+  store i32 0, ptr %d_o2, align 8
+  store i32 0, ptr %d_o3, align 4
+  store ptr addrspace(1) %dst.0, ptr %d_p, align 8
+  store <2 x i32> zeroinitializer, ptr %off, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %desc, ptr align 16 @desc_direct, i64 80, i1 false)
+  call void @__tensorops_impl_convolution2d_op_run_dv_f32_dv_f32_dv_f32(ptr align 16 %desc, ptr %s, i32 0, ptr %w, i32 0, ptr %d, i32 1, i32 4, ptr align 8 %off)
+  ret void
+}
+
+; 2) Dynamic-extent bf16 + i8->i32 direct conv2d compile & spirv-val check.
+define void @conv2d_dynamic_bf16_and_i8(ptr addrspace(1) %src_bf, ptr addrspace(1) %w_bf, ptr addrspace(1) %dst_f32, ptr addrspace(1) %src_i8, ptr addrspace(1) %w_i8, ptr addrspace(1) %dst_i32) {
+entry:
+  %off = alloca <2 x i32>, align 8
+  %desc = alloca %"struct.mpp::tensor_ops::convolution2d_descriptor", align 16
+  %sb = alloca %"struct.metal::tensor", align 8
+  %wb = alloca %"struct.metal::tensor", align 8
+  %db = alloca %"struct.metal::tensor", align 8
+  %si = alloca %"struct.metal::tensor", align 8
+  %wi = alloca %"struct.metal::tensor", align 8
+  %di = alloca %"struct.metal::tensor", align 8
+  store ptr addrspace(1) %src_bf, ptr %sb, align 8
+  store ptr addrspace(1) %w_bf, ptr %wb, align 8
+  store ptr addrspace(1) %dst_f32, ptr %db, align 8
+  store ptr addrspace(1) %src_i8, ptr %si, align 8
+  store ptr addrspace(1) %w_i8, ptr %wi, align 8
+  store ptr addrspace(1) %dst_i32, ptr %di, align 8
+  store <2 x i32> <i32 -1, i32 0>, ptr %off, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %desc, ptr align 16 @desc_dynamic, i64 80, i1 false)
+  %sg = tail call i32 @air.get_simdgroup_size.i32()
+  call void @__tensorops_impl_convolution2d_op_run_dv_bf_dv_bf_dv_f32(ptr align 16 %desc, ptr %sb, i32 0, ptr %wb, i32 0, ptr %db, i32 0, i32 %sg, ptr align 8 %off)
+  call void @__tensorops_impl_convolution2d_op_run_dv_i8_dv_i8_dv_i32(ptr align 16 %desc, ptr %si, i32 0, ptr %wi, i32 0, ptr %di, i32 0, i32 %sg, ptr align 8 %off)
+  ret void
+}
+
+; 3) Cooperative destination conv2d with bias add + ReLU epilogue + store.
+define void @conv2d_coop_bias_relu(ptr addrspace(1) %src.0, ptr addrspace(1) %w.0, ptr addrspace(1) %dst.0, ptr addrspace(1) %bias) {
+entry:
+  %coords = alloca [4 x i32], align 4
+  %off = alloca <2 x i32>, align 8
+  %desc = alloca %"struct.mpp::tensor_ops::convolution2d_descriptor", align 16
+  %s = alloca %"struct.metal::tensor", align 8
+  %w = alloca %"struct.metal::tensor", align 8
+  %d = alloca %"struct.metal::tensor", align 8
+  %sz = call i64 @__tensorops_impl_conv2d_cooperative_destination_data_size(ptr align 16 @desc_direct, i32 268435488, i32 268435488, i32 268435488, i32 4)
+  %cT = alloca i8, i64 %sz, align 4
+  store ptr addrspace(1) %src.0, ptr %s, align 8
+  store ptr addrspace(1) %w.0, ptr %w, align 8
+  store ptr addrspace(1) %dst.0, ptr %d, align 8
+  store <2 x i32> zeroinitializer, ptr %off, align 8
+  call void @__tensorops_impl_conv2d_cooperative_destination_tensor_init(ptr %cT, ptr align 16 @desc_direct, i32 268435488, i32 268435488, i32 268435488, i32 4)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %desc, ptr align 16 @desc_direct, i64 80, i1 false)
+  %raw = call ptr @__tensorops_impl_conv2d_cooperative_destination_tensor_elements(ptr %cT, i16 -1, i32 268435488, i32 4)
+  call void @__tensorops_impl_convolution2d_op_run_cooperative_dv_f32_dv_f32_f32(ptr align 16 %desc, ptr %s, i32 0, ptr %w, i32 0, ptr %raw, i32 4, ptr align 8 %off)
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %cap16 = call zeroext i16 @__tensorops_impl_conv2d_cooperative_destination_tensor_num_elements(ptr align 16 @desc_direct, ptr %cT, i32 268435488, i32 268435488, i32 268435488, i32 4)
+  %cap = zext i16 %cap16 to i32
+  %cond = icmp ult i32 %i, %cap
+  br i1 %cond, label %body, label %done
+
+body:
+  %i16 = trunc i32 %i to i16
+  %ok = call zeroext i1 @__tensorops_impl_conv2d_cooperative_destination_tensor_is_valid_element(ptr align 16 @desc_direct, ptr %cT, i16 %i16, i32 268435488, i32 268435488, i32 268435488, i32 268435488, i32 4)
+  br i1 %ok, label %valid, label %latch
+
+valid:
+  call void @__tensorops_impl_conv2d_cooperative_destination_tensor_get_coordinate(ptr align 16 @desc_direct, ptr %cT, i16 %i16, i32 268435488, ptr %coords, i32 536870944, i32 268435488, i32 268435488, i32 268435488, i32 4)
+  %oc = load i32, ptr %coords, align 4
+  %ep = call ptr @__tensorops_impl_conv2d_cooperative_destination_tensor_elements(ptr %cT, i16 %i16, i32 268435488, i32 4)
+  %val = load float, ptr %ep, align 4
+  %oc64 = sext i32 %oc to i64
+  %bp = getelementptr inbounds float, ptr addrspace(1) %bias, i64 %oc64
+  %bv = load float, ptr addrspace(1) %bp, align 4
+  %sum = fadd float %val, %bv
+  %relu = call float @air.fast_fmax.f32(float %sum, float 0.0)
+  store float %relu, ptr %ep, align 4
+  br label %latch
+
+latch:
+  %next = add nuw nsw i32 %i, 1
+  br label %loop
+
+done:
+  call void @__tensorops_impl_convolution2d_op_cooperative_destination_tensor_store_dv_f32(ptr align 16 @desc_direct, ptr %cT, ptr %d, i32 0, i32 268435488, i32 268435488, i32 268435488, i32 4)
+  call void @__tensorops_impl_conv2d_cooperative_destination_tensor_destory(ptr %cT, ptr align 16 @desc_direct, i32 4)
+  ret void
+}
+
+; 4) Fail-closed negative case: groups=2 must be refused.
+define void @conv2d_bad_groups(ptr addrspace(1) %src.0, ptr addrspace(1) %w.0, ptr addrspace(1) %dst.0) {
+entry:
+  %off = alloca <2 x i32>, align 8
+  %s = alloca %"struct.metal::tensor", align 8
+  %w = alloca %"struct.metal::tensor", align 8
+  %d = alloca %"struct.metal::tensor", align 8
+  store ptr addrspace(1) %src.0, ptr %s, align 8
+  store ptr addrspace(1) %w.0, ptr %w, align 8
+  store ptr addrspace(1) %dst.0, ptr %d, align 8
+  store <2 x i32> zeroinitializer, ptr %off, align 8
+  call void @__tensorops_impl_convolution2d_op_run_dv_f32_dv_f32_dv_f32(ptr align 16 @desc_bad_groups, ptr %s, i32 0, ptr %w, i32 0, ptr %d, i32 0, i32 4, ptr align 8 %off)
+  ret void
+}
+
+declare i32 @air.get_simdgroup_size.i32()
+declare float @air.fast_fmax.f32(float, float)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @__tensorops_impl_convolution2d_op_run_dv_f32_dv_f32_dv_f32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr) section "air.externally_defined"
+declare void @__tensorops_impl_convolution2d_op_run_dv_bf_dv_bf_dv_f32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr) section "air.externally_defined"
+declare void @__tensorops_impl_convolution2d_op_run_dv_i8_dv_i8_dv_i32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr) section "air.externally_defined"
+declare i64 @__tensorops_impl_conv2d_cooperative_destination_data_size(ptr, i32, i32, i32, i32) section "air.externally_defined"
+declare void @__tensorops_impl_conv2d_cooperative_destination_tensor_init(ptr, ptr, i32, i32, i32, i32) section "air.externally_defined"
+declare ptr @__tensorops_impl_conv2d_cooperative_destination_tensor_elements(ptr, i16, i32, i32) section "air.externally_defined"
+declare void @__tensorops_impl_convolution2d_op_run_cooperative_dv_f32_dv_f32_f32(ptr, ptr, i32, ptr, i32, ptr, i32, ptr) section "air.externally_defined"
+declare zeroext i16 @__tensorops_impl_conv2d_cooperative_destination_tensor_num_elements(ptr, ptr, i32, i32, i32, i32) section "air.externally_defined"
+declare zeroext i1 @__tensorops_impl_conv2d_cooperative_destination_tensor_is_valid_element(ptr, ptr, i16, i32, i32, i32, i32, i32) section "air.externally_defined"
+declare void @__tensorops_impl_conv2d_cooperative_destination_tensor_get_coordinate(ptr, ptr, i16, i32, ptr, i32, i32, i32, i32, i32) section "air.externally_defined"
+declare void @__tensorops_impl_convolution2d_op_cooperative_destination_tensor_store_dv_f32(ptr, ptr, ptr, i32, i32, i32, i32, i32) section "air.externally_defined"
+declare void @__tensorops_impl_conv2d_cooperative_destination_tensor_destory(ptr, ptr, i32) section "air.externally_defined"
+
+!air.kernel = !{!0, !10, !20, !30}
+!0 = !{ptr @conv2d_direct_f32, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>"}
+!4 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>"}
+!5 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>"}
+!10 = !{ptr @conv2d_dynamic_bf16_and_i8, !1, !11}
+!11 = !{!12, !13, !14, !15, !16, !17}
+!12 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<bfloat, dextents<int, 4>>"}
+!13 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<bfloat, dextents<int, 4>>"}
+!14 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>"}
+!15 = !{i32 3, !"air.tensor", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<char, dextents<int, 4>>"}
+!16 = !{i32 4, !"air.tensor", !"air.location_index", i32 4, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<char, dextents<int, 4>>"}
+!17 = !{i32 5, !"air.tensor", !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<int, dextents<int, 4>>"}
+!20 = !{ptr @conv2d_coop_bias_relu, !1, !21}
+!21 = !{!3, !4, !5, !22}
+!22 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float"}
+!30 = !{ptr @conv2d_bad_groups, !1, !2}
+"#;
+
+    let Some(bc) = assemble("metal4_conv2d_suite", CONV2D_LL) else {
+        return;
+    };
+
+    // Fail-closed check: groups == 2 must be refused.
+    assert!(
+        compile_identity(&bc, "conv2d_bad_groups", p, &LoweringInputs::new()).is_err(),
+        "convolution2d with groups=2 must fail closed"
+    );
+
+    // Dynamic bf16 + i8->i32 direct conv2d must compile and pass spirv-val.
+    let (art_dyn, _, _) =
+        compile_kept(&bc, "conv2d_dynamic_bf16_and_i8", p).expect("compile conv2d_dynamic");
+    link_and_validate(&art_dyn, p).expect("validate conv2d_dynamic");
+
+    // Prepare exact NHWC activation [C=2, W=3, H=3, N=1] and HWIO weights [O=2, C=2, KW=2, KH=2].
+    let mut act_f32 = vec![0.0f32; 2 * 3 * 3];
+    for h in 0..3usize {
+        for w in 0..3usize {
+            for c in 0..2usize {
+                act_f32[c + 2 * (w + 3 * h)] = (1 + c + 2 * w + 6 * h) as f32;
+            }
+        }
+    }
+    let mut w_f32 = vec![0.0f32; 2 * 2 * 2 * 2];
+    for kh in 0..2usize {
+        for kw in 0..2usize {
+            for c in 0..2usize {
+                for o in 0..2usize {
+                    let sign = if (o + c + kw + kh) % 2 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    w_f32[o + 2 * (c + 2 * (kw + 2 * kh))] = sign * ((1 + o + c + kw + kh) as f32);
+                }
+            }
+        }
+    }
+    // Reference NHWO [O=2, W_out=2, H_out=2, N=1].
+    let mut expected = [0.0f32; 2 * 2 * 2];
+    for oh in 0..2usize {
+        for ow in 0..2usize {
+            for o in 0..2usize {
+                let mut acc = 0.0f32;
+                for kh in 0..2usize {
+                    for kw in 0..2usize {
+                        for c in 0..2usize {
+                            let a = act_f32[c + 2 * ((ow + kw) + 3 * (oh + kh))];
+                            let w = w_f32[o + 2 * (c + 2 * (kw + 2 * kh))];
+                            acc += a * w;
+                        }
+                    }
+                }
+                expected[o + 2 * (ow + 2 * oh)] = acc;
+            }
+        }
+    }
+    let to_bytes = |v: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+
+    let d_src = 0x0001_0000_0000u64;
+    let d_w = 0x0001_0000_1000u64;
+    let d_dst = 0x0001_0000_2000u64;
+    let b_src = 0x0002_0000_0000u64;
+    let b_w = 0x0002_0000_1000u64;
+    let b_dst = 0x0002_0000_2000u64;
+    let b_bias = 0x0002_0000_3000u64;
+    let region = region_bytes([0; 3], [4, 1, 1], [4, 1, 1]).expect("packs");
+
+    // 1) Execute direct conv2d_direct_f32 across 4 threads and check exact output.
+    let (art_dir, plan_dir, mod_dir) =
+        compile_kept(&bc, "conv2d_direct_f32", p).expect("compile conv2d_direct_f32");
+    link_and_validate(&art_dir, p).expect("validate conv2d_direct_f32");
+    let mut push_dir = vec![0u8; plan_dir.push.push_range.map_or(0, |(_, end)| end as usize)];
+    for f in &plan_dir.push.fields {
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
+        let o = offset as usize;
+        match f.field {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 0,
+                ..
+            }) => {
+                push_dir[o..o + 8].copy_from_slice(&slot_word(d_src).to_le_bytes());
+            }
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 1,
+                ..
+            }) => {
+                push_dir[o..o + 8].copy_from_slice(&slot_word(d_w).to_le_bytes());
+            }
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 2,
+                ..
+            }) => {
+                push_dir[o..o + 8].copy_from_slice(&slot_word(d_dst).to_le_bytes());
+            }
+            PushField::DispatchRegion => push_dir[o..o + 32].copy_from_slice(&region),
+            _ => {}
+        }
+    }
+    let res_dir = Resources {
+        buffers: vec![
+            Buffer {
+                slot: None,
+                address: Some(d_src),
+                bytes: make_tensor_desc(b_src, &[2, 3, 3, 1], &[4, 8, 24, 72], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_w),
+                bytes: make_tensor_desc(b_w, &[2, 2, 2, 2], &[4, 8, 16, 32], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_dst),
+                bytes: make_tensor_desc(b_dst, &[2, 2, 2, 1], &[4, 8, 16, 32], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_src),
+                bytes: to_bytes(&act_f32),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_w),
+                bytes: to_bytes(&w_f32),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_dst),
+                bytes: vec![0u8; 32],
+            },
+        ],
+        push: push_dir,
+        spec: BTreeMap::from(crate::pipeline::threadgroup_constants([4, 1, 1])),
+    };
+    let cfg = Config::default();
+    let out_dir = run(&mod_dir, &cfg, res_dir).expect("run conv2d_direct_f32");
+    for (i, &want) in expected.iter().enumerate() {
+        let got = f32::from_le_bytes(out_dir.buffers[5][i * 4..i * 4 + 4].try_into().unwrap());
+        assert!(
+            (got - want).abs() < 1e-4,
+            "conv2d_direct_f32[{i}]: got={got}, want={want}"
+        );
+    }
+
+    // 2) Execute cooperative destination conv2d_coop_bias_relu across 4 threads and check bias+ReLU.
+    let (art_coop, plan_coop, mod_coop) =
+        compile_kept(&bc, "conv2d_coop_bias_relu", p).expect("compile conv2d_coop_bias_relu");
+    link_and_validate(&art_coop, p).expect("validate conv2d_coop_bias_relu");
+    let mut push_coop = vec![0u8; plan_coop.push.push_range.map_or(0, |(_, end)| end as usize)];
+    for f in &plan_coop.push.fields {
+        let PushLoc::Push { offset } = f.loc else {
+            continue;
+        };
+        let o = offset as usize;
+        match f.field {
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 0,
+                ..
+            }) => {
+                push_coop[o..o + 8].copy_from_slice(&slot_word(d_src).to_le_bytes());
+            }
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 1,
+                ..
+            }) => {
+                push_coop[o..o + 8].copy_from_slice(&slot_word(d_w).to_le_bytes());
+            }
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 2,
+                ..
+            }) => {
+                push_coop[o..o + 8].copy_from_slice(&slot_word(d_dst).to_le_bytes());
+            }
+            PushField::SlotGuestBase(SlotRef {
+                class: SlotClass::Buffer,
+                index: 3,
+                ..
+            }) => {
+                push_coop[o..o + 8].copy_from_slice(&slot_word(b_bias).to_le_bytes());
+            }
+            PushField::SlotBounds(SlotRef {
+                class: SlotClass::Buffer,
+                index: 3,
+                ..
+            }) => {
+                push_coop[o..o + 8].copy_from_slice(&super::engine_word_phases::bounds_word(8, 0));
+            }
+            PushField::ZeroAddress => {
+                push_coop[o..o + 8].copy_from_slice(&0x0003_0000_0000u64.to_le_bytes());
+            }
+            PushField::DispatchRegion => push_coop[o..o + 32].copy_from_slice(&region),
+            _ => {}
+        }
+    }
+    let bias = [10.0f32, -1000.0f32];
+    let res_coop = Resources {
+        buffers: vec![
+            Buffer {
+                slot: None,
+                address: Some(d_src),
+                bytes: make_tensor_desc(b_src, &[2, 3, 3, 1], &[4, 8, 24, 72], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_w),
+                bytes: make_tensor_desc(b_w, &[2, 2, 2, 2], &[4, 8, 16, 32], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(d_dst),
+                bytes: make_tensor_desc(b_dst, &[2, 2, 2, 1], &[4, 8, 16, 32], 4),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_src),
+                bytes: to_bytes(&act_f32),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_w),
+                bytes: to_bytes(&w_f32),
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_dst),
+                bytes: vec![0u8; 32],
+            },
+            Buffer {
+                slot: None,
+                address: Some(b_bias),
+                bytes: to_bytes(&bias),
+            },
+        ],
+        push: push_coop,
+        spec: BTreeMap::from(crate::pipeline::threadgroup_constants([4, 1, 1])),
+    };
+    let out_coop = run(&mod_coop, &cfg, res_coop).expect("run conv2d_coop_bias_relu");
+    for (i, &base_val) in expected.iter().enumerate() {
+        let want = (base_val + bias[i % 2]).max(0.0);
+        let got = f32::from_le_bytes(out_coop.buffers[5][i * 4..i * 4 + 4].try_into().unwrap());
+        assert!(
+            (got - want).abs() < 1e-4,
+            "conv2d_coop_bias_relu[{i}]: got={got}, want={want}"
+        );
     }
 }
