@@ -1922,6 +1922,7 @@ fn identity_refusal(plan: &Plan) -> Option<String> {
                 | PushField::BicubicTexels(_)
                 | PushField::ConstexprSampler(_)
                 | PushField::StageInRegion
+                | PushField::StageInStride(_)
                 | PushField::VertexBufferStride(_)
                 | PushField::AlphaTestReference
                 | PushField::FetchedColor { .. }
