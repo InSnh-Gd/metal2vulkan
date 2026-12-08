@@ -10,10 +10,10 @@ pub mod types;
 pub use constant::{ConstBits, ConstDef, ConstKind, Constant, Consts, SpecOp};
 pub use edit::{InstAt, Promotion};
 pub use inst::{
-    AtomicOp, BinOp, Contraction, ConvOp, DerivOp, GlslOp, GroupArith, GroupInst, GroupOperation,
-    ImageOperandKind, ImageOperands, ImageQuery, MemoryOrder, ModelNeed, QuadDirection,
-    RayQueryAtLevelValue, RayQueryInst, RayQueryValue, SampleForm, Scope, ScopeId, Semantics, SemanticsId, ShuffleOp,
-    TexelMemory, UnOp,
+    AtomicOp, BinOp, Contraction, ConvOp, CoopMatrixInst, CoopMatrixLayout, DerivOp, GlslOp,
+    GroupArith, GroupInst, GroupOperation, ImageOperandKind, ImageOperands, ImageQuery,
+    MemoryOrder, ModelNeed, QuadDirection, RayQueryAtLevelValue, RayQueryInst, RayQueryValue,
+    SampleForm, Scope, ScopeId, Semantics, SemanticsId, ShuffleOp, TexelMemory, UnOp,
 };
 pub use module::{
     Block, Decl, EntryPoint, ExecMode, ExecModel, Function, GlobalKind, GlobalVar, Inst, InstNode,
@@ -21,6 +21,6 @@ pub use module::{
     Terminator, TypedModule, Unrolling, ValueDef, ValueOrigin,
 };
 pub use types::{
-    natural_layout, Dim, ImageType, ImageUsage, IoDir, LayoutRule, MemberLayout, Shape,
-    StorageClass, StructLayout, Type, TypeFacts, Types,
+    natural_layout, CoopMatrixType, CoopMatrixUse, Dim, ImageType, ImageUsage, IoDir, LayoutRule,
+    MemberLayout, Shape, StorageClass, StructLayout, Type, TypeFacts, Types,
 };

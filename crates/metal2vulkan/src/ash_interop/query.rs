@@ -155,6 +155,39 @@ unsafe impl avk::TaggedStructure for ShaderFloat8Features {
 // SAFETY: the registry lists `VkPhysicalDeviceFeatures2` in the structure's `structextends`.
 unsafe impl avk::ExtendsPhysicalDeviceFeatures2 for ShaderFloat8Features {}
 
+/// `VkPhysicalDeviceShaderBfloat16FeaturesKHR`, which `ash 0.38` predates, laid out as the
+/// registry defines it (`vk.xml`: `sType`, `pNext`, `VkBool32 shaderBFloat16Type`,
+/// `shaderBFloat16DotProduct`, `shaderBFloat16CooperativeMatrix`; structure type `1000141000`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderBfloat16Features {
+    s_type: avk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    shader_bfloat16_type: avk::Bool32,
+    shader_bfloat16_dot_product: avk::Bool32,
+    shader_bfloat16_cooperative_matrix: avk::Bool32,
+}
+
+impl Default for ShaderBfloat16Features {
+    fn default() -> Self {
+        ShaderBfloat16Features {
+            s_type: <Self as avk::TaggedStructure>::STRUCTURE_TYPE,
+            p_next: std::ptr::null_mut(),
+            shader_bfloat16_type: avk::FALSE,
+            shader_bfloat16_dot_product: avk::FALSE,
+            shader_bfloat16_cooperative_matrix: avk::FALSE,
+        }
+    }
+}
+
+// SAFETY: layout matches `VkPhysicalDeviceShaderBfloat16FeaturesKHR` from vk.xml.
+unsafe impl avk::TaggedStructure for ShaderBfloat16Features {
+    const STRUCTURE_TYPE: avk::StructureType = avk::StructureType::from_raw(1_000_141_000);
+}
+
+// SAFETY: `VkPhysicalDeviceShaderBfloat16FeaturesKHR` extends `VkPhysicalDeviceFeatures2`.
+unsafe impl avk::ExtendsPhysicalDeviceFeatures2 for ShaderBfloat16Features {}
+
 /// `VkPhysicalDeviceMaintenance10PropertiesKHR`, which `ash 0.38` predates, laid out as the
 /// registry defines it (`vk.xml`: `sType`, `pNext`, `VkBool32 rgba4OpaqueBlackSwizzled`,
 /// `resolveSrgbFormatAppliesTransferFunction`, `resolveSrgbFormatSupportsTransferFunctionControl`;
@@ -350,6 +383,8 @@ struct FeatureChain {
     maintenance8: Maintenance8Features,
     shader_fma: ShaderFmaFeatures,
     shader_float8: ShaderFloat8Features,
+    cooperative_matrix: avk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>,
+    shader_bfloat16: ShaderBfloat16Features,
     border_color_swizzle: avk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
     depth_bias_control: avk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     depth_clip_enable: avk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
@@ -405,6 +440,8 @@ const EXT_FEEDBACK_LOOP: &[&str] = &["VK_EXT_attachment_feedback_loop_layout"];
 const EXT_MAINTENANCE8: &[&str] = &["VK_KHR_maintenance8"];
 const EXT_SHADER_FMA: &[&str] = &["VK_KHR_shader_fma"];
 const EXT_SHADER_FLOAT8: &[&str] = &["VK_EXT_shader_float8"];
+const EXT_COOPERATIVE_MATRIX: &[&str] = &["VK_KHR_cooperative_matrix"];
+const EXT_SHADER_BFLOAT16: &[&str] = &["VK_KHR_shader_bfloat16"];
 const EXT_BORDER_COLOR_SWIZZLE: &[&str] = &["VK_EXT_border_color_swizzle"];
 const EXT_DEPTH_BIAS_CONTROL: &[&str] = &["VK_EXT_depth_bias_control"];
 const EXT_DEPTH_CLIP_ENABLE: &[&str] = &["VK_EXT_depth_clip_enable"];
@@ -454,6 +491,8 @@ pub(crate) struct Chained {
     maintenance8: bool,
     shader_fma: bool,
     shader_float8: bool,
+    cooperative_matrix: bool,
+    shader_bfloat16: bool,
     border_color_swizzle: bool,
     depth_bias_control: bool,
     depth_clip_enable: bool,
@@ -507,6 +546,8 @@ impl Chained {
             maintenance8: x.ext(EXT_MAINTENANCE8),
             shader_fma: x.ext(EXT_SHADER_FMA),
             shader_float8: x.ext(EXT_SHADER_FLOAT8),
+            cooperative_matrix: x.ext(EXT_COOPERATIVE_MATRIX),
+            shader_bfloat16: x.ext(EXT_SHADER_BFLOAT16),
             border_color_swizzle: x.ext(EXT_BORDER_COLOR_SWIZZLE),
             depth_bias_control: x.ext(EXT_DEPTH_BIAS_CONTROL),
             depth_clip_enable: x.ext(EXT_DEPTH_CLIP_ENABLE),
@@ -580,6 +621,8 @@ impl FeatureChain {
                 maintenance8,
                 shader_fma,
                 shader_float8,
+                cooperative_matrix,
+                shader_bfloat16,
                 border_color_swizzle,
                 depth_bias_control,
                 depth_clip_enable,
@@ -838,6 +881,9 @@ feature_sources! { c, x;
     ShaderFmaFloat16 => on(c.shader_fma.shader_fma_float16);
     ShaderFmaFloat32 => on(c.shader_fma.shader_fma_float32);
     ShaderFloat8 => on(c.shader_float8.shader_float8);
+    CooperativeMatrix => on(c.cooperative_matrix.cooperative_matrix);
+    ShaderBFloat16Type => on(c.shader_bfloat16.shader_bfloat16_type);
+    ShaderBFloat16CooperativeMatrix => on(c.shader_bfloat16.shader_bfloat16_cooperative_matrix);
     Maintenance5 => on(c.maintenance5.maintenance5);
     PipelineRobustness => on(c.pipeline_robustness.pipeline_robustness);
     MultiLevelAccelerationStructureAmdx => false;

@@ -1698,6 +1698,12 @@ pub(super) const FEATURE_MEMBERS: &[(&str, VkFeature)] = {
             "multiLevelAccelerationStructure",
             F::MultiLevelAccelerationStructureAmdx,
         ),
+        ("cooperativeMatrix", F::CooperativeMatrix),
+        ("shaderBFloat16Type", F::ShaderBFloat16Type),
+        (
+            "shaderBFloat16CooperativeMatrix",
+            F::ShaderBFloat16CooperativeMatrix,
+        ),
         ("fullDrawIndexUint32", F::FullDrawIndexUint32),
         ("depthClipEnable", F::DepthClipEnable),
         ("depthClampControl", F::DepthClampControl),

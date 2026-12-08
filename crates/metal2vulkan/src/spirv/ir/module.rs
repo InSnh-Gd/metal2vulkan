@@ -12,8 +12,9 @@ use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{BlockId, ConstId, FuncId, GlobalId, TypeId, Value, VarId};
 use crate::spirv::ir::constant::Consts;
 use crate::spirv::ir::inst::{
-    AtomicOp, BinOp, Contraction, ConvOp, DerivOp, GlslOp, GroupInst, ImageOperands, ImageQuery,
-    ModelNeed, RayQueryInst, SampleForm, Scope, ScopeId, SemanticsId, TexelMemory, UnOp,
+    AtomicOp, BinOp, Contraction, ConvOp, CoopMatrixInst, DerivOp, GlslOp, GroupInst,
+    ImageOperands, ImageQuery, ModelNeed, RayQueryInst, SampleForm, Scope, ScopeId, SemanticsId,
+    TexelMemory, UnOp,
 };
 use crate::spirv::ir::types::{IoDir, StorageClass, Types};
 
@@ -410,6 +411,9 @@ pub enum Inst {
     // ---- Ray queries (builder/ops/ray.rs) ----
     /// A `SPV_KHR_ray_query` instruction.
     RayQuery(RayQueryInst),
+    // ---- Cooperative matrices (builder/ops/coop_matrix.rs) ----
+    /// A `SPV_KHR_cooperative_matrix` instruction.
+    CoopMatrix(CoopMatrixInst),
 }
 
 impl Inst {
@@ -433,7 +437,10 @@ impl Inst {
     pub fn is_tangled(&self) -> bool {
         match self {
             Inst::ImageSample { form, .. } => form.implicit,
-            Inst::ImageQueryLod { .. } | Inst::Derivative { .. } | Inst::Group { .. } => true,
+            Inst::ImageQueryLod { .. }
+            | Inst::Derivative { .. }
+            | Inst::Group { .. }
+            | Inst::CoopMatrix(_) => true,
             _ => false,
         }
     }
@@ -699,6 +706,7 @@ impl Inst {
             Inst::Group { op, .. } => op.for_each_value(f),
             Inst::Glsl { args, .. } => args.iter().copied().for_each(f),
             Inst::RayQuery(op) => op.for_each_value(f),
+            Inst::CoopMatrix(op) => op.for_each_value(f),
         }
     }
 
@@ -921,6 +929,7 @@ impl Inst {
             Inst::Group { op, .. } => op.for_each_value_mut(f),
             Inst::Glsl { args, .. } => args.iter_mut().for_each(f),
             Inst::RayQuery(op) => op.for_each_value_mut(f),
+            Inst::CoopMatrix(op) => op.for_each_value_mut(f),
         }
     }
 
@@ -971,6 +980,7 @@ impl Inst {
                 op.for_each_const(f);
             }
             Inst::RayQuery(op) => op.for_each_const(f),
+            Inst::CoopMatrix(op) => op.for_each_const(f),
             Inst::Unary { .. }
             | Inst::Binary { .. }
             | Inst::Select { .. }

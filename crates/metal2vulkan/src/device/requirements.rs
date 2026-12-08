@@ -384,6 +384,16 @@ pub enum VkFeature {
     /// `VK_AMDX_multi_level_acceleration_structure`'s `multiLevelAccelerationStructure`:
     /// multi-level acceleration structure traversal and `SPV_AMDX_multi_level_acceleration_structure`.
     MultiLevelAccelerationStructureAmdx,
+    // Appended.
+    /// `VK_KHR_cooperative_matrix`'s `cooperativeMatrix`: subgroup cooperative matrix types and
+    /// operations (`SPV_KHR_cooperative_matrix`, `CooperativeMatrixKHR`).
+    CooperativeMatrix,
+    /// `VK_KHR_shader_bfloat16`'s `shaderBFloat16Type`: the 16-bit bfloat16 floating-point type
+    /// (`SPV_KHR_bfloat16`, `BFloat16TypeKHR`).
+    ShaderBFloat16Type,
+    /// `VK_KHR_shader_bfloat16`'s `shaderBFloat16CooperativeMatrix`: bfloat16 elements in
+    /// cooperative matrices (`SPV_KHR_bfloat16`, `BFloat16CooperativeMatrixKHR`).
+    ShaderBFloat16CooperativeMatrix,
 }
 
 /// A Vulkan device extension the new core can require.
@@ -961,6 +971,9 @@ pub enum SpirvExtension {
     ExtFloat8,
     // Appended.
     AmdxMultiLevelAccelerationStructure,
+    // Appended.
+    KhrCooperativeMatrix,
+    KhrBfloat16,
 }
 
 /// The SPIR-V capabilities a module's [`Requirements`] list without the feature that enables them,

@@ -11,8 +11,8 @@ use ash::vk::{Handle, TaggedStructure};
 
 use super::convert::sampler_create_info;
 use super::query::{
-    DepthClampControlFeatures, Maintenance10Properties, Maintenance8Features, ShaderFloat8Features,
-    ShaderFmaFeatures, ALL_FEATURES,
+    DepthClampControlFeatures, Maintenance10Properties, Maintenance8Features,
+    ShaderBfloat16Features, ShaderFloat8Features, ShaderFmaFeatures, ALL_FEATURES,
 };
 use crate::device::description::FormatProperties;
 use crate::device::profile::Independence;
@@ -159,6 +159,8 @@ fn feature_struct_size(ty: avk::StructureType) -> usize {
         Maintenance8Features,
         ShaderFmaFeatures,
         ShaderFloat8Features,
+        avk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>,
+        ShaderBfloat16Features,
         avk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
         avk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
         avk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
@@ -455,6 +457,8 @@ const EVERY_EXTENSION: &[&CStr] = &[
     c"VK_KHR_maintenance8",
     c"VK_KHR_shader_fma",
     c"VK_EXT_shader_float8",
+    c"VK_KHR_cooperative_matrix",
+    c"VK_KHR_shader_bfloat16",
     c"VK_EXT_border_color_swizzle",
     c"VK_EXT_custom_border_color",
     c"VK_EXT_depth_bias_control",

@@ -192,7 +192,7 @@ impl SimdMatrix {
                 }
                 ["multiply_accumulate", r, a, b, c] => {
                     let result = MatElem::parse_vector(r, 64)?;
-                    matches!(result, MatElem::F16 | MatElem::F32).then_some(())?;
+                    matches!(result, MatElem::F16 | MatElem::F32 | MatElem::BF16).then_some(())?;
                     Some(SimdMatrix::MultiplyAccumulate8x8 {
                         result,
                         lhs: MatElem::parse_vector(a, 64)?,

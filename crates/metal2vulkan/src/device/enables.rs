@@ -299,6 +299,8 @@ exposures! {
     Extension(&[E::ExtMultiDraw]) => [MultiDraw];
     Extension(&[E::KhrRayQuery]) => [RayQuery];
     Extension(&[E::AmdxMultiLevelAccelerationStructure]) => [MultiLevelAccelerationStructureAmdx];
+    Extension(&[E::KhrCooperativeMatrix]) => [CooperativeMatrix];
+    Extension(&[E::KhrShaderBfloat16]) => [ShaderBFloat16Type, ShaderBFloat16CooperativeMatrix];
     Extension(&[E::ExtMeshShader]) => [TaskShader, MeshShader];
     Extension(&[E::KhrAccelerationStructure]) => [AccelerationStructure];
     Extension(&[E::KhrPortabilitySubset]) => [

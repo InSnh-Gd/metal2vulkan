@@ -204,6 +204,7 @@ mod engine_vertex_variants;
 mod engine_volatile;
 mod engine_wide;
 mod engine_widest_pin;
+mod engine_wmma;
 mod engine_word_attachments;
 mod engine_word_phases;
 mod engine_workgroup_layout;

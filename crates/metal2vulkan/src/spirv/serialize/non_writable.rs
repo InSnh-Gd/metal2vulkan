@@ -170,6 +170,13 @@ fn memory_write(inst: &Inst) -> Option<Write> {
             | RayQueryInst::Generate { query, .. },
         ) => Some(Write::Pointer(*query)),
         Inst::RayQuery(RayQueryInst::Get { .. } | RayQueryInst::GetAtLevel { .. }) => None,
+        Inst::CoopMatrix(crate::spirv::ir::CoopMatrixInst::Store { ptr, .. }) => {
+            Some(Write::Pointer(*ptr))
+        }
+        Inst::CoopMatrix(
+            crate::spirv::ir::CoopMatrixInst::Load { .. }
+            | crate::spirv::ir::CoopMatrixInst::MulAdd { .. },
+        ) => None,
         Inst::Load { .. }
         | Inst::Unary { .. }
         | Inst::Binary { .. }

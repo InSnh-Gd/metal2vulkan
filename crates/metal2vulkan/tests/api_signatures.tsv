@@ -8971,7 +8971,9 @@ variant	metal2vulkan::device::SpirvExtension::ExtShaderAtomicFloatMinMax	ExtShad
 variant	metal2vulkan::device::SpirvExtension::ExtShaderImageInt64	ExtShaderImageInt64
 variant	metal2vulkan::device::SpirvExtension::ExtShaderStencilExport	ExtShaderStencilExport
 variant	metal2vulkan::device::SpirvExtension::ExtShaderViewportIndexLayer	ExtShaderViewportIndexLayer
+variant	metal2vulkan::device::SpirvExtension::KhrBfloat16	KhrBfloat16
 variant	metal2vulkan::device::SpirvExtension::KhrComputeShaderDerivatives	KhrComputeShaderDerivatives
+variant	metal2vulkan::device::SpirvExtension::KhrCooperativeMatrix	KhrCooperativeMatrix
 variant	metal2vulkan::device::SpirvExtension::KhrFloatControls	KhrFloatControls
 variant	metal2vulkan::device::SpirvExtension::KhrFma	KhrFma
 variant	metal2vulkan::device::SpirvExtension::KhrFragmentShaderBarycentric	KhrFragmentShaderBarycentric
@@ -9078,6 +9080,7 @@ variant	metal2vulkan::device::VkFeature::ComputeDerivativeGroupLinear	ComputeDer
 variant	metal2vulkan::device::VkFeature::ComputeDerivativeGroupQuads	ComputeDerivativeGroupQuads
 variant	metal2vulkan::device::VkFeature::ComputeFullSubgroups	ComputeFullSubgroups
 variant	metal2vulkan::device::VkFeature::ConstantAlphaColorBlendFactors	ConstantAlphaColorBlendFactors
+variant	metal2vulkan::device::VkFeature::CooperativeMatrix	CooperativeMatrix
 variant	metal2vulkan::device::VkFeature::DepthBiasClamp	DepthBiasClamp
 variant	metal2vulkan::device::VkFeature::DepthBiasControl	DepthBiasControl
 variant	metal2vulkan::device::VkFeature::DepthBiasExact	DepthBiasExact
@@ -9146,6 +9149,8 @@ variant	metal2vulkan::device::VkFeature::SamplerMipLodBias	SamplerMipLodBias
 variant	metal2vulkan::device::VkFeature::SamplerMirrorClampToEdge	SamplerMirrorClampToEdge
 variant	metal2vulkan::device::VkFeature::ScalarBlockLayout	ScalarBlockLayout
 variant	metal2vulkan::device::VkFeature::SeparateStencilMaskRef	SeparateStencilMaskRef
+variant	metal2vulkan::device::VkFeature::ShaderBFloat16CooperativeMatrix	ShaderBFloat16CooperativeMatrix
+variant	metal2vulkan::device::VkFeature::ShaderBFloat16Type	ShaderBFloat16Type
 variant	metal2vulkan::device::VkFeature::ShaderBufferFloat16AtomicAdd	ShaderBufferFloat16AtomicAdd
 variant	metal2vulkan::device::VkFeature::ShaderBufferFloat16AtomicMinMax	ShaderBufferFloat16AtomicMinMax
 variant	metal2vulkan::device::VkFeature::ShaderBufferFloat16Atomics	ShaderBufferFloat16Atomics

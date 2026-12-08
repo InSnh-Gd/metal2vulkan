@@ -988,6 +988,9 @@ codec_enum! {
         PointPolygons,
         PipelineRobustness,
         MultiLevelAccelerationStructureAmdx,
+        CooperativeMatrix,
+        ShaderBFloat16Type,
+        ShaderBFloat16CooperativeMatrix,
     }
     VkExtension {
         ExtRobustness2, ExtImageRobustness, ExtShaderAtomicFloat, ExtShaderAtomicFloat2,
@@ -1099,6 +1102,8 @@ codec_enum! {
         KhrPostDepthCoverage,
         ExtFloat8,
         AmdxMultiLevelAccelerationStructure,
+        KhrCooperativeMatrix,
+        KhrBfloat16,
     }
     StageCreateFlag { RequireFullSubgroups, AllowVaryingSubgroupSize }
     Independence { Only32Bit, All, None }

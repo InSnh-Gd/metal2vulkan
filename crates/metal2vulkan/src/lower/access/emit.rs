@@ -436,7 +436,12 @@ pub(super) fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -
 
 /// Store `v` as `leaf` at `p`, contained. Returns whether the store merges a partial word
 /// ([`leaf::store`]).
-pub(super) fn store_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared, v: SValue) -> BResult<bool> {
+pub(super) fn store_one(
+    fb: &mut FunctionBuilder<'_>,
+    leaf: &Leaf,
+    p: Prepared,
+    v: SValue,
+) -> BResult<bool> {
     let mut mem = p.mem;
     match (p.inb, p.guard_store) {
         (Some(inb), true) => {
@@ -456,7 +461,7 @@ pub(super) fn store_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared, 
 
 /// Part `i` of fat pointer `p` (0 the root, 1 the offset): a constant pointer's part, known at
 /// translation time, or the extracted word.
-pub(super) fn fat_part(fb: &mut FunctionBuilder<'_>, p: SValue, i: u32) -> BResult<SValue> {
+pub(crate) fn fat_part(fb: &mut FunctionBuilder<'_>, p: SValue, i: u32) -> BResult<SValue> {
     if let ValueOrigin::Const(c) = fb.origin(p)? {
         let part = match &fb.module().consts().get(c)?.kind {
             ConstKind::Plain(Constant::Composite { parts, .. }) if parts.len() == 2 => {

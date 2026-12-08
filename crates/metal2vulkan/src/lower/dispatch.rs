@@ -1241,6 +1241,11 @@ pub fn nonuniform_region_bytes(base: [u32; 3], threads: [u32; 3], l: [u32; 3]) -
 pub type RegionFn<'a> = dyn FnMut(&mut FunctionBuilder<'_>) -> BResult<SValue> + 'a;
 
 impl KernelDecl {
+    /// The kernel's `[sx, sy, sz]` local-size specialization constants.
+    pub(crate) fn size_consts(&self) -> [ConstId; 3] {
+        self.size
+    }
+
     /// Declare the kernel's specialization constants (`sx, sy, sz`, and `sn` or `MultiRegion`
     /// when the plan needs them), its `WorkgroupSize`, and the Vulkan builtins its builtins read.
     pub fn declare(

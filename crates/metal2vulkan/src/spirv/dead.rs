@@ -393,11 +393,20 @@ fn plan(
     for c in inits.chain(m.vars().iter().filter_map(|v| v.init)) {
         count(&mut uses, m.const_value(c)?);
     }
-    // Array lengths (of every interned type: a type stays interned when its declaration leaves).
+    // Array lengths and cooperative matrix type constants (of every interned type: a type stays
+    // interned when its declaration leaves).
     meter.tick(u32::try_from(m.types().len()).unwrap_or(u32::MAX))?;
     for (_, t) in m.types().iter() {
-        if let Type::Array { len, .. } = t {
-            count(&mut uses, m.const_value(*len)?);
+        match t {
+            Type::Array { len, .. } => {
+                count(&mut uses, m.const_value(*len)?);
+            }
+            Type::CoopMatrix(cm) => {
+                for c in [cm.scope.id, cm.rows, cm.cols, cm.use_id] {
+                    count(&mut uses, m.const_value(c)?);
+                }
+            }
+            _ => {}
         }
     }
     charge::<bool>(meter, ledger, n)?;
@@ -575,6 +584,7 @@ fn unread_types(
             }
             Type::Image(img) => mark(img.sampled_type, &mut stack),
             Type::SampledImage { image } => mark(*image, &mut stack),
+            Type::CoopMatrix(cm) => mark(cm.elem, &mut stack),
             _ => {}
         }
     }

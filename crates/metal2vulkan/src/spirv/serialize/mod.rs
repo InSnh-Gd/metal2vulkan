@@ -1357,6 +1357,18 @@ impl Ser<'_> {
                 w.inst(Op::TypeInt, &[id, u32::from(*width), u32::from(*signed)])
             }
             Type::Float { width } => w.inst(Op::TypeFloat, &[id, u32::from(*width)]),
+            Type::BFloat16 => w.inst(Op::TypeFloat, &[id, 16, 0]),
+            Type::CoopMatrix(cm) => w.inst(
+                Op::TypeCooperativeMatrixKHR,
+                &[
+                    id,
+                    self.ty(cm.elem)?,
+                    self.cid(cm.scope.id)?,
+                    self.cid(cm.rows)?,
+                    self.cid(cm.cols)?,
+                    self.cid(cm.use_id)?,
+                ],
+            ),
             Type::Vector { elem, len } => {
                 w.inst(Op::TypeVector, &[id, self.ty(*elem)?, u32::from(*len)])
             }
@@ -2095,6 +2107,38 @@ impl Ser<'_> {
                 };
                 w.inst(op.to_spirv(), &o)
             }
+            Inst::CoopMatrix(op) => match op {
+                crate::spirv::ir::CoopMatrixInst::Load {
+                    ptr,
+                    layout_id,
+                    stride,
+                    access,
+                    ..
+                } => {
+                    let mut o = with(head()?, &[v(*ptr)?, self.cid(*layout_id)?, v(*stride)?]);
+                    o.extend(self.access(*access)?);
+                    w.inst(Op::CooperativeMatrixLoadKHR, &o)
+                }
+                crate::spirv::ir::CoopMatrixInst::Store {
+                    ptr,
+                    object,
+                    layout_id,
+                    stride,
+                    access,
+                    ..
+                } => {
+                    let mut o = vec![v(*ptr)?, v(*object)?, self.cid(*layout_id)?, v(*stride)?];
+                    o.extend(self.access(*access)?);
+                    w.inst(Op::CooperativeMatrixStoreKHR, &o)
+                }
+                crate::spirv::ir::CoopMatrixInst::MulAdd { a, b, c, operands } => {
+                    let mut o = with(head()?, &[v(*a)?, v(*b)?, v(*c)?]);
+                    if let Some(mask) = operands {
+                        o.push(*mask);
+                    }
+                    w.inst(Op::CooperativeMatrixMulAddKHR, &o)
+                }
+            },
         }
     }
 

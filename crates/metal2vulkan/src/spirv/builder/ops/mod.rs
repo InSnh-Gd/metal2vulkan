@@ -16,6 +16,7 @@ pub mod arith;
 pub mod atomic;
 pub mod composite;
 pub mod convert;
+pub mod coop_matrix;
 pub mod glsl;
 pub mod group;
 pub mod image;

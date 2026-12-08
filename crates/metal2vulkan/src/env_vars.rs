@@ -67,3 +67,10 @@ pub fn tool_path_override(cmd: &str) -> Option<OsString> {
         cmd.replace('-', "_").to_ascii_uppercase()
     ))
 }
+
+/// Kill-switch (`GARNET_NO_SIMD_WMMA=1`) forcing Metal 3 `simdgroup_matrix_8x8` lowering onto
+/// the scalar/subgroup-shuffle conformance fallback even when the target device advertises
+/// `VkFeature::CooperativeMatrix`.
+pub(crate) fn simd_wmma_disabled() -> bool {
+    std::env::var_os("GARNET_NO_SIMD_WMMA").is_some_and(|v| v == "1")
+}

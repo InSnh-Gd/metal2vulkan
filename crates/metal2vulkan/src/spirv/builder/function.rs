@@ -623,8 +623,16 @@ pub(super) fn check_access(
     // `MakePointerAvailable` is a store's, `MakePointerVisible` a load's; both need
     // `NonPrivatePointer`, which names only memory other invocations share.
     let (avail, visible) = (access.make_available, access.make_visible);
-    let misplaced = (avail.is_some() && op == crate::spv::Op::Load)
-        || (visible.is_some() && op == crate::spv::Op::Store)
+    let is_load = matches!(
+        op,
+        crate::spv::Op::Load | crate::spv::Op::CooperativeMatrixLoadKHR
+    );
+    let is_store = matches!(
+        op,
+        crate::spv::Op::Store | crate::spv::Op::CooperativeMatrixStoreKHR
+    );
+    let misplaced = (avail.is_some() && is_load)
+        || (visible.is_some() && is_store)
         || ((avail.is_some() || visible.is_some()) && !access.non_private);
     if misplaced {
         return Err(operand(op, OperandRule::Semantics));

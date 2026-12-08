@@ -545,7 +545,7 @@ fn select_block(
 }
 
 /// The row of the tile cells Metal lane `m` holds.
-fn row(fb: &mut FunctionBuilder<'_>, m: SValue) -> BResult<SValue> {
+pub(super) fn row(fb: &mut FunctionBuilder<'_>, m: SValue) -> BResult<SValue> {
     let lo = bin_k(fb, BinOp::ShiftRightLogical, m, 1)?;
     let lo = bin_k(fb, BinOp::BitwiseAnd, lo, 3)?;
     let hi = bin_k(fb, BinOp::ShiftRightLogical, m, 4)?;
@@ -554,7 +554,7 @@ fn row(fb: &mut FunctionBuilder<'_>, m: SValue) -> BResult<SValue> {
 }
 
 /// The first column of the tile cells Metal lane `m` holds.
-fn col(fb: &mut FunctionBuilder<'_>, m: SValue) -> BResult<SValue> {
+pub(super) fn col(fb: &mut FunctionBuilder<'_>, m: SValue) -> BResult<SValue> {
     let hi = bin_k(fb, BinOp::ShiftRightLogical, m, 1)?;
     let hi = bin_k(fb, BinOp::BitwiseAnd, hi, 4)?;
     let lo = bin_k(fb, BinOp::BitwiseAnd, m, 1)?;
@@ -814,7 +814,7 @@ pub(super) fn emit(
 
 /// The fragment of a matrix held as chunks of `held` with cells `x` in elements 0 and 1 and zero
 /// in the others.
-fn fragment(
+pub(super) fn fragment(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     held: Held,
@@ -835,7 +835,7 @@ fn fragment(
 }
 
 /// The two cells (elements 0 and 1) of a matrix value.
-fn cells(fb: &mut FunctionBuilder<'_>, m: SValue) -> BResult<[SValue; 2]> {
+pub(super) fn cells(fb: &mut FunctionBuilder<'_>, m: SValue) -> BResult<[SValue; 2]> {
     Ok([
         fb.composite_extract(m, &[0, 0])?,
         fb.composite_extract(m, &[0, 1])?,
@@ -911,7 +911,7 @@ fn nth2(cx: &mut EmitCx<'_>, xs: &[[SValue; 2]], i: usize) -> BResult<[SValue; 2
 }
 
 /// The low word of lane `j` of runtime descriptor `d`, or a constant component modulo 2³².
-fn component(
+pub(super) fn component(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     d: Desc,

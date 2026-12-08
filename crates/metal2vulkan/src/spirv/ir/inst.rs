@@ -1057,6 +1057,143 @@ impl RayQueryInst {
     }
 }
 
+/// Memory layout for `OpCooperativeMatrixLoadKHR` and `OpCooperativeMatrixStoreKHR`
+/// (`SPV_KHR_cooperative_matrix`, `CooperativeMatrixLayout`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoopMatrixLayout {
+    /// `RowMajorKHR` (0).
+    RowMajor,
+    /// `ColumnMajorKHR` (1).
+    ColumnMajor,
+}
+
+impl CoopMatrixLayout {
+    /// The SPIR-V enumerant literal.
+    pub fn to_spirv(self) -> u32 {
+        match self {
+            CoopMatrixLayout::RowMajor => 0,
+            CoopMatrixLayout::ColumnMajor => 1,
+        }
+    }
+}
+
+/// A cooperative matrix instruction (`SPV_KHR_cooperative_matrix`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CoopMatrixInst {
+    /// `OpCooperativeMatrixLoadKHR`: load a cooperative matrix from `ptr` with `layout`,
+    /// `stride` (in units of the pointee type of `ptr`), and optional memory operands `access`.
+    Load {
+        ptr: Value,
+        layout: CoopMatrixLayout,
+        layout_id: ConstId,
+        stride: Value,
+        access: crate::spirv::ir::module::MemAccess,
+    },
+    /// `OpCooperativeMatrixStoreKHR`: store `object` to `ptr` with `layout`, `stride`, and
+    /// optional memory operands `access`.
+    Store {
+        ptr: Value,
+        object: Value,
+        layout: CoopMatrixLayout,
+        layout_id: ConstId,
+        stride: Value,
+        access: crate::spirv::ir::module::MemAccess,
+    },
+    /// `OpCooperativeMatrixMulAddKHR`: `a * b + c` with optional `CooperativeMatrixOperands`.
+    MulAdd {
+        a: Value,
+        b: Value,
+        c: Value,
+        operands: Option<u32>,
+    },
+}
+
+impl CoopMatrixInst {
+    /// Call `f` on every SSA value operand, in operand order.
+    pub fn for_each_value(&self, mut f: impl FnMut(Value)) {
+        match self {
+            CoopMatrixInst::Load { ptr, stride, .. } => {
+                f(*ptr);
+                f(*stride);
+            }
+            CoopMatrixInst::Store {
+                ptr,
+                object,
+                stride,
+                ..
+            } => {
+                f(*ptr);
+                f(*object);
+                f(*stride);
+            }
+            CoopMatrixInst::MulAdd { a, b, c, .. } => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
+        }
+    }
+
+    /// [`CoopMatrixInst::for_each_value`] with each operand open to change, in the same order.
+    pub fn for_each_value_mut(&mut self, mut f: impl FnMut(&mut Value)) {
+        match self {
+            CoopMatrixInst::Load { ptr, stride, .. } => {
+                f(ptr);
+                f(stride);
+            }
+            CoopMatrixInst::Store {
+                ptr,
+                object,
+                stride,
+                ..
+            } => {
+                f(ptr);
+                f(object);
+                f(stride);
+            }
+            CoopMatrixInst::MulAdd { a, b, c, .. } => {
+                f(a);
+                f(b);
+                f(c);
+            }
+        }
+    }
+
+    /// Call `f` on every constant operand carried as a [`ConstId`].
+    pub fn for_each_const(&self, mut f: impl FnMut(ConstId)) {
+        match self {
+            CoopMatrixInst::Load {
+                layout_id, access, ..
+            }
+            | CoopMatrixInst::Store {
+                layout_id, access, ..
+            } => {
+                f(*layout_id);
+                for s in [access.make_available, access.make_visible]
+                    .into_iter()
+                    .flatten()
+                {
+                    f(s.id);
+                }
+            }
+            CoopMatrixInst::MulAdd { .. } => {}
+        }
+    }
+
+    /// The SPIR-V opcode.
+    #[cfg(test)]
+    pub fn to_spirv(&self) -> crate::spv::Op {
+        use crate::spv::Op;
+        match self {
+            CoopMatrixInst::Load { .. } => Op::CooperativeMatrixLoadKHR,
+            CoopMatrixInst::Store { .. } => Op::CooperativeMatrixStoreKHR,
+            CoopMatrixInst::MulAdd { .. } => Op::CooperativeMatrixMulAddKHR,
+        }
+    }
+}
+
 /// The `GLSL.std.450` instructions the core emits. Each has a typing contract checked by
 /// `FunctionBuilder::glsl`.
 #[non_exhaustive]

@@ -13,6 +13,7 @@
 use crate::spirv::error::{BResult, BuildError, Dangling, LayoutViolation, TypeRule};
 use crate::spirv::ids::{ConstId, TypeId};
 use crate::spirv::ir::constant::Consts;
+use crate::spirv::ir::inst::{Scope, ScopeId};
 use crate::spirv::ir::intern::FxHashMap;
 
 /// The storage classes the new core emits.
@@ -154,6 +155,46 @@ pub struct ImageType {
     pub format: crate::spv::ImageFormat,
 }
 
+/// Cooperative matrix operand role (`SPV_KHR_cooperative_matrix`, `CooperativeMatrixUse`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoopMatrixUse {
+    /// `MatrixAKHR` (0).
+    MatrixA,
+    /// `MatrixBKHR` (1).
+    MatrixB,
+    /// `MatrixAccumulatorKHR` (2).
+    MatrixAccumulator,
+}
+
+impl CoopMatrixUse {
+    /// The SPIR-V enumerant literal.
+    pub fn to_spirv(self) -> u32 {
+        match self {
+            CoopMatrixUse::MatrixA => 0,
+            CoopMatrixUse::MatrixB => 1,
+            CoopMatrixUse::MatrixAccumulator => 2,
+        }
+    }
+}
+
+/// The operands of `OpTypeCooperativeMatrixKHR` (`SPV_KHR_cooperative_matrix`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoopMatrixType {
+    /// Element scalar type (`f16`, `bf16`, `f32`, or integer).
+    pub elem: TypeId,
+    /// Cooperative scope (`Scope::Subgroup`).
+    pub scope: ScopeId,
+    /// Row count constant (`u32`).
+    pub rows: ConstId,
+    /// Column count constant (`u32`).
+    pub cols: ConstId,
+    /// Cooperative matrix use role (`MatrixA`, `MatrixB`, `MatrixAccumulator`).
+    pub use_kind: CoopMatrixUse,
+    /// `u32` constant carrying `use_kind.to_spirv()`.
+    pub use_id: ConstId,
+}
+
 /// A SPIR-V type. Interned: equal types have equal [`TypeId`]s.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -167,6 +208,10 @@ pub enum Type {
     Float {
         width: u8,
     },
+    /// 16-bit bfloat16 (`OpTypeFloat %id 16 BFloat16KHR`, `SPV_KHR_bfloat16`).
+    BFloat16,
+    /// Cooperative matrix (`OpTypeCooperativeMatrixKHR`, `SPV_KHR_cooperative_matrix`).
+    CoopMatrix(CoopMatrixType),
     Vector {
         elem: TypeId,
         len: u8,
@@ -425,6 +470,33 @@ impl Types {
                 }
                 _ => ty_err(TypeRule::ScalarWidth),
             },
+            Type::BFloat16 => Ok(TypeFacts::plain([2; 3], Some(2))),
+            Type::CoopMatrix(cm) => {
+                let elem_ok = matches!(
+                    self.get(cm.elem)?,
+                    Type::Float { width: 16 | 32 }
+                        | Type::BFloat16
+                        | Type::Int {
+                            width: 8 | 16 | 32,
+                            ..
+                        }
+                );
+                if !elem_ok || cm.scope.scope != Scope::Subgroup {
+                    return ty_err(TypeRule::Element);
+                }
+                let scope_ok = consts
+                    .scalar_bits(cm.scope.id)
+                    .is_some_and(|b| b.0 == cm.scope.scope.to_spirv() as u64);
+                let rows_ok = matches!(consts.array_len(cm.rows, self)?, Some(n) if n > 0);
+                let cols_ok = matches!(consts.array_len(cm.cols, self)?, Some(n) if n > 0);
+                let use_ok = consts
+                    .scalar_bits(cm.use_id)
+                    .is_some_and(|b| b.0 == u64::from(cm.use_kind.to_spirv()));
+                if !scope_ok || !rows_ok || !cols_ok || !use_ok {
+                    return ty_err(TypeRule::Element);
+                }
+                Ok(TypeFacts::other(Shape::Implicit))
+            }
             Type::Vector { elem, len } => {
                 let e = self.get(*elem)?;
                 let scalar = matches!(e, Type::Bool | Type::Int { .. } | Type::Float { .. });
@@ -797,14 +869,20 @@ impl Types {
             }
             StorageClass::Input | StorageClass::Output => {
                 matches!(f.shape, Shape::Plain | Shape::Implicit)
+                    && !matches!(t, Type::CoopMatrix(_))
             }
             // `Workgroup` memory is implicitly laid out: an explicit layout there is
             // `SPV_KHR_workgroup_memory_explicit_layout`, which no module needs.
-            StorageClass::Workgroup => matches!(f.shape, Shape::Plain | Shape::Implicit),
+            StorageClass::Workgroup => {
+                matches!(f.shape, Shape::Plain | Shape::Implicit)
+                    && !matches!(t, Type::CoopMatrix(_))
+            }
             StorageClass::Image => matches!(t, Type::Int { .. } | Type::Float { .. }),
             // An object function's payload is implicitly laid out data.
             StorageClass::TaskPayloadWorkgroupEXT => {
-                matches!(f.shape, Shape::Plain | Shape::Implicit) && !f.runtime_sized
+                matches!(f.shape, Shape::Plain | Shape::Implicit)
+                    && !f.runtime_sized
+                    && !matches!(t, Type::CoopMatrix(_))
             }
         };
         if ok {

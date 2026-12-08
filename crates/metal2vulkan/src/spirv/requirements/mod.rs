@@ -450,7 +450,9 @@ impl Deriver<'_> {
             }
             match self.ty(t)? {
                 Type::Int { width: 8, .. } => out.w8 = true,
-                Type::Int { width: 16, .. } | Type::Float { width: 16 } => out.w16 = true,
+                Type::Int { width: 16, .. } | Type::Float { width: 16 } | Type::BFloat16 => {
+                    out.w16 = true
+                }
                 Type::Vector { elem, .. } => stack.push(*elem),
                 Type::Matrix { col, .. } => stack.push(*col),
                 Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } => stack.push(*elem),
@@ -502,6 +504,22 @@ impl Deriver<'_> {
                 Type::Float { width: 64 } => {
                     self.cap(Cap::Float64);
                     self.feat(VkFeature::ShaderFloat64);
+                }
+                Type::BFloat16 => {
+                    self.cap(Cap::BFloat16TypeKHR);
+                    self.ext(SpirvExtension::KhrBfloat16);
+                    self.feat(VkFeature::ShaderBFloat16Type);
+                }
+                Type::CoopMatrix(cm) => {
+                    self.cap(Cap::CooperativeMatrixKHR);
+                    self.ext(SpirvExtension::KhrCooperativeMatrix);
+                    self.feat(VkFeature::CooperativeMatrix);
+                    self.vulkan_memory_model = true;
+                    if matches!(self.ty(cm.elem)?, Type::BFloat16) {
+                        self.cap(Cap::BFloat16CooperativeMatrixKHR);
+                        self.ext(SpirvExtension::KhrBfloat16);
+                        self.feat(VkFeature::ShaderBFloat16CooperativeMatrix);
+                    }
                 }
                 Type::RuntimeArray { stride: None, .. } => {
                     self.cap(Cap::RuntimeDescriptorArray);
@@ -975,11 +993,18 @@ impl Deriver<'_> {
     }
 
     fn inst(&mut self, inst: &Inst) -> BResult<()> {
-        if let Inst::Load { access, .. } | Inst::Store { access, .. } = inst {
+        if let Inst::Load { access, .. }
+        | Inst::Store { access, .. }
+        | Inst::CoopMatrix(
+            crate::spirv::ir::CoopMatrixInst::Load { access, .. }
+            | crate::spirv::ir::CoopMatrixInst::Store { access, .. },
+        ) = inst
+        {
             self.mem_access(access);
         }
         match inst {
-            Inst::Store { ptr, .. } => {
+            Inst::Store { ptr, .. }
+            | Inst::CoopMatrix(crate::spirv::ir::CoopMatrixInst::Store { ptr, .. }) => {
                 if matches!(
                     self.pointer_of(*ptr)?.0,
                     StorageClass::StorageBuffer | StorageClass::PhysicalStorageBuffer
@@ -1441,6 +1466,8 @@ pub const ALL_SPIRV_EXTENSIONS: &[SpirvExtension] = &[
     SpirvExtension::KhrPostDepthCoverage,
     SpirvExtension::ExtFloat8,
     SpirvExtension::AmdxMultiLevelAccelerationStructure,
+    SpirvExtension::KhrCooperativeMatrix,
+    SpirvExtension::KhrBfloat16,
 ];
 
 /// The `OpExtension` name of a SPIR-V extension.
@@ -1477,5 +1504,7 @@ pub fn spirv_extension_name(e: SpirvExtension) -> &'static str {
         SpirvExtension::AmdxMultiLevelAccelerationStructure => {
             "SPV_AMDX_multi_level_acceleration_structure"
         }
+        SpirvExtension::KhrCooperativeMatrix => "SPV_KHR_cooperative_matrix",
+        SpirvExtension::KhrBfloat16 => "SPV_KHR_bfloat16",
     }
 }

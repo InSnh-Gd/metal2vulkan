@@ -612,13 +612,9 @@ pub enum Op {
     UDotAccSat = 4454,
     #[cfg(test)]
     SUDotAccSat = 4455,
-    #[cfg(test)]
     TypeCooperativeMatrixKHR = 4456,
-    #[cfg(test)]
     CooperativeMatrixLoadKHR = 4457,
-    #[cfg(test)]
     CooperativeMatrixStoreKHR = 4458,
-    #[cfg(test)]
     CooperativeMatrixMulAddKHR = 4459,
     #[cfg(test)]
     CooperativeMatrixLengthKHR = 4460,
@@ -2109,13 +2105,9 @@ impl std::fmt::Debug for Op {
             Self::UDotAccSat => "UDotAccSat",
             #[cfg(test)]
             Self::SUDotAccSat => "SUDotAccSat",
-            #[cfg(test)]
             Self::TypeCooperativeMatrixKHR => "TypeCooperativeMatrixKHR",
-            #[cfg(test)]
             Self::CooperativeMatrixLoadKHR => "CooperativeMatrixLoadKHR",
-            #[cfg(test)]
             Self::CooperativeMatrixStoreKHR => "CooperativeMatrixStoreKHR",
-            #[cfg(test)]
             Self::CooperativeMatrixMulAddKHR => "CooperativeMatrixMulAddKHR",
             #[cfg(test)]
             Self::CooperativeMatrixLengthKHR => "CooperativeMatrixLengthKHR",
@@ -3817,13 +3809,9 @@ impl Op {
             4454 => Self::UDotAccSat,
             #[cfg(test)]
             4455 => Self::SUDotAccSat,
-            #[cfg(test)]
             4456 => Self::TypeCooperativeMatrixKHR,
-            #[cfg(test)]
             4457 => Self::CooperativeMatrixLoadKHR,
-            #[cfg(test)]
             4458 => Self::CooperativeMatrixStoreKHR,
-            #[cfg(test)]
             4459 => Self::CooperativeMatrixMulAddKHR,
             #[cfg(test)]
             4460 => Self::CooperativeMatrixLengthKHR,

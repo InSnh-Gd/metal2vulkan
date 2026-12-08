@@ -317,7 +317,11 @@ pub fn declare_narrow(mb: &mut ModuleBuilder, slot: SlotRef, bytes: u32) -> BRes
 }
 
 /// A pointer to unit `index` (a `u32` index of `view.bytes`-byte units) of narrow view `view`.
-fn unit_ptr(fb: &mut FunctionBuilder<'_>, view: NarrowView, index: Value) -> BResult<Value> {
+pub(crate) fn unit_ptr(
+    fb: &mut FunctionBuilder<'_>,
+    view: NarrowView,
+    index: Value,
+) -> BResult<Value> {
     let base = fb.module().global_value(view.global)?;
     let zero = k(fb, 0)?;
     fb.access_chain(base, &[zero, index])

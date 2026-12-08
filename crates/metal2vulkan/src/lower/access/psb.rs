@@ -146,6 +146,22 @@ pub struct PsbAccess {
     pub inb: Option<Value>,
 }
 
+/// The unrounded 64-bit device byte address of root `root` at Metal offset `m` (for a slot whose
+/// window starts at `start`) read from the root table at `table`, without containment.
+pub(crate) fn unchecked_address(
+    fb: &mut FunctionBuilder<'_>,
+    table: Value,
+    root: u32,
+    m: Value,
+    start: i64,
+) -> BResult<Value> {
+    let host = entry_field(fb, table, root, HOST)?;
+    let bind = entry_field(fb, table, root, BIND_OFFSET)?;
+    let disp = displacement(fb, m, start)?;
+    let off = fb.binary(BinOp::IAdd, bind, disp)?;
+    fb.binary(BinOp::IAdd, host, off)
+}
+
 /// Prepare an `n`-byte access of root `root` (a static slot whose window starts at `start`) at
 /// the `u32` displacement `m` from its bind offset, for the table at `table` (a `u64`).
 pub fn prepare(

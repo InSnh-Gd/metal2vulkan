@@ -94,7 +94,7 @@ pub mod cell;
 pub(crate) mod coalesce;
 pub mod copy;
 pub mod dynamic;
-mod emit;
+pub(crate) mod emit;
 pub mod function_table;
 pub mod handle;
 pub mod icb;
@@ -245,7 +245,7 @@ pub struct Gep {
 /// How a GEP index operand (held in the arithmetic family's form) becomes the index value mod
 /// 2^32: its sign extension for an index of the operand's own type, or the extension an index
 /// extension applies ([`index`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IndexForm {
     /// `i1`, sign-extended: `select(x, -1, 0)`.
     Bool,
@@ -1241,10 +1241,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
             lowering.push(Some(SlotLowering::Psb { start: 0 }));
             continue;
         }
-        if replay
-            || (identity(p) && !binds)
-            || cx.families.access.typed_slots.contains(&i)
-        {
+        if replay || (identity(p) && !binds) || cx.families.access.typed_slots.contains(&i) {
             lowering.push(Some(psb_lowering(window)?));
             continue;
         }

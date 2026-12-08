@@ -82,38 +82,48 @@ impl FunctionBuilder<'_> {
             | ConvOp::UConvert
             | ConvOp::SConvert
             | ConvOp::FConvert => {
-                let from_float = matches!(
-                    op,
-                    ConvOp::ConvertFToU | ConvOp::ConvertFToS | ConvOp::FConvert
-                );
-                let x = self.want(
-                    o,
-                    0,
-                    a,
-                    |n| {
-                        if from_float {
-                            n.is_float()
-                        } else {
-                            n.is_int()
-                        }
-                    },
-                )?;
-                let t = self.num_of(to)?.ok_or(result.clone())?;
-                let ok = t.n == x.n
-                    && match op {
-                        ConvOp::ConvertFToU => t.is_uint(),
-                        ConvOp::ConvertFToS => t.is_int(),
-                        ConvOp::ConvertSToF | ConvOp::ConvertUToF => t.is_float(),
-                        ConvOp::UConvert => t.is_uint() && t.width != x.width,
-                        ConvOp::SConvert => t.is_int() && t.width != x.width,
-                        ConvOp::FConvert => t.is_float() && t.width != x.width,
-                        _ => false,
-                    };
-                if !ok {
-                    return Err(result);
-                }
-                if op == ConvOp::FConvert {
-                    float_widths = Some((x.width, t.width));
+                let from_ty = self.value_ty(a)?;
+                let bf16_fconvert = op == ConvOp::FConvert
+                    && matches!(
+                        (self.mb().types().get(from_ty)?, self.mb().types().get(to)?),
+                        (Type::BFloat16, Type::Float { width: 32 })
+                            | (Type::Float { width: 32 }, Type::BFloat16)
+                    );
+                if !bf16_fconvert {
+                    let from_float = matches!(
+                        op,
+                        ConvOp::ConvertFToU | ConvOp::ConvertFToS | ConvOp::FConvert
+                    );
+                    let x =
+                        self.want(
+                            o,
+                            0,
+                            a,
+                            |n| {
+                                if from_float {
+                                    n.is_float()
+                                } else {
+                                    n.is_int()
+                                }
+                            },
+                        )?;
+                    let t = self.num_of(to)?.ok_or(result.clone())?;
+                    let ok = t.n == x.n
+                        && match op {
+                            ConvOp::ConvertFToU => t.is_uint(),
+                            ConvOp::ConvertFToS => t.is_int(),
+                            ConvOp::ConvertSToF | ConvOp::ConvertUToF => t.is_float(),
+                            ConvOp::UConvert => t.is_uint() && t.width != x.width,
+                            ConvOp::SConvert => t.is_int() && t.width != x.width,
+                            ConvOp::FConvert => t.is_float() && t.width != x.width,
+                            _ => false,
+                        };
+                    if !ok {
+                        return Err(result);
+                    }
+                    if op == ConvOp::FConvert {
+                        float_widths = Some((x.width, t.width));
+                    }
                 }
             }
             ConvOp::ConvertUToPtr => {
@@ -238,6 +248,13 @@ impl FunctionBuilder<'_> {
     fn cast_of(&self, ty: TypeId) -> BResult<Option<Cast>> {
         if self.is_psb_ptr(ty)? {
             return Ok(Some(Cast::Ptr));
+        }
+        if matches!(self.mb().types().get(ty)?, Type::BFloat16) {
+            return Ok(Some(Cast::Num {
+                bits: 16,
+                int: false,
+                n: 1,
+            }));
         }
         Ok(match self.num_of(ty)? {
             Some(x) if !x.is_bool() => Some(Cast::Num {

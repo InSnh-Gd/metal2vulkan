@@ -52,14 +52,18 @@ pub const FEAT_SHADER_RESOURCE_RESIDENCY: u64 = 1 << 35;
 pub const FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK: u64 = 1 << 36;
 
 const KNOWN_FEATURE_MASK: u64 = (1 << 37) - 1;
-const FEAT_MATRIX_MASK: u64 =
-    FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
+const FEAT_MATRIX_MASK: u64 = FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
 
 /// Garnet-specific device profile flags outside upstream `metal2vulkan::device::Device`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GarnetProfileExtras {
     pub multi_level_rt: bool,
     pub matrix_feature_bits: u64,
+    pub simd_wmma_disabled: bool,
+}
+
+fn simd_wmma_disabled() -> bool {
+    std::env::var_os("GARNET_NO_SIMD_WMMA").is_some_and(|v| v == "1")
 }
 
 #[repr(C)]
@@ -255,13 +259,23 @@ pub fn build_device(
     }
 
     if (f & FEAT_BUFFER_DEVICE_ADDRESS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::BufferDeviceAddress);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::BufferDeviceAddress,
+        );
     }
     if (f & FEAT_SHADER_INT64) != 0 {
         enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderInt64);
     }
     if (f & FEAT_SHADER_FLOAT16) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderFloat16);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderFloat16,
+        );
     }
     if (f & FEAT_SHADER_INT16) != 0 {
         enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderInt16);
@@ -270,7 +284,12 @@ pub fn build_device(
         enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderInt8);
     }
     if (f & FEAT_STORAGE_16BIT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::StorageBuffer16BitAccess);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::StorageBuffer16BitAccess,
+        );
         enable_feature(
             &mut features,
             &mut extensions,
@@ -279,7 +298,12 @@ pub fn build_device(
         );
     }
     if (f & FEAT_STORAGE_8BIT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::StorageBuffer8BitAccess);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::StorageBuffer8BitAccess,
+        );
         enable_feature(
             &mut features,
             &mut extensions,
@@ -288,20 +312,50 @@ pub fn build_device(
         );
     }
     if (f & FEAT_INT64_ATOMICS) != 0 && (f & FEAT_SHADER_INT64) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderBufferInt64Atomics);
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderSharedInt64Atomics);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderBufferInt64Atomics,
+        );
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderSharedInt64Atomics,
+        );
     }
     if (f & FEAT_NULL_DESCRIPTOR) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::NullDescriptor);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::NullDescriptor,
+        );
     }
     if (f & FEAT_SCALAR_BLOCK_LAYOUT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ScalarBlockLayout);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ScalarBlockLayout,
+        );
     }
     if (f & FEAT_SUBGROUP_SIZE_CONTROL) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::SubgroupSizeControl);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::SubgroupSizeControl,
+        );
     }
     if (f & FEAT_COMPUTE_FULL_SUBGROUPS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ComputeFullSubgroups);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ComputeFullSubgroups,
+        );
     }
     if (f & FEAT_ZERO_INIT_WORKGROUP_MEM) != 0 {
         enable_feature(
@@ -312,13 +366,28 @@ pub fn build_device(
         );
     }
     if (f & FEAT_PIPELINE_ROBUSTNESS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::PipelineRobustness);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::PipelineRobustness,
+        );
     }
     if (f & FEAT_ROBUST_IMAGE_ACCESS2) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::RobustImageAccess2);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::RobustImageAccess2,
+        );
     }
     if (f & FEAT_RAY_QUERY) != 0 && (f & FEAT_ACCEL_STRUCT) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::AccelerationStructure);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::AccelerationStructure,
+        );
         enable_feature(&mut features, &mut extensions, api, VkFeature::RayQuery);
         if (f & FEAT_MULTI_LEVEL_RT) != 0 {
             enable_feature(
@@ -330,7 +399,12 @@ pub fn build_device(
         }
     }
     if (f & FEAT_TESSELLATION) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::TessellationShader);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::TessellationShader,
+        );
     }
     if (f & FEAT_STORAGE_IMAGE_READ_WO) != 0 {
         enable_feature(
@@ -349,10 +423,20 @@ pub fn build_device(
         );
     }
     if (f & FEAT_SHADER_RESOURCE_MIN_LOD) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::ShaderResourceMinLod);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderResourceMinLod,
+        );
     }
     if (f & FEAT_FRAGMENT_STORES_ATOMICS) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::FragmentStoresAndAtomics);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::FragmentStoresAndAtomics,
+        );
     }
     if (f & FEAT_VERTEX_STORES_ATOMICS) != 0 {
         enable_feature(
@@ -386,10 +470,20 @@ pub fn build_device(
         enable_feature(&mut features, &mut extensions, api, VkFeature::Maintenance4);
     }
     if (f & FEAT_SYNCHRONIZATION2) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::Synchronization2);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::Synchronization2,
+        );
     }
     if (f & FEAT_VULKAN_MEMORY_MODEL) != 0 {
-        enable_feature(&mut features, &mut extensions, api, VkFeature::VulkanMemoryModel);
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::VulkanMemoryModel,
+        );
         enable_feature(
             &mut features,
             &mut extensions,
@@ -420,6 +514,31 @@ pub fn build_device(
             api,
             VkFeature::FragmentShaderPixelInterlock,
         );
+    }
+    let no_simd_wmma = simd_wmma_disabled();
+    if (f & FEAT_COOPERATIVE_MATRIX) != 0 && !no_simd_wmma {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::CooperativeMatrix,
+        );
+    }
+    if (f & FEAT_SHADER_BFLOAT16) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderBFloat16Type,
+        );
+        if (f & FEAT_COOPERATIVE_MATRIX) != 0 && !no_simd_wmma {
+            enable_feature(
+                &mut features,
+                &mut extensions,
+                api,
+                VkFeature::ShaderBFloat16CooperativeMatrix,
+            );
+        }
     }
 
     desc.features = features;
@@ -557,9 +676,8 @@ pub fn build_device(
         | vk::ResolveModeFlags::AVERAGE
         | vk::ResolveModeFlags::MIN
         | vk::ResolveModeFlags::MAX;
-    limits.supported_stencil_resolve_modes = vk::ResolveModeFlags::SAMPLE_ZERO
-        | vk::ResolveModeFlags::MIN
-        | vk::ResolveModeFlags::MAX;
+    limits.supported_stencil_resolve_modes =
+        vk::ResolveModeFlags::SAMPLE_ZERO | vk::ResolveModeFlags::MIN | vk::ResolveModeFlags::MAX;
     limits.independent_resolve_none = true;
     limits.independent_resolve = true;
     limits.max_point_size = 8191;
@@ -569,12 +687,11 @@ pub fn build_device(
     limits.sub_pixel_precision_bits = 8;
     limits.robust_buffer_access2 = (f & FEAT_ROBUST_BUFFER_ACCESS2) != 0;
     limits.robust_buffer_access_update_after_bind = (f & FEAT_ROBUST_BUFFER_UAB) != 0;
-    limits.robust_storage_buffer_access_size_alignment =
-        if (f & FEAT_ROBUST_BUFFER_ACCESS2) != 0 {
-            4
-        } else {
-            0
-        };
+    limits.robust_storage_buffer_access_size_alignment = if (f & FEAT_ROBUST_BUFFER_ACCESS2) != 0 {
+        4
+    } else {
+        0
+    };
     if (f & FEAT_MESH_SHADER) != 0 {
         let mut mesh = MeshLimits::default();
         mesh.max_task_work_group_total_count = 1 << 22;
@@ -690,6 +807,7 @@ pub fn build_device(
     let extras = GarnetProfileExtras {
         multi_level_rt: (f & FEAT_MULTI_LEVEL_RT) != 0,
         matrix_feature_bits: f & FEAT_MATRIX_MASK,
+        simd_wmma_disabled: no_simd_wmma,
     };
     let device = Device::from_queries(desc, DevicePolicy::default()).map_err(|e| e.to_string())?;
     Ok((device, extras))
@@ -710,6 +828,7 @@ fn profile_fingerprint_with_wmma_version(
     hasher.update(b"wmma-v\0");
     hasher.update(wmma_version.to_le_bytes());
     hasher.update((extras.matrix_feature_bits & FEAT_MATRIX_MASK).to_le_bytes());
+    hasher.update([u8::from(extras.simd_wmma_disabled)]);
     hasher.finalize().into()
 }
 
@@ -723,9 +842,13 @@ pub fn profile_fingerprint_bytes(device: &Device, extras: GarnetProfileExtras) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::RwLock;
+
+    static WMMA_ENV_LOCK: RwLock<()> = RwLock::new(());
 
     #[test]
     fn fingerprint_changes_on_matrix_feature_bits_and_wmma_version() {
+        let _guard = WMMA_ENV_LOCK.read().unwrap();
         let base_p = GarnetxV4DeviceProfile::default_radv();
         let (dev_base, ex_base) = build_device(&base_p).expect("baseline profile");
         let fp_base = profile_fingerprint_bytes(&dev_base, ex_base);
@@ -736,7 +859,10 @@ mod tests {
             ex_base,
             garnet_wmma_spv::WMMA_VERSION.wrapping_add(1),
         );
-        assert_ne!(fp_base, fp_bumped, "WMMA_VERSION must fold into fingerprint");
+        assert_ne!(
+            fp_base, fp_bumped,
+            "WMMA_VERSION must fold into fingerprint"
+        );
 
         // Each matrix feature bit (31..=33) must validate and yield a distinct fingerprint.
         let mut seen = vec![fp_base];
@@ -771,7 +897,11 @@ mod tests {
         let base_p = GarnetxV4DeviceProfile::default_radv();
         let (dev_off, _) = build_device(&base_p).expect("baseline profile");
         assert!(
-            !dev_off.profile().enabled().features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            !dev_off
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::FragmentShaderPixelInterlock),
             "pixel interlock must stay off unless feature bit 36 is set"
         );
         assert!(!dev_off.profile().fragment().pixel_interlock);
@@ -780,11 +910,19 @@ mod tests {
         on_p.feature_flags |= FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK;
         let (dev_on, _) = build_device(&on_p).expect("pixel interlock profile");
         assert!(
-            dev_on.profile().enabled().features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            dev_on
+                .profile()
+                .enabled()
+                .features
+                .contains(&VkFeature::FragmentShaderPixelInterlock),
             "bit 36 must enable VkFeature::FragmentShaderPixelInterlock"
         );
         assert!(
-            dev_on.profile().enabled().extensions.contains(&VkExtension::ExtFragmentShaderInterlock),
+            dev_on
+                .profile()
+                .enabled()
+                .extensions
+                .contains(&VkExtension::ExtFragmentShaderInterlock),
             "bit 36 must enable VK_EXT_fragment_shader_interlock"
         );
         assert!(dev_on.profile().fragment().pixel_interlock);
@@ -804,5 +942,67 @@ mod tests {
         let mut no_bda = p;
         no_bda.feature_flags &= !FEAT_BUFFER_DEVICE_ADDRESS;
         assert!(build_device(&no_bda).is_err());
+    }
+
+    #[test]
+    fn cooperative_matrix_default_on_and_kill_switch_disables() {
+        let _write = WMMA_ENV_LOCK.write().unwrap();
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("GARNET_NO_SIMD_WMMA", v),
+                    None => std::env::remove_var("GARNET_NO_SIMD_WMMA"),
+                }
+            }
+        }
+        let _reset = EnvReset(std::env::var_os("GARNET_NO_SIMD_WMMA"));
+
+        let mut p = GarnetxV4DeviceProfile::default_radv();
+        p.feature_flags |= FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16;
+
+        std::env::remove_var("GARNET_NO_SIMD_WMMA");
+        let (dev_on, ex_on) = build_device(&p).expect("wmma enabled");
+        assert!(!ex_on.simd_wmma_disabled);
+        assert!(dev_on
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::CooperativeMatrix));
+        assert!(dev_on
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderBFloat16Type));
+        assert!(dev_on
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderBFloat16CooperativeMatrix));
+        let fp_on = profile_fingerprint_bytes(&dev_on, ex_on);
+
+        std::env::set_var("GARNET_NO_SIMD_WMMA", "1");
+        let (dev_off, ex_off) = build_device(&p).expect("wmma kill-switched");
+        assert!(ex_off.simd_wmma_disabled);
+        assert!(!dev_off
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::CooperativeMatrix));
+        assert!(!dev_off
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderBFloat16CooperativeMatrix));
+        assert!(dev_off
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderBFloat16Type));
+        let fp_off = profile_fingerprint_bytes(&dev_off, ex_off);
+        assert_ne!(
+            fp_on, fp_off,
+            "kill-switch must invalidate cache fingerprint"
+        );
     }
 }
