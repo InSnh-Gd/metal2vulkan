@@ -50,9 +50,20 @@ pub const FEAT_SHADER_FLOAT8: u64 = 1 << 33;
 pub const FEAT_FRAGMENT_SHADER_BARYCENTRIC: u64 = 1 << 34;
 pub const FEAT_SHADER_RESOURCE_RESIDENCY: u64 = 1 << 35;
 pub const FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK: u64 = 1 << 36;
+pub const FEAT_SHADER_SPLIT_BARRIER: u64 = 1 << 37;
+pub const FEAT_GARNET_SWMMAC: u64 = 1 << 38;
+pub const FEAT_INT_DOT_PRODUCT: u64 = 1 << 39;
+/// Inverted opt-out polarity (0 = `ShaderStorageImageMultisample` enabled, default on RDNA 4).
+pub const FEAT_NO_STORAGE_IMAGE_MULTISAMPLE: u64 = 1 << 40;
+pub const FEAT_DYNAMIC_RENDERING_LOCAL_READ: u64 = 1 << 41;
 
-const KNOWN_FEATURE_MASK: u64 = (1 << 37) - 1;
-const FEAT_MATRIX_MASK: u64 = FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
+const KNOWN_FEATURE_MASK: u64 = (1 << 42) - 1;
+const FEAT_MATRIX_MASK: u64 = FEAT_COOPERATIVE_MATRIX
+    | FEAT_SHADER_BFLOAT16
+    | FEAT_SHADER_FLOAT8
+    | FEAT_SHADER_SPLIT_BARRIER
+    | FEAT_GARNET_SWMMAC
+    | FEAT_INT_DOT_PRODUCT;
 
 /// Garnet-specific device profile flags outside upstream `metal2vulkan::device::Device`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -242,7 +253,6 @@ pub fn build_device(
         VkFeature::SamplerFilterMinmax,
         VkFeature::SamplerMirrorClampToEdge,
         VkFeature::ShaderStorageImageExtendedFormats,
-        VkFeature::ShaderStorageImageMultisample,
         VkFeature::ShaderDemoteToHelperInvocation,
         VkFeature::ShaderTerminateInvocation,
         VkFeature::ExtendedDynamicState,
@@ -513,6 +523,22 @@ pub fn build_device(
             &mut extensions,
             api,
             VkFeature::FragmentShaderPixelInterlock,
+        );
+    }
+    if (f & FEAT_NO_STORAGE_IMAGE_MULTISAMPLE) == 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderStorageImageMultisample,
+        );
+    }
+    if (f & FEAT_DYNAMIC_RENDERING_LOCAL_READ) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::DynamicRenderingLocalRead,
         );
     }
     let no_simd_wmma = simd_wmma_disabled();
@@ -864,7 +890,7 @@ mod tests {
             "WMMA_VERSION must fold into fingerprint"
         );
 
-        // Each matrix feature bit (31..=33) must validate and yield a distinct fingerprint.
+        // Each extended feature bit (31..=41) must validate and yield a distinct fingerprint.
         let mut seen = vec![fp_base];
         for bit in [
             FEAT_COOPERATIVE_MATRIX,
@@ -873,6 +899,11 @@ mod tests {
             FEAT_FRAGMENT_SHADER_BARYCENTRIC,
             FEAT_SHADER_RESOURCE_RESIDENCY,
             FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK,
+            FEAT_SHADER_SPLIT_BARRIER,
+            FEAT_GARNET_SWMMAC,
+            FEAT_INT_DOT_PRODUCT,
+            FEAT_NO_STORAGE_IMAGE_MULTISAMPLE,
+            FEAT_DYNAMIC_RENDERING_LOCAL_READ,
             FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8,
         ] {
             let mut p = base_p;
@@ -886,9 +917,9 @@ mod tests {
             seen.push(fp);
         }
 
-        // Unknown feature bits above bit 36 remain rejected.
+        // Unknown feature bits above bit 41 remain rejected.
         let mut bad = base_p;
-        bad.feature_flags |= 1u64 << 37;
+        bad.feature_flags |= 1u64 << 42;
         assert!(bad.validate().is_err());
     }
 

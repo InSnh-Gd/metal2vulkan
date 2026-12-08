@@ -62,6 +62,11 @@ extern "C" {
 #define GARNETX_V4_FEAT_FRAGMENT_SHADER_BARYCENTRIC  (1ull << 34)
 #define GARNETX_V4_FEAT_SHADER_RESOURCE_RESIDENCY    (1ull << 35)
 #define GARNETX_V4_FEAT_FRAGMENT_SHADER_PIXEL_INTERLOCK (1ull << 36)
+#define GARNETX_V4_FEAT_SHADER_SPLIT_BARRIER            (1ull << 37)
+#define GARNETX_V4_FEAT_GARNET_SWMMAC                   (1ull << 38)
+#define GARNETX_V4_FEAT_INT_DOT_PRODUCT                 (1ull << 39)
+#define GARNETX_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE    (1ull << 40)
+#define GARNETX_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ    (1ull << 41)
 
 /* GarnetxV4CompileOptions::flags bits */
 #define GARNETX_V4_OPT_OPENCL_MODE       (1u << 0)
@@ -87,10 +92,29 @@ extern "C" {
 #define GARNETX_V4_RT_STAGE_ANY_HIT              1u
 #define GARNETX_V4_RT_STAGE_CALLABLE             2u
 
-/* Vertex descriptor limits & dynamic stride sentinel */
+/* Vertex / compute stage-input descriptor limits & dynamic stride sentinel */
 #define GARNETX_V4_MAX_VERTEX_LAYOUTS            31u
 #define GARNETX_V4_MAX_VERTEX_ATTRIBUTES         31u
 #define GARNETX_V4_STRIDE_DYNAMIC                0xFFFFFFFFu
+
+/* MTLStepFunction raw values (0..4 match MTLVertexStepFunction; 5..8 are compute stage-in). */
+#define GARNETX_V4_STEP_CONSTANT                 0u
+#define GARNETX_V4_STEP_PER_VERTEX               1u
+#define GARNETX_V4_STEP_PER_INSTANCE             2u
+#define GARNETX_V4_STEP_PER_PATCH                3u
+#define GARNETX_V4_STEP_PER_PATCH_CONTROL_POINT  4u
+#define GARNETX_V4_STEP_THREAD_POS_IN_GRID_X     5u
+#define GARNETX_V4_STEP_THREAD_POS_IN_GRID_Y     6u
+#define GARNETX_V4_STEP_THREAD_POS_IN_GRID_X_IDX 7u
+#define GARNETX_V4_STEP_THREAD_POS_IN_GRID_Y_IDX 8u
+
+/* Compute stageInputDescriptor index metadata packed into GarnetxV4VertexDescriptor::reserved:
+ *   bits [0..4] = indexBufferIndex (0..30)
+ *   bit  [8]    = indexType (0 = MTLIndexTypeUInt16, 1 = MTLIndexTypeUInt32). */
+#define GARNETX_V4_STAGE_IN_INDEX_BUF_MASK       0x1Fu
+#define GARNETX_V4_STAGE_IN_INDEX_TYPE_SHIFT     8u
+#define GARNETX_V4_STAGE_IN_INDEX_TYPE_MASK      0x1u
+#define GARNETX_V4_STAGE_IN_RESERVED_VALID_MASK  0x11Fu
 
 typedef struct GarnetxV4VertexBufferLayout {
     uint32_t buffer_index;
