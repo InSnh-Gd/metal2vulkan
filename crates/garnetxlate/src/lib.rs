@@ -52,6 +52,8 @@ pub const GARNETX_V4_OPT_RT_CURVES: u32 = 1 << 3;
 pub const GARNETX_V4_OPT_RT_MOTION: u32 = 1 << 4;
 pub const GARNETX_V4_OPT_RT_IFT: u32 = 1 << 5;
 pub const GARNETX_V4_OPT_NO_FOLD_MATMUL2D: u32 = 1 << 6;
+/// Reserved host option bit; ignored by translator.
+pub const GARNETX_V4_OPT_NATIVE_FASTPATH: u32 = 1 << 7;
 
 pub const GARNETX_V4_MAX_VERTEX_LAYOUTS: u32 = 31;
 pub const GARNETX_V4_MAX_VERTEX_ATTRIBUTES: u32 = 31;
@@ -654,6 +656,7 @@ struct CachedDecoded {
     decoded: Arc<metal2vulkan_air::Decoded>,
     caps: air_inspect::AirCapabilitySummary,
     has_matmul2d_decl: bool,
+    has_conv2d_decl: bool,
 }
 
 struct CachedModule {
@@ -699,12 +702,15 @@ impl CachedModule {
                 let caps = air_inspect::summarize_decoded(&decoded);
                 let has_matmul2d_decl =
                     garnet_wmma_spv::air_match::has_matmul2d_decl(decoded.module.parts());
+                let has_conv2d_decl =
+                    garnet_wmma_spv::conv2d::air_match::has_conv2d_decl(decoded.module.parts());
                 Ok(Self {
                     library,
                     whole: Some(CachedDecoded {
                         decoded,
                         caps,
                         has_matmul2d_decl,
+                        has_conv2d_decl,
                     }),
                     slots: Box::new([]),
                 })
@@ -741,10 +747,13 @@ impl CachedModule {
         let caps = air_inspect::summarize_decoded(&decoded);
         let has_matmul2d_decl =
             garnet_wmma_spv::air_match::has_matmul2d_decl(decoded.module.parts());
+        let has_conv2d_decl =
+            garnet_wmma_spv::conv2d::air_match::has_conv2d_decl(decoded.module.parts());
         let cd = CachedDecoded {
             decoded,
             caps,
             has_matmul2d_decl,
+            has_conv2d_decl,
         };
         let _ = slot.set(cd.clone());
         Ok(cd)
@@ -1005,16 +1014,18 @@ fn try_emit_matmul2d_from_decoded(
     prof: &GarnetxV4DeviceProfile,
 ) -> Result<(Vec<u8>, Vec<u8>), (i32, String)> {
     check_matmul2d_profile(prof, None)?;
-    let matched = garnet_wmma_spv::air_match::match_module(decoded.module.parts(), entry)
+    let mut matched = garnet_wmma_spv::air_match::match_module(decoded.module.parts(), entry)
         .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-    emit_matched_matmul2d(&matched, prof)
+    emit_matched_matmul2d(&mut matched, prof)
 }
 
 fn emit_matched_matmul2d(
-    matched: &garnet_wmma_spv::air_match::MatchedKernel,
+    matched: &mut garnet_wmma_spv::air_match::MatchedKernel,
     prof: &GarnetxV4DeviceProfile,
 ) -> Result<(Vec<u8>, Vec<u8>), (i32, String)> {
     check_matmul2d_profile(prof, Some(matched.spec.ty))?;
+    matched.spec.use_split_barrier =
+        (prof.feature_flags & device_profile::FEAT_SHADER_SPLIT_BARRIER) != 0;
 
     let local_x = matched.spec.tile.local_size()[0];
     if prof.max_compute_workgroup_invocations > 0
@@ -1056,6 +1067,161 @@ fn emit_matched_matmul2d(
     Ok((spv, meta))
 }
 
+fn try_emit_conv2d_from_decoded(
+    decoded: &metal2vulkan_air::Decoded,
+    entry: Option<&str>,
+    prof: &GarnetxV4DeviceProfile,
+) -> Result<(Vec<u8>, Vec<u8>), (i32, String)> {
+    check_matmul2d_profile(prof, None)?;
+    let matched =
+        garnet_wmma_spv::conv2d::air_match::match_conv2d_module(decoded.module.parts(), entry)
+            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    emit_matched_conv2d(&matched, prof)
+}
+
+fn emit_matched_conv2d(
+    matched: &garnet_wmma_spv::conv2d::air_match::MatchedConv2d,
+    prof: &GarnetxV4DeviceProfile,
+) -> Result<(Vec<u8>, Vec<u8>), (i32, String)> {
+    check_matmul2d_profile(prof, Some(matched.spec.ty))?;
+
+    let local_x = matched.spec.local_size()[0];
+    if prof.max_compute_workgroup_invocations > 0
+        && local_x > prof.max_compute_workgroup_invocations
+    {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!(
+                "local_size.x {local_x} exceeds max_compute_workgroup_invocations {}",
+                prof.max_compute_workgroup_invocations
+            ),
+        ));
+    }
+    if prof.max_compute_workgroup_size_x > 0 && local_x > prof.max_compute_workgroup_size_x {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!(
+                "local_size.x {local_x} exceeds max_compute_workgroup_size_x {}",
+                prof.max_compute_workgroup_size_x
+            ),
+        ));
+    }
+    let lds_alloc = matched.spec.lds_bytes();
+    if prof.max_compute_shared_memory_size > 0 && lds_alloc > prof.max_compute_shared_memory_size {
+        return Err((
+            GARNETX_RC_REFUSED,
+            format!(
+                "shared memory {lds_alloc} B exceeds max_compute_shared_memory_size {} B",
+                prof.max_compute_shared_memory_size
+            ),
+        ));
+    }
+
+    let emitted = garnet_wmma_spv::conv2d::emit_conv2d(&matched.spec)
+        .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
+    let spv = emitted.to_bytes();
+    let meta = metadata::serialize_conv2d_wmma_meta(&matched.spec, &emitted, prof)
+        .map_err(|e| (GARNETX_RC_REFUSED, e))?;
+    Ok((spv, meta))
+}
+
+fn try_emit_marker_from_decoded(
+    decoded: &metal2vulkan_air::Decoded,
+    entry: &str,
+    prof: &GarnetxV4DeviceProfile,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if !garnet_wmma_spv::swmmac::is_marker_entry_name(entry) {
+        return None;
+    }
+    let sg_min = if prof.min_subgroup_size > 0 {
+        prof.min_subgroup_size
+    } else {
+        32
+    };
+    let sg_max = if prof.max_subgroup_size > 0 {
+        prof.max_subgroup_size
+    } else {
+        64
+    };
+    if sg_min > 32 || sg_max < 32 {
+        return None;
+    }
+    let req_common = device_profile::FEAT_SUBGROUP_SIZE_CONTROL
+        | device_profile::FEAT_COMPUTE_FULL_SUBGROUPS
+        | device_profile::FEAT_VULKAN_MEMORY_MODEL
+        | device_profile::FEAT_SHADER_INT64;
+    if (prof.feature_flags & req_common) != req_common {
+        return None;
+    }
+    let check_limits = |local_x: u32, lds_bytes: u32| -> bool {
+        if prof.max_compute_workgroup_invocations > 0
+            && local_x > prof.max_compute_workgroup_invocations
+        {
+            return false;
+        }
+        if prof.max_compute_workgroup_size_x > 0 && local_x > prof.max_compute_workgroup_size_x {
+            return false;
+        }
+        if prof.max_compute_shared_memory_size > 0 && lds_bytes > prof.max_compute_shared_memory_size
+        {
+            return false;
+        }
+        true
+    };
+
+    match garnet_wmma_spv::swmmac::match_marker_module(decoded.module.parts(), Some(entry))? {
+        garnet_wmma_spv::swmmac::MarkerKind::Fp8Dense(mut spec) => {
+            let need = device_profile::FEAT_COOPERATIVE_MATRIX
+                | device_profile::FEAT_SHADER_FLOAT8
+                | device_profile::FEAT_STORAGE_8BIT
+                | device_profile::FEAT_SHADER_INT8;
+            if (prof.feature_flags & need) != need {
+                return None;
+            }
+            if !check_limits(spec.local_size()[0], spec.lds_bytes()) {
+                return None;
+            }
+            spec.use_split_barrier =
+                (prof.feature_flags & device_profile::FEAT_SHADER_SPLIT_BARRIER) != 0;
+            let emitted = garnet_wmma_spv::swmmac::emit_fp8_dense(&spec).ok()?;
+            let spv = emitted.to_bytes();
+            let meta = metadata::serialize_marker_wmma_meta(
+                &spec.entry,
+                &[0, 1, 2, 3],
+                &emitted,
+                prof,
+            )
+            .ok()?;
+            Some((spv, meta))
+        }
+        garnet_wmma_spv::swmmac::MarkerKind::Sparse24(spec) => {
+            let mut need = device_profile::FEAT_GARNET_SWMMAC;
+            if spec.op.in_elem_bytes() == 2 || spec.op.out_elem_bytes() == 2 {
+                need |= device_profile::FEAT_STORAGE_16BIT | device_profile::FEAT_SHADER_INT16;
+            }
+            if spec.op.in_elem_bytes() == 1 {
+                need |= device_profile::FEAT_STORAGE_8BIT | device_profile::FEAT_SHADER_INT8;
+            }
+            if (prof.feature_flags & need) != need {
+                return None;
+            }
+            if !check_limits(spec.local_size()[0], spec.lds_bytes()) {
+                return None;
+            }
+            let emitted = garnet_wmma_spv::swmmac::emit_swmmac(&spec).ok()?;
+            let spv = emitted.to_bytes();
+            let meta = metadata::serialize_marker_wmma_meta(
+                &spec.entry,
+                &[0, 1, 2, 3, 4],
+                &emitted,
+                prof,
+            )
+            .ok()?;
+            Some((spv, meta))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn translate_stage_core(
     entry_mod: &CachedModule,
@@ -1090,20 +1256,62 @@ fn translate_stage_core(
         None
     };
 
-    // Folded Metal 4 matmul2d WMMA fast path on the already-decoded module.
-    if stage == FunctionStage::Kernel
+    // Whole-kernel WMMA fast-path arbitration (strict priority order):
+    //   1. Dense Metal 4 `mpp::tensor_ops::matmul2d` (`garnet_wmma_spv::air_match`) when
+    //      `entry_cd.has_matmul2d_decl` and the profile passes cooperative-matrix + type checks
+    //      (`FEAT_SHADER_SPLIT_BARRIER` bit 37 enables split-barrier pipelining and degrades
+    //      cleanly to legacy `OpControlBarrier` when unset).
+    //   2. Portable marker fast paths (`garnet_wmma_spv::swmmac::is_marker_entry_name`):
+    //      - 2:4 structured-sparse SWMMAC (`garnet_sparse_gemm_2_4_*`), gated on
+    //        `FEAT_GARNET_SWMMAC` (bit 38); missing bit 38 degrades cleanly to generic lowering
+    //        of the portable kernel body rather than rejecting the kernel.
+    //      - FP8 dense GEMM (`garnet_fp8_gemm_*`), gated on `FEAT_COOPERATIVE_MATRIX |
+    //        FEAT_SHADER_FLOAT8` (bit 33); missing bit 33 degrades cleanly to generic lowering,
+    //        and missing bit 37 degrades cleanly to legacy barriers.
+    //   3. Metal 4 `mpp::tensor_ops::convolution2d` (`garnet_wmma_spv::conv2d`) when
+    //      `entry_cd.has_conv2d_decl` and the profile passes cooperative-matrix + type checks.
+    //   4. When any fast path refuses (`GARNETX_RC_REFUSED`), required feature bits are absent,
+    //      or `GARNETX_V4_OPT_NO_FOLD_MATMUL2D` is set, execution falls through to generic
+    //      lowering (`canon/conv2d.rs` for `mpp::tensor_ops::convolution2d` and
+    //      `wmma_coalesce.rs` for Metal 3 `simdgroup_matrix_8x8`).
+    let allow_wmma_fastpath = stage == FunctionStage::Kernel
         && !standalone_forced
         && !wide_buffers
         && !open_cl
         && !no_fold_matmul2d
         && stage_input.is_none()
         && options.raster_samples == 0
-        && linked_entries.is_empty()
+        && linked_entries.is_empty();
+
+    if allow_wmma_fastpath
         && entry_cd.has_matmul2d_decl
         && check_matmul2d_profile(raw_profile, None).is_ok()
     {
         if let Ok((spv, meta)) =
             try_emit_matmul2d_from_decoded(&entry_cd.decoded, Some(&func_name), raw_profile)
+        {
+            alloc_out_buffer(spv, out_spv, out_spv_len);
+            alloc_out_buffer(meta, out_meta, out_meta_len);
+            return Ok(());
+        }
+    }
+
+    if allow_wmma_fastpath {
+        if let Some((spv, meta)) =
+            try_emit_marker_from_decoded(&entry_cd.decoded, &func_name, raw_profile)
+        {
+            alloc_out_buffer(spv, out_spv, out_spv_len);
+            alloc_out_buffer(meta, out_meta, out_meta_len);
+            return Ok(());
+        }
+    }
+
+    if allow_wmma_fastpath
+        && entry_cd.has_conv2d_decl
+        && check_matmul2d_profile(raw_profile, None).is_ok()
+    {
+        if let Ok((spv, meta)) =
+            try_emit_conv2d_from_decoded(&entry_cd.decoded, Some(&func_name), raw_profile)
         {
             alloc_out_buffer(spv, out_spv, out_spv_len);
             alloc_out_buffer(meta, out_meta, out_meta_len);
@@ -1572,13 +1780,25 @@ pub unsafe extern "C" fn garnetx_v4_translate_matmul2d(
 
         check_matmul2d_profile(&prof, None)?;
 
-        let matched = garnet_wmma_spv::air_match::match_air_bytes(air_bytes, name)
-            .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
-
-        let (spv, meta) = emit_matched_matmul2d(&matched, &prof)?;
-        alloc_out_buffer(spv, out_spv, out_spv_len);
-        alloc_out_buffer(meta, out_meta, out_meta_len);
-        Ok(())
+        match garnet_wmma_spv::air_match::match_air_bytes(air_bytes, name) {
+            Ok(mut matched) => {
+                let (spv, meta) = emit_matched_matmul2d(&mut matched, &prof)?;
+                alloc_out_buffer(spv, out_spv, out_spv_len);
+                alloc_out_buffer(meta, out_meta, out_meta_len);
+                Ok(())
+            }
+            Err(mm_err) => {
+                let Ok(matched) =
+                    garnet_wmma_spv::conv2d::air_match::match_conv2d_air_bytes(air_bytes, name)
+                else {
+                    return Err((GARNETX_RC_REFUSED, mm_err.to_string()));
+                };
+                let (spv, meta) = emit_matched_conv2d(&matched, &prof)?;
+                alloc_out_buffer(spv, out_spv, out_spv_len);
+                alloc_out_buffer(meta, out_meta, out_meta_len);
+                Ok(())
+            }
+        }
     })
 }
 
@@ -2480,7 +2700,7 @@ mod tests {
         out.stdout
     }
 
-    fn check_spv_header_and_val(spv: &[u8]) {
+    fn check_spv_header_and_val_env(spv: &[u8], target_env: &str) {
         assert!(spv.len() >= 20 && (spv.len() & 3) == 0);
         let magic = u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]);
         let version = u32::from_le_bytes([spv[4], spv[5], spv[6], spv[7]]);
@@ -2490,7 +2710,7 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
         if let Ok(mut child) = Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3", "-"])
+            .args(["--target-env", target_env, "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2500,10 +2720,14 @@ mod tests {
             let out = child.wait_with_output().unwrap();
             assert!(
                 out.status.success(),
-                "spirv-val failed:\n{}",
+                "spirv-val ({target_env}) failed:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    fn check_spv_header_and_val(spv: &[u8]) {
+        check_spv_header_and_val_env(spv, "vulkan1.3");
     }
 
     fn f1_matmul2d_ll(
@@ -2851,8 +3075,8 @@ exit:
         assert_eq!(mj["kernel_dispatch"], "Workgroups");
         assert_eq!(mj["local_size"], serde_json::json!([128, 1, 1]));
         assert_eq!(mj["wmma"]["version"], garnet_wmma_spv::WMMA_VERSION);
-        assert_eq!(mj["wmma"]["tier"], "B");
-        assert_eq!(mj["wmma"]["tile"], serde_json::json!([64, 64, 32]));
+        assert_eq!(mj["wmma"]["tier"], "B-direct");
+        assert_eq!(mj["wmma"]["tile"], serde_json::json!([64, 64, 64]));
         assert_eq!(mj["bindings"].as_array().unwrap().len(), 3);
         garnetx_free(spv, spv_len);
         garnetx_free(meta, meta_len);
@@ -2977,7 +3201,7 @@ exit:
         let mj_fp8: serde_json::Value =
             serde_json::from_slice(unsafe { slice::from_raw_parts(meta, meta_len) }).unwrap();
         assert_eq!(mj_fp8["tensor_matrix"], "e4m3");
-        assert_eq!(mj_fp8["wmma"]["tier"], "B");
+        assert_eq!(mj_fp8["wmma"]["tier"], "B-direct");
         assert_eq!(mj_fp8["wmma"]["tile"], serde_json::json!([32, 32, 64]));
         garnetx_free(spv, spv_len);
         garnetx_free(meta, meta_len);
@@ -4989,5 +5213,768 @@ entry:
             .expect("deadline")
             .saturating_duration_since(now);
         assert!(rem_custom <= Duration::from_secs(3));
+    }
+
+    fn spv_has_opcode(bytes: &[u8], target_op: u16) -> bool {
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let head = words[idx];
+            let count = (head >> 16) as usize;
+            let op = (head & 0xFFFF) as u16;
+            if op == target_op {
+                return true;
+            }
+            idx += count;
+        }
+        false
+    }
+
+    fn translate_stage_ok(
+        bc: &[u8],
+        entry: &str,
+        prof: &GarnetxV4DeviceProfile,
+        opts: &GarnetxV4CompileOptions,
+    ) -> (Vec<u8>, Vec<u8>, serde_json::Value) {
+        let (mut s, mut sl, mut m, mut ml) = (ptr::null_mut(), 0usize, ptr::null_mut(), 0usize);
+        let mut err = [0 as c_char; 512];
+        let rc = garnetx_v4_translate_stage(
+            bc.as_ptr(),
+            bc.len(),
+            entry.as_ptr(),
+            entry.len(),
+            ptr::null(),
+            0,
+            prof,
+            opts,
+            &mut s,
+            &mut sl,
+            &mut m,
+            &mut ml,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc,
+            GARNETX_RC_OK,
+            "translate_stage({entry}) failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        let spv_vec = unsafe { slice::from_raw_parts(s, sl) }.to_vec();
+        let meta_bytes = unsafe { slice::from_raw_parts(m, ml) }.to_vec();
+        let meta_val: serde_json::Value =
+            serde_json::from_slice(&meta_bytes).expect("valid meta JSON");
+        garnetx_free(s, sl);
+        garnetx_free(m, ml);
+        (spv_vec, meta_bytes, meta_val)
+    }
+
+    #[test]
+    fn translate_conv2d_dual_tier_wmma_and_fallback_validate_with_spirv_val() {
+        const LL: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+%"desc" = type <{ <4 x i32>, <4 x i32>, <2 x i32>, i32, i32, <2 x i32>, <2 x i32>, i32, i8, [3 x i8], i32, [4 x i8] }>
+%"th" = type { ptr addrspace(1) }
+
+@d_f16 = internal constant { <4 x i32>, <4 x i32>, <2 x i32>, i32, i32, <2 x i32>, <2 x i32>, i32, i8, i32 } {
+  <4 x i32> <i32 16, i32 8, i32 8, i32 1>,
+  <4 x i32> <i32 16, i32 10, i32 10, i32 1>,
+  <2 x i32> <i32 3, i32 3>, i32 0, i32 0,
+  <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>,
+  i32 1, i8 0, i32 0
+}
+
+@d_f32 = internal constant { <4 x i32>, <4 x i32>, <2 x i32>, i32, i32, <2 x i32>, <2 x i32>, i32, i8, i32 } {
+  <4 x i32> <i32 16, i32 8, i32 8, i32 1>,
+  <4 x i32> <i32 16, i32 10, i32 10, i32 1>,
+  <2 x i32> <i32 3, i32 3>, i32 0, i32 0,
+  <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>,
+  i32 1, i8 0, i32 0
+}
+
+declare void @__tensorops_impl_convolution2d_op_run_dv_f16_dv_f16_dv_f32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr) section "air.externally_defined"
+declare void @__tensorops_impl_convolution2d_op_run_dv_f32_dv_f32_dv_f32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr) section "air.externally_defined"
+
+define void @conv_f16_wmma(ptr addrspace(1) %s, ptr addrspace(1) %w, ptr addrspace(1) %d) {
+entry:
+  %off = alloca <2 x i32>, align 8
+  %ts = alloca %"th", align 8
+  %tw = alloca %"th", align 8
+  %td = alloca %"th", align 8
+  store ptr addrspace(1) %s, ptr %ts, align 8
+  store ptr addrspace(1) %w, ptr %tw, align 8
+  store ptr addrspace(1) %d, ptr %td, align 8
+  store <2 x i32> zeroinitializer, ptr %off, align 8
+  call void @__tensorops_impl_convolution2d_op_run_dv_f16_dv_f16_dv_f32(ptr @d_f16, ptr %ts, i32 0, ptr %tw, i32 0, ptr %td, i32 0, i32 128, ptr %off)
+  ret void
+}
+
+define void @conv_f32_fallback(ptr addrspace(1) %s, ptr addrspace(1) %w, ptr addrspace(1) %d) {
+entry:
+  %off = alloca <2 x i32>, align 8
+  %ts = alloca %"th", align 8
+  %tw = alloca %"th", align 8
+  %td = alloca %"th", align 8
+  store ptr addrspace(1) %s, ptr %ts, align 8
+  store ptr addrspace(1) %w, ptr %tw, align 8
+  store ptr addrspace(1) %d, ptr %td, align 8
+  store <2 x i32> zeroinitializer, ptr %off, align 8
+  call void @__tensorops_impl_convolution2d_op_run_dv_f32_dv_f32_dv_f32(ptr @d_f32, ptr %ts, i32 0, ptr %tw, i32 0, ptr %td, i32 0, i32 128, ptr %off)
+  ret void
+}
+
+!air.kernel = !{!0, !10}
+!0 = !{ptr @conv_f16_wmma, !1, !2}
+!10 = !{ptr @conv_f32_fallback, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>"}
+!4 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>"}
+!5 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>"}
+"#;
+        let bc = assemble_ir_to_bitcode(LL);
+        let mut prof = GarnetxV4DeviceProfile::default_radv();
+        prof.feature_flags |= device_profile::FEAT_COOPERATIVE_MATRIX
+            | device_profile::FEAT_SHADER_BFLOAT16
+            | device_profile::FEAT_SUBGROUP_SIZE_CONTROL
+            | device_profile::FEAT_COMPUTE_FULL_SUBGROUPS;
+        prof.min_subgroup_size = 32;
+        prof.max_subgroup_size = 32;
+        prof.max_compute_workgroup_invocations = 1024;
+        prof.max_compute_workgroup_size_x = 1024;
+        prof.max_compute_shared_memory_size = 65536;
+
+        let mut err = [0 as c_char; 512];
+        // 1. FP16 conv2d -> direct WMMA entry point succeeds and validates with spirv-val.
+        let (mut spv, mut slen, mut meta, mut mlen) =
+            (ptr::null_mut(), 0usize, ptr::null_mut(), 0usize);
+        let rc = unsafe {
+            garnetx_v4_translate_matmul2d(
+                bc.as_ptr(),
+                bc.len(),
+                b"conv_f16_wmma".as_ptr(),
+                b"conv_f16_wmma".len(),
+                &prof,
+                &mut spv,
+                &mut slen,
+                &mut meta,
+                &mut mlen,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            GARNETX_RC_OK,
+            "conv_f16_wmma failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        let direct_spv = unsafe { slice::from_raw_parts(spv, slen) }.to_vec();
+        let direct_meta = unsafe { slice::from_raw_parts(meta, mlen) }.to_vec();
+        check_spv_header_and_val(&direct_spv);
+        let mj: serde_json::Value = serde_json::from_slice(&direct_meta).expect("meta");
+        assert_eq!(mj["wmma"]["op"], "convolution2d");
+        garnetx_free(spv, slen);
+        garnetx_free(meta, mlen);
+
+        // 2. FP16 conv2d through translate_stage folds identically to WMMA, while
+        //    GARNETX_V4_OPT_NO_FOLD_MATMUL2D and missing FEAT_COOPERATIVE_MATRIX fall back
+        //    cleanly to generic canon/conv2d lowering.
+        let default_opts = GarnetxV4CompileOptions::default();
+        let (folded_spv, folded_meta, folded_mj) =
+            translate_stage_ok(&bc, "conv_f16_wmma", &prof, &default_opts);
+        assert_eq!(folded_spv, direct_spv);
+        assert_eq!(folded_meta, direct_meta);
+        assert_eq!(folded_mj["wmma"]["op"], "convolution2d");
+
+        let no_fold_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_NO_FOLD_MATMUL2D,
+            ..GarnetxV4CompileOptions::default()
+        };
+        let (generic_spv, _, generic_mj) =
+            translate_stage_ok(&bc, "conv_f16_wmma", &prof, &no_fold_opts);
+        check_spv_header_and_val(&generic_spv);
+        assert!(generic_mj.get("wmma").is_none());
+
+        let mut no_cm_prof = prof;
+        no_cm_prof.feature_flags &= !device_profile::FEAT_COOPERATIVE_MATRIX;
+        let (degraded_spv, _, degraded_mj) =
+            translate_stage_ok(&bc, "conv_f16_wmma", &no_cm_prof, &default_opts);
+        check_spv_header_and_val(&degraded_spv);
+        assert!(degraded_mj.get("wmma").is_none());
+
+        // 3. FP32 conv2d -> cleanly refused by WMMA fast path, succeeds via generic canon/conv2d.
+        let (mut spv2, mut slen2, mut meta2, mut mlen2) =
+            (ptr::null_mut(), 0usize, ptr::null_mut(), 0usize);
+        let rc_wmma = unsafe {
+            garnetx_v4_translate_matmul2d(
+                bc.as_ptr(),
+                bc.len(),
+                b"conv_f32_fallback".as_ptr(),
+                b"conv_f32_fallback".len(),
+                &prof,
+                &mut spv2,
+                &mut slen2,
+                &mut meta2,
+                &mut mlen2,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc_wmma, GARNETX_RC_REFUSED,
+            "FP32 conv2d must cleanly refuse WMMA"
+        );
+        let (spv_f32, _, mj_f32) =
+            translate_stage_ok(&bc, "conv_f32_fallback", &prof, &default_opts);
+        check_spv_header_and_val(&spv_f32);
+        assert!(mj_f32.get("wmma").is_none());
+
+        // 4. Optional external corpus validation when GARNET_CONV2D_PROBE_DIR is set.
+        if let Ok(dir) = std::env::var("GARNET_CONV2D_PROBE_DIR") {
+            let mut count = 0usize;
+            let mut wmma_hits = 0usize;
+            for entry in std::fs::read_dir(&dir).expect("read probe dir") {
+                let path = entry.expect("entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("air") {
+                    continue;
+                }
+                let air = std::fs::read(&path).expect("read air");
+                let (mut s, mut sl, mut m, mut ml) =
+                    (ptr::null_mut(), 0usize, ptr::null_mut(), 0usize);
+                let rc_w = unsafe {
+                    garnetx_v4_translate_matmul2d(
+                        air.as_ptr(),
+                        air.len(),
+                        ptr::null(),
+                        0,
+                        &prof,
+                        &mut s,
+                        &mut sl,
+                        &mut m,
+                        &mut ml,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                if rc_w == GARNETX_RC_OK {
+                    wmma_hits += 1;
+                    check_spv_header_and_val(unsafe { slice::from_raw_parts(s, sl) });
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "conv2d_f16_coop_dst.air")
+                    {
+                        let matched =
+                            garnet_wmma_spv::conv2d::air_match::match_conv2d_air_bytes(&air, None)
+                                .expect("coop_dst probe should match WMMA");
+                        assert_eq!(
+                            matched.spec.epilogue.len(),
+                            2,
+                            "coop_dst probe should fuse Bias1D + ReLU: {:?}",
+                            matched.spec.epilogue
+                        );
+                    }
+                    garnetx_free(s, sl);
+                    garnetx_free(m, ml);
+                }
+                let (mut s1, mut sl1, mut m1, mut ml1) =
+                    (ptr::null_mut(), 0usize, ptr::null_mut(), 0usize);
+                let rc_c = garnetx_v4_translate_stage(
+                    air.as_ptr(),
+                    air.len(),
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    &prof,
+                    &no_fold_opts,
+                    &mut s1,
+                    &mut sl1,
+                    &mut m1,
+                    &mut ml1,
+                    err.as_mut_ptr(),
+                    err.len(),
+                );
+                assert_eq!(
+                    rc_c,
+                    GARNETX_RC_OK,
+                    "generic conv2d lowering failed on {}: {}",
+                    path.display(),
+                    unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+                );
+                check_spv_header_and_val(unsafe { slice::from_raw_parts(s1, sl1) });
+                garnetx_free(s1, sl1);
+                garnetx_free(m1, ml1);
+                count += 1;
+            }
+            assert!(count >= 8, "expected at least 8 conv2d probes, got {count}");
+            assert!(
+                wmma_hits >= 7,
+                "expected >=7 WMMA conv2d hits, got {wmma_hits}/{count}"
+            );
+        }
+    }
+
+    #[test]
+    fn garnetx_v4_translate_matmul2d_split_barrier_gating_and_validation() {
+        let f1_ll = f1_matmul2d_ll(
+            "f1_sb_gemm",
+            64,
+            64,
+            0,
+            4,
+            "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
+            ["half", "half", "float"],
+        );
+        let f1_bc = assemble_ir_to_bitcode(&f1_ll);
+        let entry = b"f1_sb_gemm";
+
+        let mut base_prof = GarnetxV4DeviceProfile::default_radv();
+        base_prof.feature_flags |= device_profile::FEAT_COOPERATIVE_MATRIX;
+
+        let translate = |prof: &GarnetxV4DeviceProfile| -> (Vec<u8>, serde_json::Value) {
+            let mut spv: *mut u8 = ptr::null_mut();
+            let mut spv_len = 0usize;
+            let mut meta: *mut u8 = ptr::null_mut();
+            let mut meta_len = 0usize;
+            let mut err = [0i8; 512];
+            let rc = unsafe {
+                garnetx_v4_translate_matmul2d(
+                    f1_bc.as_ptr(),
+                    f1_bc.len(),
+                    entry.as_ptr(),
+                    entry.len(),
+                    prof,
+                    &mut spv,
+                    &mut spv_len,
+                    &mut meta,
+                    &mut meta_len,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(
+                rc,
+                GARNETX_RC_OK,
+                "translate_matmul2d failed: {}",
+                unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+            );
+            let spv_vec = unsafe { slice::from_raw_parts(spv, spv_len) }.to_vec();
+            let meta_val: serde_json::Value =
+                serde_json::from_slice(unsafe { slice::from_raw_parts(meta, meta_len) })
+                    .expect("valid meta JSON");
+            garnetx_free(spv, spv_len);
+            garnetx_free(meta, meta_len);
+            (spv_vec, meta_val)
+        };
+
+        // Without FEAT_SHADER_SPLIT_BARRIER: legacy OpControlBarrier only (Vulkan 1.3 valid).
+        let (spv_off, meta_off) = translate(&base_prof);
+        check_spv_header_and_val(&spv_off);
+        assert_eq!(meta_off["wmma"]["split_barrier"], false);
+        assert!(!spv_has_opcode(&spv_off, 6142));
+        assert!(!spv_has_opcode(&spv_off, 6143));
+
+        // With FEAT_SHADER_SPLIT_BARRIER: OpControlBarrierArriveEXT/WaitEXT (Vulkan 1.4 valid).
+        let mut sb_prof = base_prof;
+        sb_prof.feature_flags |= device_profile::FEAT_SHADER_SPLIT_BARRIER;
+        let (spv_on, meta_on) = translate(&sb_prof);
+        check_spv_header_and_val_env(&spv_on, "vulkan1.4");
+        assert_eq!(meta_on["wmma"]["split_barrier"], true);
+        assert!(spv_has_opcode(&spv_on, 6142));
+        assert!(spv_has_opcode(&spv_on, 6143));
+    }
+
+    #[test]
+    fn garnetx_v4_fp8_dense_and_sparse_swmmac_markers_route_and_fail_closed() {
+        // 1. Verify FEAT_GARNET_SWMMAC validates and shifts the cache profile fingerprint.
+        let base_prof = GarnetxV4DeviceProfile::default_radv();
+        let mut sw_prof = base_prof;
+        sw_prof.feature_flags |= device_profile::FEAT_GARNET_SWMMAC;
+        sw_prof
+            .validate()
+            .expect("FEAT_GARNET_SWMMAC must validate");
+        let fp_base = device_profile::profile_fingerprint_bytes(
+            &device_profile::build_device(&base_prof).unwrap().0,
+            device_profile::build_device(&base_prof).unwrap().1,
+        );
+        let fp_sw = device_profile::profile_fingerprint_bytes(
+            &device_profile::build_device(&sw_prof).unwrap().0,
+            device_profile::build_device(&sw_prof).unwrap().1,
+        );
+        assert_ne!(
+            fp_base, fp_sw,
+            "FEAT_GARNET_SWMMAC must alter profile fingerprint"
+        );
+
+        let opts = GarnetxV4CompileOptions::default();
+        let no_fold_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_NO_FOLD_MATMUL2D,
+            ..GarnetxV4CompileOptions::default()
+        };
+
+        // 2. FP8 dense marker with 4 StorageBuffers (0..3) and portable fallback body.
+        let fp8_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @garnet_fp8_gemm_e4m3_nt(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c, ptr addrspace(2) %p) {
+entry:
+  %v0 = load i8, ptr addrspace(1) %a, align 1
+  %v1 = load i8, ptr addrspace(1) %b, align 1
+  %v2 = load i32, ptr addrspace(2) %p, align 4
+  %z0 = zext i8 %v0 to i32
+  %z1 = zext i8 %v1 to i32
+  %s0 = add i32 %z0, %z1
+  %s1 = add i32 %s0, %v2
+  %f = sitofp i32 %s1 to float
+  store float %f, ptr addrspace(1) %c, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!10}
+!air.language_version = !{!11}
+!0 = !{ptr @garnet_fp8_gemm_e4m3_nt, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 28, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
+!10 = !{i32 2, i32 8, i32 0}
+!11 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+        let fp8_bc = assemble_ir_to_bitcode(fp8_ll);
+        let mut fp8_prof = GarnetxV4DeviceProfile::default_radv();
+        fp8_prof.feature_flags |=
+            device_profile::FEAT_COOPERATIVE_MATRIX | device_profile::FEAT_SHADER_FLOAT8;
+        let (spv_fp8, _, meta_fp8) =
+            translate_stage_ok(&fp8_bc, "garnet_fp8_gemm_e4m3_nt", &fp8_prof, &opts);
+        check_spv_header_and_val_env(&spv_fp8, "vulkan1.3");
+        assert_eq!(meta_fp8["wmma"]["tier"], "fp8-dense");
+        assert_eq!(meta_fp8["wmma"]["split_barrier"], false);
+        assert_eq!(meta_fp8["bind_plan"]["set0"].as_array().unwrap().len(), 4);
+        assert!(
+            spv_has_opcode(&spv_fp8, 4459),
+            "expected CoopMatMulAddKHR for FP8 dense"
+        );
+
+        // FP8 dense + FEAT_SHADER_SPLIT_BARRIER enables split-barrier pipelining (Vulkan 1.4).
+        let mut fp8_sb_prof = fp8_prof;
+        fp8_sb_prof.feature_flags |= device_profile::FEAT_SHADER_SPLIT_BARRIER;
+        let (spv_fp8_sb, _, meta_fp8_sb) =
+            translate_stage_ok(&fp8_bc, "garnet_fp8_gemm_e4m3_nt", &fp8_sb_prof, &opts);
+        check_spv_header_and_val_env(&spv_fp8_sb, "vulkan1.4");
+        assert_eq!(meta_fp8_sb["wmma"]["split_barrier"], true);
+        assert!(spv_has_opcode(&spv_fp8_sb, 6142));
+        assert!(spv_has_opcode(&spv_fp8_sb, 6143));
+
+        // Without FEAT_SHADER_FLOAT8 (bit 33) -> clean fallback to portable body.
+        let mut no_fp8_prof = GarnetxV4DeviceProfile::default_radv();
+        no_fp8_prof.feature_flags |= device_profile::FEAT_COOPERATIVE_MATRIX;
+        let (spv_fp8_fb, _, meta_fp8_fb) =
+            translate_stage_ok(&fp8_bc, "garnet_fp8_gemm_e4m3_nt", &no_fp8_prof, &opts);
+        check_spv_header_and_val(&spv_fp8_fb);
+        assert!(meta_fp8_fb.get("wmma").is_none());
+        assert!(!spv_has_opcode(&spv_fp8_fb, 4459));
+
+        // With GARNETX_V4_OPT_NO_FOLD_MATMUL2D -> bypasses FP8 marker fast path cleanly.
+        let (spv_fp8_nf, _, meta_fp8_nf) = translate_stage_ok(
+            &fp8_bc,
+            "garnet_fp8_gemm_e4m3_nt",
+            &fp8_prof,
+            &no_fold_opts,
+        );
+        check_spv_header_and_val(&spv_fp8_nf);
+        assert!(meta_fp8_nf.get("wmma").is_none());
+        assert!(!spv_has_opcode(&spv_fp8_nf, 4459));
+
+        // 3. 2:4 sparse marker with 5 StorageBuffers (0..4) and portable fallback body.
+        let sp_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @garnet_sparse_gemm_2_4_f16_f32(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c, ptr addrspace(1) %idx, ptr addrspace(2) %p) {
+entry:
+  %v0 = load half, ptr addrspace(1) %a, align 2
+  %v1 = load half, ptr addrspace(1) %b, align 2
+  %v2 = load i32, ptr addrspace(1) %idx, align 4
+  %v3 = load i32, ptr addrspace(2) %p, align 4
+  %f0 = fpext half %v0 to float
+  %f1 = fpext half %v1 to float
+  %s0 = fadd float %f0, %f1
+  %s1 = add i32 %v2, %v3
+  %f2 = sitofp i32 %s1 to float
+  %out = fadd float %s0, %f2
+  store float %out, ptr addrspace(1) %c, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!10}
+!air.language_version = !{!11}
+!0 = !{ptr @garnet_sparse_gemm_2_4_f16_f32, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"idx"}
+!7 = !{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
+!10 = !{i32 2, i32 8, i32 0}
+!11 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+        let sp_bc = assemble_ir_to_bitcode(sp_ll);
+        let (spv_sp, _, meta_sp) =
+            translate_stage_ok(&sp_bc, "garnet_sparse_gemm_2_4_f16_f32", &sw_prof, &opts);
+        assert_eq!(meta_sp["wmma"]["tier"], "swmmac-2-4");
+        assert_eq!(meta_sp["wmma"]["swmmac_op"], 0);
+        assert_eq!(meta_sp["bind_plan"]["set0"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            meta_sp["bind_plan"]["stages"][0]["required_subgroup_size"].as_u64(),
+            Some(32)
+        );
+        assert!(
+            spv_sp
+                .windows(b"SPV_GARNET_rdna4_swmmac".len())
+                .any(|w| w == b"SPV_GARNET_rdna4_swmmac"),
+            "expected SPV_GARNET_rdna4_swmmac ExtInstImport in sparse SPIR-V"
+        );
+
+        // Without FEAT_GARNET_SWMMAC (bit 38) -> clean fallback to portable body (even with coopmat set).
+        let (spv_sp_fb, _, meta_sp_fb) = translate_stage_ok(
+            &sp_bc,
+            "garnet_sparse_gemm_2_4_f16_f32",
+            &no_fp8_prof,
+            &opts,
+        );
+        check_spv_header_and_val(&spv_sp_fb);
+        assert!(meta_sp_fb.get("wmma").is_none());
+        assert!(
+            !spv_sp_fb
+                .windows(b"SPV_GARNET_rdna4_swmmac".len())
+                .any(|w| w == b"SPV_GARNET_rdna4_swmmac")
+        );
+
+        // With GARNETX_V4_OPT_NO_FOLD_MATMUL2D -> bypasses SWMMAC marker even with bit 38 set.
+        let (spv_sp_nf, _, meta_sp_nf) = translate_stage_ok(
+            &sp_bc,
+            "garnet_sparse_gemm_2_4_f16_f32",
+            &sw_prof,
+            &no_fold_opts,
+        );
+        check_spv_header_and_val(&spv_sp_nf);
+        assert!(meta_sp_nf.get("wmma").is_none());
+        assert!(
+            !spv_sp_nf
+                .windows(b"SPV_GARNET_rdna4_swmmac".len())
+                .any(|w| w == b"SPV_GARNET_rdna4_swmmac")
+        );
+
+        // 4. Malformed marker (only 3 buffers instead of 5) -> fail-closed fallback even with bit 38 set.
+        let bad_sp_ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @garnet_sparse_gemm_2_4_f16_f32(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c) {
+entry:
+  %v0 = load float, ptr addrspace(1) %a, align 4
+  %v1 = load float, ptr addrspace(1) %b, align 4
+  %out = fadd float %v0, %v1
+  store float %out, ptr addrspace(1) %c, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!10}
+!air.language_version = !{!11}
+!0 = !{ptr @garnet_sparse_gemm_2_4_f16_f32, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}
+!10 = !{i32 2, i32 8, i32 0}
+!11 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+        let bad_sp_bc = assemble_ir_to_bitcode(bad_sp_ll);
+        let (spv_bad, _, meta_bad) = translate_stage_ok(
+            &bad_sp_bc,
+            "garnet_sparse_gemm_2_4_f16_f32",
+            &sw_prof,
+            &opts,
+        );
+        check_spv_header_and_val(&spv_bad);
+        assert!(
+            meta_bad.get("wmma").is_none(),
+            "malformed marker must fail closed"
+        );
+    }
+
+    #[test]
+    fn garnetx_v4_simdgroup_matrix_generic_lowering_and_native_fastpath_noop() {
+        assert_eq!(GARNETX_V4_OPT_NATIVE_FASTPATH, 1u32 << 7);
+
+        const SIMD_WMMA_LL: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+@tg_a = internal addrspace(3) global [256 x half] undef, align 16
+@tg_b = internal addrspace(3) global [256 x half] undef, align 16
+@tg_c = internal addrspace(3) global [256 x float] undef, align 16
+
+define void @wmma_lds(ptr addrspace(1) noundef readonly %in_a, ptr addrspace(1) noundef readonly %in_b, ptr addrspace(1) noundef writeonly %out_c, i32 noundef %tid) {
+  %tid64 = zext i32 %tid to i64
+  %pa_in = getelementptr inbounds half, ptr addrspace(1) %in_a, i64 %tid64
+  %va = load half, ptr addrspace(1) %pa_in, align 2
+  %pa_tg = getelementptr inbounds [256 x half], ptr addrspace(3) @tg_a, i64 0, i64 %tid64
+  store half %va, ptr addrspace(3) %pa_tg, align 2
+  %pb_in = getelementptr inbounds half, ptr addrspace(1) %in_b, i64 %tid64
+  %vb = load half, ptr addrspace(1) %pb_in, align 2
+  %pb_tg = getelementptr inbounds [256 x half], ptr addrspace(3) @tg_b, i64 0, i64 %tid64
+  store half %vb, ptr addrspace(3) %pb_tg, align 2
+  tail call void @air.wg.barrier(i32 2, i32 1)
+
+  %a00 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>)
+  %a01 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>)
+  %a10 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>)
+  %a11 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>)
+
+  %b00 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>)
+  %b01 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>)
+  %b10 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>)
+  %b11 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>)
+
+  %m00_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a00, <64 x half> %b00, <64 x float> zeroinitializer)
+  %m00_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a01, <64 x half> %b10, <64 x float> %m00_0)
+  %m01_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a00, <64 x half> %b01, <64 x float> zeroinitializer)
+  %m01_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a01, <64 x half> %b11, <64 x float> %m01_0)
+  %m10_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a10, <64 x half> %b00, <64 x float> zeroinitializer)
+  %m10_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a11, <64 x half> %b10, <64 x float> %m10_0)
+  %m11_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a10, <64 x half> %b01, <64 x float> zeroinitializer)
+  %m11_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a11, <64 x half> %b11, <64 x float> %m11_0)
+
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m00_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>)
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m01_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>)
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m10_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>)
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m11_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>)
+  tail call void @air.wg.barrier(i32 2, i32 1)
+  %pc_tg = getelementptr inbounds [256 x float], ptr addrspace(3) @tg_c, i64 0, i64 %tid64
+  %vc = load float, ptr addrspace(3) %pc_tg, align 4
+  %pc_out = getelementptr inbounds float, ptr addrspace(1) %out_c, i64 %tid64
+  store float %vc, ptr addrspace(1) %pc_out, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32)
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3), <2 x i64>, <2 x i64>, <2 x i64>)
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half>, <64 x half>, <64 x float>)
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float>, ptr addrspace(3), <2 x i64>, <2 x i64>, <2 x i64>)
+
+!air.kernel = !{!10}
+!air.version = !{!20}
+!air.language_version = !{!21}
+!10 = !{ptr @wmma_lds, !11, !12}
+!11 = !{}
+!12 = !{!13, !14, !15, !16}
+!13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"a"}
+!14 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"b"}
+!15 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}
+!16 = !{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!20 = !{i32 2, i32 8, i32 0}
+!21 = !{!"Metal", i32 3, i32 2, i32 0}
+"#;
+        let simd_bc = assemble_ir_to_bitcode(SIMD_WMMA_LL);
+        let mut prof = GarnetxV4DeviceProfile::default_radv();
+        prof.feature_flags |= device_profile::FEAT_COOPERATIVE_MATRIX;
+
+        let default_opts = GarnetxV4CompileOptions::default();
+        let fastpath_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_NATIVE_FASTPATH,
+            ..GarnetxV4CompileOptions::default()
+        };
+        let no_fold_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_NO_FOLD_MATMUL2D,
+            ..GarnetxV4CompileOptions::default()
+        };
+
+        // Translate helper that retries briefly if a parallel `device_profile::tests` test
+        // transiently toggles process-wide `GARNET_NO_SIMD_WMMA=1`.
+        let translate_with_wmma_coalesce = |opts: &GarnetxV4CompileOptions| {
+            let mut last = translate_stage_ok(&simd_bc, "wmma_lds", &prof, opts);
+            for _ in 0..40 {
+                if spv_has_opcode(&last.0, 4459) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                last = translate_stage_ok(&simd_bc, "wmma_lds", &prof, opts);
+            }
+            last
+        };
+
+        // Metal 3 simdgroup_matrix_8x8 goes through generic lowering -> wmma_coalesce.rs.
+        let (spv_simd, meta_simd, mj_simd) = translate_with_wmma_coalesce(&default_opts);
+        check_spv_header_and_val(&spv_simd);
+        assert!(mj_simd.get("wmma").is_none());
+        assert!(
+            spv_has_opcode(&spv_simd, 4459),
+            "expected OpCooperativeMatrixMulAddKHR from wmma_coalesce.rs"
+        );
+
+        // NO_FOLD_MATMUL2D only bypasses whole-kernel garnet-wmma-spv, preserving wmma_coalesce.rs.
+        let (spv_simd_nf, meta_simd_nf, _) = translate_with_wmma_coalesce(&no_fold_opts);
+        assert_eq!(spv_simd_nf, spv_simd);
+        assert_eq!(meta_simd_nf, meta_simd);
+
+        // Reserved host option bit GARNETX_V4_OPT_NATIVE_FASTPATH (bit 7) must be a pure no-op
+        // on generic lowering, wmma_coalesce, and whole-kernel WMMA fast paths alike.
+        let (spv_simd_fp, meta_simd_fp, _) = translate_with_wmma_coalesce(&fastpath_opts);
+        assert_eq!(
+            spv_simd_fp, spv_simd,
+            "bit 7 must not alter simdgroup_matrix SPIR-V bytes"
+        );
+        assert_eq!(meta_simd_fp, meta_simd);
+
+        let simple_bc = assemble_ir_to_bitcode(&simple_compute_ll("bit7_compute", 7));
+        let (spv_c0, meta_c0, _) =
+            translate_stage_ok(&simple_bc, "bit7_compute", &prof, &default_opts);
+        let (spv_c1, meta_c1, _) =
+            translate_stage_ok(&simple_bc, "bit7_compute", &prof, &fastpath_opts);
+        check_spv_header_and_val(&spv_c0);
+        assert_eq!(
+            spv_c1, spv_c0,
+            "bit 7 must not alter generic compute SPIR-V bytes"
+        );
+        assert_eq!(meta_c1, meta_c0);
+
+        let f1_ll = f1_matmul2d_ll(
+            "bit7_f1_gemm",
+            64,
+            64,
+            0,
+            4,
+            "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
+            ["half", "half", "float"],
+        );
+        let f1_bc = assemble_ir_to_bitcode(&f1_ll);
+        let (spv_mm0, meta_mm0, _) =
+            translate_stage_ok(&f1_bc, "bit7_f1_gemm", &prof, &default_opts);
+        let (spv_mm1, meta_mm1, _) =
+            translate_stage_ok(&f1_bc, "bit7_f1_gemm", &prof, &fastpath_opts);
+        check_spv_header_and_val(&spv_mm0);
+        assert_eq!(
+            spv_mm1, spv_mm0,
+            "bit 7 must not alter WMMA matmul2d SPIR-V bytes"
+        );
+        assert_eq!(meta_mm1, meta_mm0);
     }
 }

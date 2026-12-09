@@ -742,6 +742,53 @@ pub fn serialize_wmma_meta(
             return Err("WMMA ABI v4 metadata requires GarnetTensorV1 interface".to_owned());
         }
     };
+    serialize_wmma_slots_meta(entry, slots, spec.bias_binding(), emitted, raw_profile)
+}
+
+pub fn serialize_conv2d_wmma_meta(
+    spec: &garnet_wmma_spv::conv2d::Conv2dSpec,
+    emitted: &garnet_wmma_spv::Emitted,
+    raw_profile: &GarnetxV4DeviceProfile,
+) -> Result<Vec<u8>, String> {
+    serialize_wmma_slots_meta(
+        &spec.entry,
+        spec.slots,
+        spec.bias_binding(),
+        emitted,
+        raw_profile,
+    )
+}
+
+pub fn serialize_marker_wmma_meta(
+    entry: &str,
+    slots: &[u32],
+    emitted: &garnet_wmma_spv::Emitted,
+    raw_profile: &GarnetxV4DeviceProfile,
+) -> Result<Vec<u8>, String> {
+    serialize_wmma_slot_slice_meta(entry, slots, emitted, raw_profile)
+}
+
+fn serialize_wmma_slots_meta(
+    entry: &str,
+    slots: [u32; 3],
+    bias_binding: Option<garnet_wmma_spv::BiasBinding>,
+    emitted: &garnet_wmma_spv::Emitted,
+    raw_profile: &GarnetxV4DeviceProfile,
+) -> Result<Vec<u8>, String> {
+    let mut all_slots = Vec::with_capacity(4);
+    all_slots.extend_from_slice(&slots);
+    if let Some(bias) = bias_binding {
+        all_slots.push(bias.slot);
+    }
+    serialize_wmma_slot_slice_meta(entry, &all_slots, emitted, raw_profile)
+}
+
+fn serialize_wmma_slot_slice_meta(
+    entry: &str,
+    slots: &[u32],
+    emitted: &garnet_wmma_spv::Emitted,
+    raw_profile: &GarnetxV4DeviceProfile,
+) -> Result<Vec<u8>, String> {
     let push_window = if raw_profile.max_push_constants_size == 0 {
         128
     } else {
@@ -750,7 +797,8 @@ pub fn serialize_wmma_meta(
     let vk_compute = vk::ShaderStage::COMPUTE.as_raw();
     let vk_storage_buf = vk::DescriptorType::STORAGE_BUFFER.as_raw() as u32;
     let set0: Vec<BindSet0EntryV4> = slots
-        .into_iter()
+        .iter()
+        .copied()
         .map(|slot| BindSet0EntryV4 {
             binding: slot,
             vk_type: vk_storage_buf,
