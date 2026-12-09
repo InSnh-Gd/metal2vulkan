@@ -1321,13 +1321,7 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         let x = fetch::emit(cx, fb, &read)?;
         cx.hold(v, x);
     }
-    if !cx
-        .plan
-        .families
-        .fragment
-        .coverage
-        .is_some_and(|c| c.looped)
-    {
+    if !cx.plan.families.fragment.coverage.is_some_and(|c| c.looped) {
         if let Err(err) = read_at_every_sample(fb, cx.plan, &cx.decl.families) {
             return Err(cx.fail(err.to_string()));
         }
@@ -1615,7 +1609,14 @@ pub fn interpolate(
             let one = crate::memory::leaf::k32(fb, 1)?;
             let mask = fb.binary(BinOp::ISub, count, one)?;
             let s = fb.binary(BinOp::BitwiseAnd, i, mask)?;
-            match cx.decl.families.stage_io.at_samples.get(&link.object).copied() {
+            match cx
+                .decl
+                .families
+                .stage_io
+                .at_samples
+                .get(&link.object)
+                .copied()
+            {
                 Some(array) => {
                     let base = fb.module().global_value(array)?;
                     let element = fb.access_chain(base, &[s])?;

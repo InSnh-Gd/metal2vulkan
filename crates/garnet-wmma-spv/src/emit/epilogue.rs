@@ -5,8 +5,8 @@
 use crate::emit::EmitCtx;
 use crate::iface::LoadedBias;
 use crate::spirv::{
-    Op, COOP_LAYOUT_ROW_MAJOR, GLSL_EXP, GLSL_FCLAMP, GLSL_FMAX, GLSL_SCLAMP, GLSL_SMAX,
-    GLSL_TANH, GLSL_UCLAMP, MEM_ACCESS_ALIGNED,
+    Op, COOP_LAYOUT_ROW_MAJOR, GLSL_EXP, GLSL_FCLAMP, GLSL_FMAX, GLSL_SCLAMP, GLSL_SMAX, GLSL_TANH,
+    GLSL_UCLAMP, MEM_ACCESS_ALIGNED,
 };
 use crate::tile::WAVE_SCRATCH_UVEC2;
 use crate::types::AccType;
@@ -38,12 +38,16 @@ pub(crate) fn emit_load_initial_c(ctx: &mut EmitCtx) -> Vec<u32> {
             let c0 = ctx.spv.result(Op::IAdd, u32t, &[ctx.n0, c_rel]);
 
             // Subgroup-uniform full-subtile check: r0+16 <= m_c && c0+16 <= n_c && c_aligned16.
-            let r_le = ctx.spv.result(Op::ULessThanEqual, boolt, &[r0, ctx.args.m_c]);
+            let r_le = ctx
+                .spv
+                .result(Op::ULessThanEqual, boolt, &[r0, ctx.args.m_c]);
             let r_rem = ctx.spv.result(Op::ISub, u32t, &[ctx.args.m_c, r0]);
             let r_full = ctx.spv.result(Op::UGreaterThanEqual, boolt, &[r_rem, c16]);
             let r_ok = ctx.spv.result(Op::LogicalAnd, boolt, &[r_le, r_full]);
 
-            let c_le = ctx.spv.result(Op::ULessThanEqual, boolt, &[c0, ctx.args.n_c]);
+            let c_le = ctx
+                .spv
+                .result(Op::ULessThanEqual, boolt, &[c0, ctx.args.n_c]);
             let c_rem = ctx.spv.result(Op::ISub, u32t, &[ctx.args.n_c, c0]);
             let c_full = ctx.spv.result(Op::UGreaterThanEqual, boolt, &[c_rem, c16]);
             let c_ok = ctx.spv.result(Op::LogicalAnd, boolt, &[c_le, c_full]);
@@ -87,9 +91,11 @@ pub(crate) fn emit_load_initial_c(ctx: &mut EmitCtx) -> Vec<u32> {
             ctx.set_block(part_blk);
             stage_c_to_lds_safe(ctx, scratch_base, r0, c0);
             ctx.spv.sg_barrier();
-            let lds_ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), scratch_base]);
+            let lds_ptr = ctx.spv.result(
+                Op::AccessChain,
+                ctx.p_uvec2_wg,
+                &[ctx.lds_scratch(), scratch_base],
+            );
             let part_mat = ctx.spv.result(
                 Op::CooperativeMatrixLoadKHR,
                 ctx.mat_c,
@@ -182,9 +188,11 @@ fn stage_c_to_lds_safe(ctx: &mut EmitCtx, scratch_base: u32, r0: u32, c0: u32) {
             let v1 = load_c_scalar(ctx, gr, gc1);
             let u2 = ctx.spv.result(Op::CompositeConstruct, uvec2t, &[v0, v1]);
             let dst_idx = ctx.spv.result(Op::IAdd, u32t, &[scratch_base, idx]);
-            let ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), dst_idx]);
+            let ptr = ctx.spv.result(
+                Op::AccessChain,
+                ctx.p_uvec2_wg,
+                &[ctx.lds_scratch(), dst_idx],
+            );
             ctx.spv.emit(Op::Store, &[ptr, u2]);
         }
     } else {
@@ -220,9 +228,11 @@ fn stage_c_to_lds_safe(ctx: &mut EmitCtx, scratch_base: u32, r0: u32, c0: u32) {
             let hi = ctx.spv.result(Op::BitwiseOr, u32t, &[v[2], s3]);
             let u2 = ctx.spv.result(Op::CompositeConstruct, uvec2t, &[lo, hi]);
             let dst_idx = ctx.spv.result(Op::IAdd, u32t, &[scratch_base, idx]);
-            let ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), dst_idx]);
+            let ptr = ctx.spv.result(
+                Op::AccessChain,
+                ctx.p_uvec2_wg,
+                &[ctx.lds_scratch(), dst_idx],
+            );
             ctx.spv.emit(Op::Store, &[ptr, u2]);
         }
     }
@@ -365,9 +375,11 @@ fn load_bias_1d_mat(ctx: &mut EmitCtx, scratch_base: u32, c0: u32) -> u32 {
             };
             stage_bias_row_to_lds(ctx, scratch_base, c0, ab, u32t, boolt, uvec2t, load_scalar);
             ctx.spv.sg_barrier();
-            let lds_ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), scratch_base]);
+            let lds_ptr = ctx.spv.result(
+                Op::AccessChain,
+                ctx.p_uvec2_wg,
+                &[ctx.lds_scratch(), scratch_base],
+            );
             let part_mat = ctx.spv.result(
                 Op::CooperativeMatrixLoadKHR,
                 ctx.mat_c,
@@ -385,7 +397,9 @@ fn load_bias_1d_mat(ctx: &mut EmitCtx, scratch_base: u32, c0: u32) -> u32 {
             )
         }
         LoadedBias::Buffer1D { buf_var, p_acc_sb } => {
-            let c_le = ctx.spv.result(Op::ULessThanEqual, boolt, &[c0, ctx.args.n_c]);
+            let c_le = ctx
+                .spv
+                .result(Op::ULessThanEqual, boolt, &[c0, ctx.args.n_c]);
             let c_rem = ctx.spv.result(Op::ISub, u32t, &[ctx.args.n_c, c0]);
             let c_full = ctx.spv.result(Op::UGreaterThanEqual, boolt, &[c_rem, c16]);
             let full_b = ctx.spv.result(Op::LogicalAnd, boolt, &[c_le, c_full]);
@@ -439,9 +453,11 @@ fn load_bias_1d_mat(ctx: &mut EmitCtx, scratch_base: u32, c0: u32) -> u32 {
             };
             stage_bias_row_to_lds(ctx, scratch_base, c0, ab, u32t, boolt, uvec2t, load_scalar);
             ctx.spv.sg_barrier();
-            let lds_ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), scratch_base]);
+            let lds_ptr = ctx.spv.result(
+                Op::AccessChain,
+                ctx.p_uvec2_wg,
+                &[ctx.lds_scratch(), scratch_base],
+            );
             let part_mat = ctx.spv.result(
                 Op::CooperativeMatrixLoadKHR,
                 ctx.mat_c,
@@ -514,9 +530,11 @@ fn stage_bias_row_to_lds<F>(
         ctx.spv.result(Op::CompositeConstruct, uvec2t, &[lo, hi])
     };
     let dst_idx = ctx.spv.result(Op::IAdd, u32t, &[scratch_base, ctx.lane]);
-    let ptr = ctx
-        .spv
-        .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), dst_idx]);
+    let ptr = ctx.spv.result(
+        Op::AccessChain,
+        ctx.p_uvec2_wg,
+        &[ctx.lds_scratch(), dst_idx],
+    );
     ctx.spv.emit(Op::Store, &[ptr, u2]);
     ctx.spv.branch(done_blk);
     ctx.set_block(done_blk);
@@ -582,7 +600,9 @@ fn add_bf16_mats_vgpr(ctx: &mut EmitCtx, a: u32, b: u32) -> u32 {
 /// and `Function`-storage `OpAccessChain` (lowered by RADV to `nir_cmat_extract`/`nir_cmat_insert`
 /// with zero LDS spill).
 fn apply_elem_ops_vgpr(ctx: &mut EmitCtx, acc: u32, ops: &[EpilogueOp]) -> u32 {
-    let tmp = ctx.tmp_mat_var.expect("tmp_mat_var for elementwise epilogue");
+    let tmp = ctx
+        .tmp_mat_var
+        .expect("tmp_mat_var for elementwise epilogue");
     let p_acc_fn = ctx.p_acc_fn.expect("p_acc_fn for elementwise epilogue");
     let u32t = ctx.spv.u32_ty;
     let boolt = ctx.spv.bool_ty;
@@ -800,7 +820,9 @@ pub(crate) fn emit_store_c(ctx: &mut EmitCtx, accs: &[u32]) {
     let lane_c_quad = ctx.spv.result(Op::ShiftRightLogical, u32t, &[lane_c, c2]);
     let lane_c_bit1 = ctx.spv.result(Op::BitwiseAnd, u32t, &[lane_c, c2]);
     let lane_c_lo_word = ctx.spv.result(Op::IEqual, boolt, &[lane_c_bit1, c0_u]);
-    let shift16 = ctx.spv.result(Op::ShiftLeftLogical, u32t, &[lane_c_bit0, c4]);
+    let shift16 = ctx
+        .spv
+        .result(Op::ShiftLeftLogical, u32t, &[lane_c_bit0, c4]);
 
     for mi in 0..wm_sub {
         let mi_off = ctx.spv.const_u32(mi * 16);
@@ -867,9 +889,11 @@ pub(crate) fn emit_store_c(ctx: &mut EmitCtx, accs: &[u32]) {
 
             // Partial / unaligned subtile: CoopStore to per-wave LDS scratch + subgroup barrier + masked store
             ctx.set_block(part_blk);
-            let lds_ptr = ctx
-                .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), scratch_base]);
+            let lds_ptr = ctx.spv.result(
+                Op::AccessChain,
+                ctx.p_uvec2_wg,
+                &[ctx.lds_scratch(), scratch_base],
+            );
             ctx.spv.emit(
                 Op::CooperativeMatrixStoreKHR,
                 &[lds_ptr, acc, c_row_major, c_scratch_stride],
@@ -911,9 +935,11 @@ pub(crate) fn emit_store_c(ctx: &mut EmitCtx, accs: &[u32]) {
                     let row_off = ctx.spv.result(Op::IMul, u32t, &[r, c_scratch_stride]);
                     let elem_off = ctx.spv.result(Op::IAdd, u32t, &[row_off, lane_c_half]);
                     let lds_idx = ctx.spv.result(Op::IAdd, u32t, &[scratch_base, elem_off]);
-                    let lp = ctx
-                        .spv
-                        .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), lds_idx]);
+                    let lp = ctx.spv.result(
+                        Op::AccessChain,
+                        ctx.p_uvec2_wg,
+                        &[ctx.lds_scratch(), lds_idx],
+                    );
                     let u2 = ctx.spv.result(Op::Load, uvec2t, &[lp]);
                     let w0 = ctx.spv.result(Op::CompositeExtract, u32t, &[u2, 0]);
                     let w1 = ctx.spv.result(Op::CompositeExtract, u32t, &[u2, 1]);
@@ -924,9 +950,11 @@ pub(crate) fn emit_store_c(ctx: &mut EmitCtx, accs: &[u32]) {
                     let row_off = ctx.spv.result(Op::IMul, u32t, &[r, c_scratch_stride]);
                     let elem_off = ctx.spv.result(Op::IAdd, u32t, &[row_off, lane_c_quad]);
                     let lds_idx = ctx.spv.result(Op::IAdd, u32t, &[scratch_base, elem_off]);
-                    let lp = ctx
-                        .spv
-                        .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_scratch(), lds_idx]);
+                    let lp = ctx.spv.result(
+                        Op::AccessChain,
+                        ctx.p_uvec2_wg,
+                        &[ctx.lds_scratch(), lds_idx],
+                    );
                     let u2 = ctx.spv.result(Op::Load, uvec2t, &[lp]);
                     let w0 = ctx.spv.result(Op::CompositeExtract, u32t, &[u2, 0]);
                     let w1 = ctx.spv.result(Op::CompositeExtract, u32t, &[u2, 1]);

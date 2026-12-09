@@ -191,7 +191,12 @@ fn is_rt_hit_amdx_op(op: u16) -> bool {
 // Part 1: Pure-Rust AIR / metallib RT pipeline eligibility profile
 // ============================================================================
 
-fn md_contains_any_str(module: &Module, id: MdId, needles: &[&str], visited: &mut HashSet<MdId>) -> bool {
+fn md_contains_any_str(
+    module: &Module,
+    id: MdId,
+    needles: &[&str],
+    visited: &mut HashSet<MdId>,
+) -> bool {
     if !visited.insert(id) {
         return false;
     }
@@ -494,13 +499,18 @@ fn first_global_var_or_fn(insts: &[SpvInst]) -> usize {
 fn ensure_type_int32(m: &mut SpvModule) -> u32 {
     let fn_idx = first_function_idx(&m.insts);
     for inst in &m.insts[..fn_idx] {
-        if inst.op == OP_TYPE_INT && inst.words.len() == 3 && inst.words[1] == 32 && inst.words[2] == 0 {
+        if inst.op == OP_TYPE_INT
+            && inst.words.len() == 3
+            && inst.words[1] == 32
+            && inst.words[2] == 0
+        {
             return inst.words[0];
         }
     }
     let id = m.fresh_id();
     let pos = first_global_var_or_fn(&m.insts);
-    m.insts.insert(pos, SpvInst::new(OP_TYPE_INT, vec![id, 32, 0]));
+    m.insts
+        .insert(pos, SpvInst::new(OP_TYPE_INT, vec![id, 32, 0]));
     id
 }
 
@@ -513,7 +523,8 @@ fn ensure_type_f32(m: &mut SpvModule) -> u32 {
     }
     let id = m.fresh_id();
     let pos = first_global_var_or_fn(&m.insts);
-    m.insts.insert(pos, SpvInst::new(OP_TYPE_FLOAT, vec![id, 32]));
+    m.insts
+        .insert(pos, SpvInst::new(OP_TYPE_FLOAT, vec![id, 32]));
     id
 }
 
@@ -766,7 +777,9 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
         if inst.op == OP_EXECUTION_MODE || inst.op == OP_EXECUTION_MODE_ID {
             let mode = inst.words.get(1).copied().unwrap_or(0);
             if mode != EMODE_LOCAL_SIZE && mode != EMODE_LOCAL_SIZE_ID {
-                return Err(format!("Ray generation cannot preserve execution mode {mode}"));
+                return Err(format!(
+                    "Ray generation cannot preserve execution mode {mode}"
+                ));
             }
         }
     }
@@ -817,10 +830,18 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
                 return false;
             }
         }
-        if i.op == OP_VARIABLE && i.words.get(1).is_some_and(|id| zero_builtin_vars.contains(id)) {
+        if i.op == OP_VARIABLE
+            && i.words
+                .get(1)
+                .is_some_and(|id| zero_builtin_vars.contains(id))
+        {
             return false;
         }
-        if i.op == OP_NAME && i.words.first().is_some_and(|id| zero_builtin_vars.contains(id)) {
+        if i.op == OP_NAME
+            && i.words
+                .first()
+                .is_some_and(|id| zero_builtin_vars.contains(id))
+        {
             return false;
         }
         true
@@ -862,11 +883,7 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
         .collect();
     let rq_ptrs: HashSet<u32> = m.insts[..fn_idx]
         .iter()
-        .filter(|i| {
-            i.op == OP_TYPE_POINTER
-                && i.words.len() == 3
-                && rq_types.contains(&i.words[2])
-        })
+        .filter(|i| i.op == OP_TYPE_POINTER && i.words.len() == 3 && rq_types.contains(&i.words[2]))
         .map(|i| i.words[0])
         .collect();
     let rq_vars: HashSet<u32> = m
@@ -891,7 +908,9 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
             continue;
         }
         let rq_op = match inst.op {
-            OP_RQ_INIT | OP_RQ_TERMINATE | OP_RQ_GENERATE | OP_RQ_CONFIRM => inst.words.first().copied(),
+            OP_RQ_INIT | OP_RQ_TERMINATE | OP_RQ_GENERATE | OP_RQ_CONFIRM => {
+                inst.words.first().copied()
+            }
             OP_RQ_PROCEED => inst.words.get(2).copied(),
             OP_RQ_GET_TYPE
             | OP_RQ_GET_T
@@ -1016,7 +1035,8 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
         if i.op == OP_EXTENSION && decode_spv_str(&i.words).0 == "SPV_KHR_ray_query" {
             return false;
         }
-        if i.op == OP_TYPE_RAY_QUERY_KHR && i.words.first().is_some_and(|id| rq_types.contains(id)) {
+        if i.op == OP_TYPE_RAY_QUERY_KHR && i.words.first().is_some_and(|id| rq_types.contains(id))
+        {
             return false;
         }
         if i.op == OP_TYPE_POINTER && i.words.first().is_some_and(|id| rq_ptrs.contains(id)) {
@@ -1092,9 +1112,7 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
     // Pre-collect null constants needed during rewrite (candidate ray queries + zeroed local builtins).
     let mut null_types_needed: Vec<u32> = Vec::new();
     for inst in &m.insts {
-        if inst.op == OP_LOAD
-            && inst.words.len() >= 3
-            && zero_builtin_vars.contains(&inst.words[2])
+        if inst.op == OP_LOAD && inst.words.len() >= 3 && zero_builtin_vars.contains(&inst.words[2])
         {
             null_types_needed.push(inst.words[0]);
             continue;
@@ -1142,9 +1160,7 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
     let body_insts = m.insts.split_off(fn_start);
     let mut rewritten = Vec::with_capacity(body_insts.len() + 64);
     for inst in body_insts {
-        if inst.op == OP_LOAD
-            && inst.words.len() >= 3
-            && zero_builtin_vars.contains(&inst.words[2])
+        if inst.op == OP_LOAD && inst.words.len() >= 3 && zero_builtin_vars.contains(&inst.words[2])
         {
             let res_ty = inst.words[0];
             let res_id = inst.words[1];
@@ -1162,10 +1178,7 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
         {
             continue;
         }
-        if inst.op == OP_RQ_PROCEED
-            && inst.words.len() >= 3
-            && rq_vars.contains(&inst.words[2])
-        {
+        if inst.op == OP_RQ_PROCEED && inst.words.len() >= 3 && rq_vars.contains(&inst.words[2]) {
             rewritten.push(SpvInst::new(
                 OP_COPY_OBJECT,
                 vec![inst.words[0], inst.words[1], false_id],
@@ -1263,7 +1276,9 @@ pub fn lower_rt_pipeline_raygen(spv: &[u8], flags: u32) -> Result<Vec<u8>, Strin
                 OP_RQ_GET_BARY => (6, ptr_pay_vec2, vec2_ty, false),
                 OP_RQ_GET_FRONT_FACE => (7, ptr_pay_u32, u32_ty, true),
                 other => {
-                    return Err(format!("RT pipeline tracing cannot preserve committed opcode {other}"));
+                    return Err(format!(
+                        "RT pipeline tracing cannot preserve committed opcode {other}"
+                    ));
                 }
             };
             let ptr_id = m.fresh_id();
@@ -1299,21 +1314,12 @@ enum StageInputKind {
     FrontFacingHitKind,
     HitAttribute,
     IncomingCallable,
-    MatrixColBuiltIn {
-        builtin: u32,
-        col: u32,
-    },
+    MatrixColBuiltIn { builtin: u32, col: u32 },
     MultiLevelCountAmdx,
     MultiLevelCustomIndexAmdx(u32),
     MultiLevelInstanceIdAmdx(u32),
-    MultiLevelObjectToWorldColAmdx {
-        level: u32,
-        col: u32,
-    },
-    MultiLevelWorldToObjectColAmdx {
-        level: u32,
-        col: u32,
-    },
+    MultiLevelObjectToWorldColAmdx { level: u32, col: u32 },
+    MultiLevelWorldToObjectColAmdx { level: u32, col: u32 },
 }
 
 impl StageInputKind {
@@ -1380,7 +1386,10 @@ fn is_transform_4x3(parts: &metal2vulkan_air::ir::ModuleParts, ty: TypeId) -> bo
 
 fn md_string(parts: &metal2vulkan_air::ir::ModuleParts, id: MdId) -> Option<&str> {
     match parts.metadata.get(id)? {
-        Md::String(sym) => parts.symbols.get(*sym).and_then(|b| std::str::from_utf8(b).ok()),
+        Md::String(sym) => parts
+            .symbols
+            .get(*sym)
+            .and_then(|b| std::str::from_utf8(b).ok()),
         _ => None,
     }
 }
@@ -1529,7 +1538,9 @@ fn map_air_role_to_param_plan(
                     })
                 }
                 Some(Type::Ptr { .. }) => {
-                    let kinds = (0..DEFAULT_PTR_MLAS_LEVELS as u32).map(level_kind).collect();
+                    let kinds = (0..DEFAULT_PTR_MLAS_LEVELS as u32)
+                        .map(level_kind)
+                        .collect();
                     Ok(StageParamPlan::PtrI32Array {
                         elem_ty: param_ty,
                         kinds,
@@ -1625,7 +1636,11 @@ fn decode_intersection_md(
             let Some(Md::Node { ops, .. }) = parts.metadata.get(entry_md) else {
                 continue;
             };
-            if ops.first().and_then(|o| o.and_then(|id| md_func(parts, id))) != Some(target_fid) {
+            if ops
+                .first()
+                .and_then(|o| o.and_then(|id| md_func(parts, id)))
+                != Some(target_fid)
+            {
                 continue;
             }
             // Outputs list at ops[1].
@@ -1633,7 +1648,9 @@ fn decode_intersection_md(
                 if let Some(Md::Node { ops: out_ops, .. }) = parts.metadata.get(*out_list_id) {
                     for (idx, item) in out_ops.iter().enumerate() {
                         if let Some(item_id) = item {
-                            if let Some(Md::Node { ops: item_ops, .. }) = parts.metadata.get(*item_id) {
+                            if let Some(Md::Node { ops: item_ops, .. }) =
+                                parts.metadata.get(*item_id)
+                            {
                                 for sub in item_ops.iter().flatten() {
                                     if let Some(s) = md_string(parts, *sub) {
                                         if s == "air.accept_intersection" {
@@ -1801,9 +1818,9 @@ pub fn lower_rt_stage(
                 Some(Type::Struct { fields, .. }) => {
                     let ai = accept_idx
                         .or_else(|| {
-                            fields
-                                .iter()
-                                .position(|&f| matches!(tables.parts.types.get(f), Some(Type::Int(1))))
+                            fields.iter().position(|&f| {
+                                matches!(tables.parts.types.get(f), Some(Type::Int(1)))
+                            })
                         })
                         .ok_or("AnyHit struct return lacks bool accept_intersection")?;
                     if !matches!(tables.parts.types.get(fields[ai]), Some(Type::Int(1))) {
@@ -1822,22 +1839,24 @@ pub fn lower_rt_stage(
                 Some(Type::Struct { fields, .. }) => {
                     let ai = accept_idx
                         .or_else(|| {
-                            fields
-                                .iter()
-                                .position(|&f| matches!(tables.parts.types.get(f), Some(Type::Int(1))))
+                            fields.iter().position(|&f| {
+                                matches!(tables.parts.types.get(f), Some(Type::Int(1)))
+                            })
                         })
                         .ok_or("Intersection return lacks bool accept_intersection")?;
                     let di = dist_idx
                         .or_else(|| {
-                            fields
-                                .iter()
-                                .position(|&f| matches!(tables.parts.types.get(f), Some(Type::Float)))
+                            fields.iter().position(|&f| {
+                                matches!(tables.parts.types.get(f), Some(Type::Float))
+                            })
                         })
                         .ok_or("Intersection return lacks float distance")?;
                     if !matches!(tables.parts.types.get(fields[ai]), Some(Type::Int(1)))
                         || !matches!(tables.parts.types.get(fields[di]), Some(Type::Float))
                     {
-                        return Err("Intersection fields must be (bool accept, float distance)".into());
+                        return Err(
+                            "Intersection fields must be (bool accept, float distance)".into()
+                        );
                     }
                     (ai, di)
                 }
@@ -2419,11 +2438,17 @@ pub fn lower_rt_stage(
         .map_err(|e| e.to_string())?;
     // Strip !air.* stage roots so only our synthetic ABI applies cleanly.
     tables.parts.named_md.retain(|n| {
-        tables
-            .parts
-            .symbols
-            .get(n.name)
-            .is_none_or(|b| !matches!(b, b"air.intersection" | b"air.kernel" | b"air.vertex" | b"air.fragment" | b"air.mesh" | b"air.object"))
+        tables.parts.symbols.get(n.name).is_none_or(|b| {
+            !matches!(
+                b,
+                b"air.intersection"
+                    | b"air.kernel"
+                    | b"air.vertex"
+                    | b"air.fragment"
+                    | b"air.mesh"
+                    | b"air.object"
+            )
+        })
     });
 
     let pointees = PointeeTable::build(&tables, &mut meter).map_err(|e| e.to_string())?;
@@ -2586,7 +2611,9 @@ fn retarget_rt_stage_spirv(
         };
         let comp = var_comp.get(&vid).copied().unwrap_or(0);
         let Some(&kind) = input_map.get(&(loc, comp)) else {
-            return Err(format!("unmapped RT stage input at location {loc} component {comp}"));
+            return Err(format!(
+                "unmapped RT stage input at location {loc} component {comp}"
+            ));
         };
         stripped_vars.insert(vid);
         match kind {
@@ -2640,7 +2667,10 @@ fn retarget_rt_stage_spirv(
                     m.insts[pos].words[2] = SC_HIT_ATTRIBUTE_KHR;
                     m.insts.insert(
                         pos,
-                        SpvInst::new(OP_TYPE_POINTER, vec![new_ptr, SC_HIT_ATTRIBUTE_KHR, pointee]),
+                        SpvInst::new(
+                            OP_TYPE_POINTER,
+                            vec![new_ptr, SC_HIT_ATTRIBUTE_KHR, pointee],
+                        ),
                     );
                 }
             }
@@ -2800,13 +2830,17 @@ fn retarget_rt_stage_spirv(
             let ptr_in_mat = ensure_type_ptr(&mut m, SC_INPUT, mty);
             if let Some(id) = o2w_builtin_var {
                 let pos = first_function_idx(&m.insts);
-                m.insts
-                    .insert(pos, SpvInst::new(OP_VARIABLE, vec![ptr_in_mat, id, SC_INPUT]));
+                m.insts.insert(
+                    pos,
+                    SpvInst::new(OP_VARIABLE, vec![ptr_in_mat, id, SC_INPUT]),
+                );
             }
             if let Some(id) = w2o_builtin_var {
                 let pos = first_function_idx(&m.insts);
-                m.insts
-                    .insert(pos, SpvInst::new(OP_VARIABLE, vec![ptr_in_mat, id, SC_INPUT]));
+                m.insts.insert(
+                    pos,
+                    SpvInst::new(OP_VARIABLE, vec![ptr_in_mat, id, SC_INPUT]),
+                );
             }
         }
     }
@@ -2884,16 +2918,17 @@ fn retarget_rt_stage_spirv(
                 continue;
             }
         }
-        if inst.op == OP_LOAD
-            && inst.words.len() >= 3
-            && front_facing_vars.contains(&inst.words[2])
+        if inst.op == OP_LOAD && inst.words.len() >= 3 && front_facing_vars.contains(&inst.words[2])
         {
             let res_ty = inst.words[0];
             let res_id = inst.words[1];
             let raw_id = m.fresh_id();
             let eq_id = m.fresh_id();
             rewritten.push(SpvInst::new(OP_LOAD, vec![u32_ty, raw_id, inst.words[2]]));
-            rewritten.push(SpvInst::new(OP_IEQUAL, vec![bool_ty, eq_id, raw_id, c254_u]));
+            rewritten.push(SpvInst::new(
+                OP_IEQUAL,
+                vec![bool_ty, eq_id, raw_id, c254_u],
+            ));
             if res_ty == bool_ty {
                 rewritten.push(SpvInst::new(OP_COPY_OBJECT, vec![bool_ty, res_id, eq_id]));
             } else {
@@ -2973,7 +3008,14 @@ fn retarget_rt_stage_spirv(
     }
 
     // Ensure every block ends cleanly (note: unused constants check).
-    let _ = (OP_TYPE_VOID, OP_TYPE_FUNCTION, OP_CONSTANT_TRUE, OP_SWITCH, OP_RETURN, SC_FUNCTION);
+    let _ = (
+        OP_TYPE_VOID,
+        OP_TYPE_FUNCTION,
+        OP_CONSTANT_TRUE,
+        OP_SWITCH,
+        OP_RETURN,
+        SC_FUNCTION,
+    );
     m.insts.extend(rewritten);
     Ok(m.to_bytes())
 }

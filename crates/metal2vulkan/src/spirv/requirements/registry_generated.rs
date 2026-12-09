@@ -83,9 +83,9 @@ pub(crate) fn feature_exposure(feature: &str) -> Option<&'static [Exposure]> {
         "PrimitiveFragmentShadingRate" => &[Exposure::Extension("KhrFragmentShadingRate")],
         "PushConstantBank" => &[Exposure::Extension("NvPushConstantBank")],
         "RayQuery" => &[Exposure::Extension("KhrRayQuery")],
-        "MultiLevelAccelerationStructureAmdx" => &[Exposure::Extension(
-            "AmdxMultiLevelAccelerationStructure",
-        )],
+        "MultiLevelAccelerationStructureAmdx" => {
+            &[Exposure::Extension("AmdxMultiLevelAccelerationStructure")]
+        }
         "RayTracingMaintenance1" => &[Exposure::Extension("KhrRayTracingMaintenance1")],
         "RayTracingMotionBlur" => &[Exposure::Extension("NvRayTracingMotionBlur")],
         "RayTracingPipeline" => &[Exposure::Extension("KhrRayTracingPipeline")],

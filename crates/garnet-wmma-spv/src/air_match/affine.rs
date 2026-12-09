@@ -2,7 +2,9 @@
 //! Affine integer expression evaluation for Metal 4 `matmul2d` slice origins and bias indices.
 
 use metal2vulkan_air::intrinsics::AirIntrinsic;
-use metal2vulkan_air::ir::{ArgIdx, BinOp, Body, Callee, CastOp, Const, InstId, InstKind, ModuleParts, Value};
+use metal2vulkan_air::ir::{
+    ArgIdx, BinOp, Body, Callee, CastOp, Const, InstId, InstKind, ModuleParts, Value,
+};
 
 use crate::Refuse;
 
@@ -78,7 +80,12 @@ impl Affine {
 }
 
 /// Raw parsed `matmul2d_descriptor` (allows `k == 0` as macOS 26 dynamic K).
-pub(super) fn eval_const_int(parts: &ModuleParts, body: &Body, v: Value, depth: u32) -> Option<u64> {
+pub(super) fn eval_const_int(
+    parts: &ModuleParts,
+    body: &Body,
+    v: Value,
+    depth: u32,
+) -> Option<u64> {
     if depth == 0 {
         return None;
     }
@@ -188,7 +195,6 @@ pub(super) fn eval_affine(
     }
 }
 
-
 /// Verify that `bidx` evaluates to `tgid.x * bn + coord_col` (the global output column `n`).
 pub(super) fn verify_bias_col_index(
     parts: &ModuleParts,
@@ -210,4 +216,3 @@ pub(super) fn verify_bias_col_index(
         )))
     }
 }
-

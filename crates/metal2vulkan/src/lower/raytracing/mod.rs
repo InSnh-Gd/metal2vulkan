@@ -230,7 +230,8 @@ impl IntersectPlan {
         };
         // The per-level id gets and stores, under the hit's branch.
         let levels = self.levels.as_ref().map_or(0, |l| {
-            let mut total = LEVEL_IDS_WORDS.saturating_mul(u32::try_from(l.slots.len()).unwrap_or(1));
+            let mut total =
+                LEVEL_IDS_WORDS.saturating_mul(u32::try_from(l.slots.len()).unwrap_or(1));
             for (inst, user) in &l.slots {
                 total = total
                     .saturating_add(inst.words())

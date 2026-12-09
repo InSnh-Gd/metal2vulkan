@@ -196,18 +196,12 @@ pub const fn transpose_4x4_u16(rows: [[u32; 2]; 4]) -> [[u32; 2]; 4] {
     let lo3 = rows[3][0];
     let hi3 = rows[3][1];
     [
-        [
-            (lo0 & 0xFFFF) | (lo1 << 16),
-            (lo2 & 0xFFFF) | (lo3 << 16),
-        ],
+        [(lo0 & 0xFFFF) | (lo1 << 16), (lo2 & 0xFFFF) | (lo3 << 16)],
         [
             (lo0 >> 16) | (lo1 & 0xFFFF_0000),
             (lo2 >> 16) | (lo3 & 0xFFFF_0000),
         ],
-        [
-            (hi0 & 0xFFFF) | (hi1 << 16),
-            (hi2 & 0xFFFF) | (hi3 << 16),
-        ],
+        [(hi0 & 0xFFFF) | (hi1 << 16), (hi2 & 0xFFFF) | (hi3 << 16)],
         [
             (hi0 >> 16) | (hi1 & 0xFFFF_0000),
             (hi2 >> 16) | (hi3 & 0xFFFF_0000),
@@ -272,7 +266,10 @@ mod tests {
                     for wy in 0..npm {
                         for wx in 0..npn {
                             let (pm, pn) = swizzle_tile(wx, wy, npm, npn, g);
-                            assert!(pm < npm && pn < npn, "oob ({pm},{pn}) for ({npm},{npn}) g={g}");
+                            assert!(
+                                pm < npm && pn < npn,
+                                "oob ({pm},{pn}) for ({npm},{npn}) g={g}"
+                            );
                             assert!(
                                 seen.insert((pm, pn)),
                                 "duplicate ({pm},{pn}) for ({npm},{npn}) g={g}"

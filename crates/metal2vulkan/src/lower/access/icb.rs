@@ -760,9 +760,11 @@ fn emit_legacy_indirect_draw(
             let ty = k32(fb, ty)?;
             let zero = k32(fb, 0)?;
             let draw = [count, instances, zero, base_vertex, base_instance];
-            let words = [(8, bytes), (12, ty)]
-                .into_iter()
-                .chain(draw.into_iter().enumerate().map(|(w, x)| (20 + 4 * w as u32, x)));
+            let words = [(8, bytes), (12, ty)].into_iter().chain(
+                draw.into_iter()
+                    .enumerate()
+                    .map(|(w, x)| (20 + 4 * w as u32, x)),
+            );
             for (at, x) in words {
                 let at = k64(fb, u64::from(at))?;
                 let to = fb.binary(BinOp::IAdd, token, at)?;
@@ -843,7 +845,9 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                     let slot = icb1_slot_addr(fb, records, index)?;
                     let hdr_flags = load_u32(fb, records, u64::from(ICB1_HDR_FLAGS_AT), true)?;
                     let max_binds_off = match stage {
-                        BufferStage::Vertex | BufferStage::Kernel => ICB1_HDR_MAX_VERTEX_OR_KERNEL_AT,
+                        BufferStage::Vertex | BufferStage::Kernel => {
+                            ICB1_HDR_MAX_VERTEX_OR_KERNEL_AT
+                        }
                         BufferStage::Fragment => ICB1_HDR_MAX_FRAGMENT_AT,
                     };
                     let max_binds = load_u32(fb, records, u64::from(max_binds_off), true)?;
@@ -1014,7 +1018,10 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
             });
             fb.if_(&mut (), is_icb1, arm, None)?;
         }
-        Write::ThreadgroupMemory { length, slot: tg_id } => {
+        Write::ThreadgroupMemory {
+            length,
+            slot: tg_id,
+        } => {
             let len_v = cx.operand(fb, *length)?;
             let tg_idx = cx.operand(fb, *tg_id)?;
             let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
@@ -1255,7 +1262,10 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                 let do_cmd: ArmFn<'_, ()> = Box::new(move |fb, _| {
                     let slot = icb1_slot_addr(fb, records, index)?;
                     let (kind_val, cmd_bit) = if indexed {
-                        (ICB1_KIND_DRAW_INDEXED_PATCHES, ICB1_CMD_BIT_DRAW_INDEXED_PATCHES)
+                        (
+                            ICB1_KIND_DRAW_INDEXED_PATCHES,
+                            ICB1_CMD_BIT_DRAW_INDEXED_PATCHES,
+                        )
                     } else {
                         (ICB1_KIND_DRAW_PATCHES, ICB1_CMD_BIT_DRAW_PATCHES)
                     };

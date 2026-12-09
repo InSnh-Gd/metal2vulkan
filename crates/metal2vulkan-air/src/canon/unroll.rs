@@ -1884,7 +1884,15 @@ pub(super) fn hint_small_counted_loops(
                     consts,
                     held: 0,
                 };
-                let decided = runs(&cx, l, &s, (&mut folder, globals), HINT_MAX_TRIPS, m, |_, _| {})?;
+                let decided = runs(
+                    &cx,
+                    l,
+                    &s,
+                    (&mut folder, globals),
+                    HINT_MAX_TRIPS,
+                    m,
+                    |_, _| {},
+                )?;
                 s.release(m);
                 let Some((trips, _)) = decided else {
                     continue;
@@ -1903,8 +1911,15 @@ pub(super) fn hint_small_counted_loops(
                         nested_unknown = true;
                         break;
                     };
-                    let nd =
-                        runs(&cx, n, &ns, (&mut folder, globals), HINT_MAX_TRIPS, m, |_, _| {})?;
+                    let nd = runs(
+                        &cx,
+                        n,
+                        &ns,
+                        (&mut folder, globals),
+                        HINT_MAX_TRIPS,
+                        m,
+                        |_, _| {},
+                    )?;
                     ns.release(m);
                     match nd {
                         Some((nt, _)) => total_trips = total_trips.saturating_mul(u64::from(nt)),

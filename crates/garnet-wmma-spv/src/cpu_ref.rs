@@ -288,13 +288,9 @@ fn stage_tile_full(
                     }
                     let tr = transpose_4x4_u16(rows);
                     for c in 0..4u32 {
-                        let dst = lds_uvec2_offset_stride(
-                            stage,
-                            ob + c,
-                            k_u2,
-                            outer_dim,
-                            row_stride_u2,
-                        ) as usize;
+                        let dst =
+                            lds_uvec2_offset_stride(stage, ob + c, k_u2, outer_dim, row_stride_u2)
+                                as usize;
                         lds[dst] = tr[c as usize];
                     }
                 } else if tp.blk_outer == 8 {
@@ -305,13 +301,9 @@ fn stage_tile_full(
                     }
                     let tr = transpose_8x8_u8(rows);
                     for c in 0..8u32 {
-                        let dst = lds_uvec2_offset_stride(
-                            stage,
-                            ob + c,
-                            k_u2,
-                            outer_dim,
-                            row_stride_u2,
-                        ) as usize;
+                        let dst =
+                            lds_uvec2_offset_stride(stage, ob + c, k_u2, outer_dim, row_stride_u2)
+                                as usize;
                         lds[dst] = tr[c as usize];
                     }
                 } else {
@@ -322,13 +314,9 @@ fn stage_tile_full(
                     }
                     let tr = transpose_8x4_u8(rows);
                     for c in 0..4u32 {
-                        let dst = lds_uvec2_offset_stride(
-                            stage,
-                            ob + c,
-                            k_u2,
-                            outer_dim,
-                            row_stride_u2,
-                        ) as usize;
+                        let dst =
+                            lds_uvec2_offset_stride(stage, ob + c, k_u2, outer_dim, row_stride_u2)
+                                as usize;
                         lds[dst] = tr[c as usize];
                     }
                 }
@@ -500,14 +488,8 @@ fn run_workgroup(
                     for kk in 0..bk_steps {
                         let ak = kt + kk * 16;
                         for mi in 0..wm_sub {
-                            let af = load_global_16x16(
-                                a,
-                                m0 + mi as u32 * 16,
-                                ak,
-                                lda,
-                                eb,
-                                transpose.0,
-                            );
+                            let af =
+                                load_global_16x16(a, m0 + mi as u32 * 16, ak, lda, eb, transpose.0);
                             for ni in 0..wn_sub {
                                 let bf = load_global_16x16(
                                     b,
@@ -570,15 +552,11 @@ fn run_workgroup(
                             transpose.1,
                         );
                         let bf: [[u16; 16]; 16] = std::array::from_fn(|kk| {
-                            std::array::from_fn(|cc| lds_read_elem(&lds_a, 64 + cc * row_u2, kk, eb))
+                            std::array::from_fn(|cc| {
+                                lds_read_elem(&lds_a, 64 + cc * row_u2, kk, eb)
+                            })
                         });
-                        wmma_step(
-                            ty,
-                            &af,
-                            &bf,
-                            &mut acc_f[0][mi][ni],
-                            &mut acc_i[0][mi][ni],
-                        );
+                        wmma_step(ty, &af, &bf, &mut acc_f[0][mi][ni], &mut acc_i[0][mi][ni]);
                     }
                 }
                 kt += 16;
@@ -586,67 +564,69 @@ fn run_workgroup(
         }
         Tier::B => {
             let row_u2_stride = tile.lds_row_uvec2();
-            let compute_stage = |stage: u32,
-                                 lds_a: &[[u32; 2]],
-                                 lds_b: &[[u32; 2]],
-                                 acc_f: &mut Vec<Vec<Vec<[[f64; 16]; 16]>>>,
-                                 acc_i: &mut Vec<Vec<Vec<[[i64; 16]; 16]>>>| {
-                for sg in 0..tile.simdgroups {
-                    let (wm_off, wn_off) = wave_origin(sg, tile);
-                    for kk in 0..bk_steps {
-                        let k_u2 = (kk * 16 * eb / 8) as usize;
-                        let a_frags: Vec<[[u16; 16]; 16]> = (0..wm_sub)
-                            .map(|mi| {
-                                std::array::from_fn(|r| {
-                                    let row_u2 = lds_uvec2_offset_stride(
-                                        stage,
-                                        wm_off + mi as u32 * 16 + r as u32,
-                                        k_u2 as u32,
-                                        tile.bm,
-                                        row_u2_stride,
-                                    ) as usize;
-                                    std::array::from_fn(|c| lds_read_elem(lds_a, row_u2, c, eb))
-                                })
-                            })
-                            .collect();
-                        let b_frags: Vec<[[u16; 16]; 16]> = (0..wn_sub)
-                            .map(|ni| {
-                                let row_u2s: [usize; 16] = std::array::from_fn(|cc| {
-                                    lds_uvec2_offset_stride(
-                                        stage,
-                                        wn_off + ni as u32 * 16 + cc as u32,
-                                        k_u2 as u32,
-                                        tile.bn,
-                                        row_u2_stride,
-                                    ) as usize
-                                });
-                                std::array::from_fn(|kk_i| {
-                                    std::array::from_fn(|cc| {
-                                        lds_read_elem(lds_b, row_u2s[cc], kk_i, eb)
+            let compute_stage =
+                |stage: u32,
+                 lds_a: &[[u32; 2]],
+                 lds_b: &[[u32; 2]],
+                 acc_f: &mut Vec<Vec<Vec<[[f64; 16]; 16]>>>,
+                 acc_i: &mut Vec<Vec<Vec<[[i64; 16]; 16]>>>| {
+                    for sg in 0..tile.simdgroups {
+                        let (wm_off, wn_off) = wave_origin(sg, tile);
+                        for kk in 0..bk_steps {
+                            let k_u2 = (kk * 16 * eb / 8) as usize;
+                            let a_frags: Vec<[[u16; 16]; 16]> = (0..wm_sub)
+                                .map(|mi| {
+                                    std::array::from_fn(|r| {
+                                        let row_u2 = lds_uvec2_offset_stride(
+                                            stage,
+                                            wm_off + mi as u32 * 16 + r as u32,
+                                            k_u2 as u32,
+                                            tile.bm,
+                                            row_u2_stride,
+                                        )
+                                            as usize;
+                                        std::array::from_fn(|c| lds_read_elem(lds_a, row_u2, c, eb))
                                     })
                                 })
-                            })
-                            .collect();
-                        for mi in 0..wm_sub {
-                            if m0 + wm_off + mi as u32 * 16 >= m {
-                                continue;
-                            }
-                            for ni in 0..wn_sub {
-                                if n0 + wn_off + ni as u32 * 16 >= n {
+                                .collect();
+                            let b_frags: Vec<[[u16; 16]; 16]> = (0..wn_sub)
+                                .map(|ni| {
+                                    let row_u2s: [usize; 16] = std::array::from_fn(|cc| {
+                                        lds_uvec2_offset_stride(
+                                            stage,
+                                            wn_off + ni as u32 * 16 + cc as u32,
+                                            k_u2 as u32,
+                                            tile.bn,
+                                            row_u2_stride,
+                                        ) as usize
+                                    });
+                                    std::array::from_fn(|kk_i| {
+                                        std::array::from_fn(|cc| {
+                                            lds_read_elem(lds_b, row_u2s[cc], kk_i, eb)
+                                        })
+                                    })
+                                })
+                                .collect();
+                            for mi in 0..wm_sub {
+                                if m0 + wm_off + mi as u32 * 16 >= m {
                                     continue;
                                 }
-                                wmma_step(
-                                    ty,
-                                    &a_frags[mi],
-                                    &b_frags[ni],
-                                    &mut acc_f[sg as usize][mi][ni],
-                                    &mut acc_i[sg as usize][mi][ni],
-                                );
+                                for ni in 0..wn_sub {
+                                    if n0 + wn_off + ni as u32 * 16 >= n {
+                                        continue;
+                                    }
+                                    wmma_step(
+                                        ty,
+                                        &a_frags[mi],
+                                        &b_frags[ni],
+                                        &mut acc_f[sg as usize][mi][ni],
+                                        &mut acc_i[sg as usize][mi][ni],
+                                    );
+                                }
                             }
                         }
                     }
-                }
-            };
+                };
 
             if interior {
                 if n_full > 0 {
@@ -789,154 +769,155 @@ fn run_workgroup(
         Tier::BDirect | Tier::ADirect => {
             let row_u2_stride = tile.lds_row_uvec2();
             if interior && n_full > 0 {
-                    if tile.tier == Tier::BDirect {
-                        stage_tile_full(
-                            a,
-                            &mut lds_a,
-                            0,
-                            tile.bm,
-                            m0,
-                            0,
-                            lda,
-                            eb,
-                            tile.bk_payload_bytes,
-                            row_u2_stride,
-                            !transpose.0,
-                            tile.threads(),
-                        );
-                    } else {
-                        stage_tile_full(
-                            b,
-                            &mut lds_b,
-                            0,
-                            tile.bn,
-                            n0,
-                            0,
-                            ldb,
-                            eb,
-                            tile.bk_payload_bytes,
-                            row_u2_stride,
-                            transpose.1,
-                            tile.threads(),
-                        );
-                    }
-                    let mut cur = 0u32;
-                    for iter in 0..n_full {
-                        let kt = iter * bk;
-                        if iter + 1 < n_full {
-                            let nxt = cur ^ 1;
-                            if tile.tier == Tier::BDirect {
-                                stage_tile_full(
-                                    a,
-                                    &mut lds_a,
-                                    nxt,
-                                    tile.bm,
-                                    m0,
-                                    (iter + 1) * bk,
-                                    lda,
-                                    eb,
-                                    tile.bk_payload_bytes,
-                                    row_u2_stride,
-                                    !transpose.0,
-                                    tile.threads(),
-                                );
-                            } else {
-                                stage_tile_full(
-                                    b,
-                                    &mut lds_b,
-                                    nxt,
-                                    tile.bn,
-                                    n0,
-                                    (iter + 1) * bk,
-                                    ldb,
-                                    eb,
-                                    tile.bk_payload_bytes,
-                                    row_u2_stride,
-                                    transpose.1,
-                                    tile.threads(),
-                                );
-                            }
+                if tile.tier == Tier::BDirect {
+                    stage_tile_full(
+                        a,
+                        &mut lds_a,
+                        0,
+                        tile.bm,
+                        m0,
+                        0,
+                        lda,
+                        eb,
+                        tile.bk_payload_bytes,
+                        row_u2_stride,
+                        !transpose.0,
+                        tile.threads(),
+                    );
+                } else {
+                    stage_tile_full(
+                        b,
+                        &mut lds_b,
+                        0,
+                        tile.bn,
+                        n0,
+                        0,
+                        ldb,
+                        eb,
+                        tile.bk_payload_bytes,
+                        row_u2_stride,
+                        transpose.1,
+                        tile.threads(),
+                    );
+                }
+                let mut cur = 0u32;
+                for iter in 0..n_full {
+                    let kt = iter * bk;
+                    if iter + 1 < n_full {
+                        let nxt = cur ^ 1;
+                        if tile.tier == Tier::BDirect {
+                            stage_tile_full(
+                                a,
+                                &mut lds_a,
+                                nxt,
+                                tile.bm,
+                                m0,
+                                (iter + 1) * bk,
+                                lda,
+                                eb,
+                                tile.bk_payload_bytes,
+                                row_u2_stride,
+                                !transpose.0,
+                                tile.threads(),
+                            );
+                        } else {
+                            stage_tile_full(
+                                b,
+                                &mut lds_b,
+                                nxt,
+                                tile.bn,
+                                n0,
+                                (iter + 1) * bk,
+                                ldb,
+                                eb,
+                                tile.bk_payload_bytes,
+                                row_u2_stride,
+                                transpose.1,
+                                tile.threads(),
+                            );
                         }
-                        for sg in 0..tile.simdgroups {
-                            let (wm_off, wn_off) = wave_origin(sg, tile);
-                            for kk in 0..bk_steps {
-                                let k_u2 = (kk * 16 * eb / 8) as usize;
-                                let ak = kt + kk * 16;
-                                if tile.tier == Tier::BDirect {
-                                    for mi in 0..wm_sub {
-                                        let af: [[u16; 16]; 16] = std::array::from_fn(|r| {
-                                            let row_u2 = lds_uvec2_offset_stride(
-                                                cur,
-                                                wm_off + mi as u32 * 16 + r as u32,
-                                                k_u2 as u32,
-                                                tile.bm,
-                                                row_u2_stride,
-                                            ) as usize;
-                                            std::array::from_fn(|c| {
-                                                lds_read_elem(&lds_a, row_u2, c, eb)
-                                            })
-                                        });
-                                        for ni in 0..wn_sub {
-                                            let bf = load_global_16x16(
-                                                b,
-                                                ak,
-                                                n0 + wn_off + ni as u32 * 16,
-                                                ldb,
-                                                eb,
-                                                transpose.1,
-                                            );
-                                            wmma_step(
-                                                ty,
-                                                &af,
-                                                &bf,
-                                                &mut acc_f[sg as usize][mi][ni],
-                                                &mut acc_i[sg as usize][mi][ni],
-                                            );
-                                        }
+                    }
+                    for sg in 0..tile.simdgroups {
+                        let (wm_off, wn_off) = wave_origin(sg, tile);
+                        for kk in 0..bk_steps {
+                            let k_u2 = (kk * 16 * eb / 8) as usize;
+                            let ak = kt + kk * 16;
+                            if tile.tier == Tier::BDirect {
+                                for mi in 0..wm_sub {
+                                    let af: [[u16; 16]; 16] = std::array::from_fn(|r| {
+                                        let row_u2 = lds_uvec2_offset_stride(
+                                            cur,
+                                            wm_off + mi as u32 * 16 + r as u32,
+                                            k_u2 as u32,
+                                            tile.bm,
+                                            row_u2_stride,
+                                        )
+                                            as usize;
+                                        std::array::from_fn(|c| {
+                                            lds_read_elem(&lds_a, row_u2, c, eb)
+                                        })
+                                    });
+                                    for ni in 0..wn_sub {
+                                        let bf = load_global_16x16(
+                                            b,
+                                            ak,
+                                            n0 + wn_off + ni as u32 * 16,
+                                            ldb,
+                                            eb,
+                                            transpose.1,
+                                        );
+                                        wmma_step(
+                                            ty,
+                                            &af,
+                                            &bf,
+                                            &mut acc_f[sg as usize][mi][ni],
+                                            &mut acc_i[sg as usize][mi][ni],
+                                        );
                                     }
-                                } else {
-                                    let b_frags: Vec<[[u16; 16]; 16]> = (0..wn_sub)
-                                        .map(|ni| {
-                                            let row_u2s: [usize; 16] = std::array::from_fn(|cc| {
-                                                lds_uvec2_offset_stride(
-                                                    cur,
-                                                    wn_off + ni as u32 * 16 + cc as u32,
-                                                    k_u2 as u32,
-                                                    tile.bn,
-                                                    row_u2_stride,
-                                                ) as usize
-                                            });
-                                            std::array::from_fn(|kk_i| {
-                                                std::array::from_fn(|cc| {
-                                                    lds_read_elem(&lds_b, row_u2s[cc], kk_i, eb)
-                                                })
+                                }
+                            } else {
+                                let b_frags: Vec<[[u16; 16]; 16]> = (0..wn_sub)
+                                    .map(|ni| {
+                                        let row_u2s: [usize; 16] = std::array::from_fn(|cc| {
+                                            lds_uvec2_offset_stride(
+                                                cur,
+                                                wn_off + ni as u32 * 16 + cc as u32,
+                                                k_u2 as u32,
+                                                tile.bn,
+                                                row_u2_stride,
+                                            ) as usize
+                                        });
+                                        std::array::from_fn(|kk_i| {
+                                            std::array::from_fn(|cc| {
+                                                lds_read_elem(&lds_b, row_u2s[cc], kk_i, eb)
                                             })
                                         })
-                                        .collect();
-                                    for mi in 0..wm_sub {
-                                        let af = load_global_16x16(
-                                            a,
-                                            m0 + wm_off + mi as u32 * 16,
-                                            ak,
-                                            lda,
-                                            eb,
-                                            transpose.0,
+                                    })
+                                    .collect();
+                                for mi in 0..wm_sub {
+                                    let af = load_global_16x16(
+                                        a,
+                                        m0 + wm_off + mi as u32 * 16,
+                                        ak,
+                                        lda,
+                                        eb,
+                                        transpose.0,
+                                    );
+                                    for ni in 0..wn_sub {
+                                        wmma_step(
+                                            ty,
+                                            &af,
+                                            &b_frags[ni],
+                                            &mut acc_f[sg as usize][mi][ni],
+                                            &mut acc_i[sg as usize][mi][ni],
                                         );
-                                        for ni in 0..wn_sub {
-                                            wmma_step(
-                                                ty,
-                                                &af,
-                                                &b_frags[ni],
-                                                &mut acc_f[sg as usize][mi][ni],
-                                                &mut acc_i[sg as usize][mi][ni],
-                                            );
-                                        }
                                     }
                                 }
                             }
                         }
-                        cur ^= 1;
                     }
+                    cur ^= 1;
+                }
             }
             // K-tail or edge path: single-buffered 16-wide A+B inside active scratch LDS.
             let lds_scratch = if tile.tier == Tier::ADirect {
@@ -1036,8 +1017,8 @@ fn run_workgroup(
                 if full_c {
                     for r in 0..16u32 {
                         for cc in 0..16u32 {
-                            let off =
-                                ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize) * ab as usize;
+                            let off = ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize)
+                                * ab as usize;
                             let raw = encode_acc(
                                 ty.spv_acc(),
                                 acc_f[sg as usize][mi][ni][r as usize][cc as usize],
@@ -1074,9 +1055,8 @@ fn run_workgroup(
                                     let u2 = lds_ep_scratch
                                         [scratch_base + r as usize * 8 + (cc as usize >> 1)];
                                     let val = u2[(cc & 1) as usize];
-                                    let off = ((r0 + r) as usize * ldc as usize
-                                        + (c0 + cc) as usize)
-                                        * 4;
+                                    let off =
+                                        ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize) * 4;
                                     c.write_u32(off, val);
                                 }
                             }
@@ -1102,9 +1082,8 @@ fn run_workgroup(
                                         [scratch_base + r as usize * 4 + (cc as usize >> 2)];
                                     let word = u2[((cc >> 1) & 1) as usize];
                                     let val = ((word >> ((cc & 1) * 16)) & 0xFFFF) as u16;
-                                    let off = ((r0 + r) as usize * ldc as usize
-                                        + (c0 + cc) as usize)
-                                        * 2;
+                                    let off =
+                                        ((r0 + r) as usize * ldc as usize + (c0 + cc) as usize) * 2;
                                     c.write_u16(off, val);
                                 }
                             }
@@ -1162,7 +1141,11 @@ fn build_ab_buffers(
         let mut tmpl = vec![0u8; tmpl_rows * row_bytes];
         for r in 0..tmpl_rows {
             let mut c_tmpl = [0u16; 30];
-            for (c_mod, slot) in c_tmpl.iter_mut().enumerate().take(period.min(cols as usize)) {
+            for (c_mod, slot) in c_tmpl
+                .iter_mut()
+                .enumerate()
+                .take(period.min(cols as usize))
+            {
                 let (i0, i1) = if tr {
                     (c_mod as u32, r as u32)
                 } else {
@@ -1288,21 +1271,7 @@ fn verify_case_with_buffers(
 
     for &(wx, wy) in &wgs {
         run_workgroup(
-            tile,
-            ty,
-            transpose,
-            mode,
-            swizzle_g,
-            m,
-            n,
-            k,
-            lda,
-            ldb,
-            ldc,
-            wx,
-            wy,
-            a_buf,
-            b_buf,
+            tile, ty, transpose, mode, swizzle_g, m, n, k, lda, ldb, ldc, wx, wy, a_buf, b_buf,
             &mut c_buf,
         );
     }

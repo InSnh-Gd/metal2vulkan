@@ -430,8 +430,7 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
     // The center read's pixel form, as a center varying's; skipped when the coverage loop already
     // runs the fragment at pixel rate (so plain `OpLoad` reads the pixel center directly without
     // quad-dependent `InterpolateAtOffset` inside the loop).
-    let at_center =
-        center && cx.inputs.multisampled && !crate::lower::fragment::loops_samples(cx);
+    let at_center = center && cx.inputs.multisampled && !crate::lower::fragment::loops_samples(cx);
     let at_pixel = at_center && interpolation_functions(cx);
     let sp = &mut cx.families.stage_io;
     sp.interface.varyings_at_pixel |= at_pixel;

@@ -92,20 +92,8 @@ fn build_f1_module(
     let c_arg = fb.arg(2);
     let tgid = fb.arg(3);
 
-    let tgid_x = fb.push(
-        i32t,
-        InstKind::ExtractElement {
-            vec: tgid,
-            idx: c0,
-        },
-    );
-    let tgid_y = fb.push(
-        i32t,
-        InstKind::ExtractElement {
-            vec: tgid,
-            idx: c1,
-        },
-    );
+    let tgid_x = fb.push(i32t, InstKind::ExtractElement { vec: tgid, idx: c0 });
+    let tgid_y = fb.push(i32t, InstKind::ExtractElement { vec: tgid, idx: c1 });
     let gx = fb.push(
         i32t,
         InstKind::BinOp {
@@ -129,10 +117,7 @@ fn build_f1_module(
 
     let tl = desc_fields[3] != 0;
     let tr = desc_fields[4] != 0;
-    let make_view = |fb: &mut FunctionBuilder<'_>,
-                     backing: Value,
-                     o0: Value,
-                     o1: Value| {
+    let make_view = |fb: &mut FunctionBuilder<'_>, backing: Value, o0: Value, o1: Value| {
         let v = fb.push(
             p_th,
             InstKind::Alloca {
@@ -201,8 +186,18 @@ fn build_f1_module(
         v
     };
 
-    let va = make_view(&mut fb, a_arg, if tl { gy } else { c0 }, if tl { c0 } else { gy });
-    let vb = make_view(&mut fb, b_arg, if tr { c0 } else { gx }, if tr { gx } else { c0 });
+    let va = make_view(
+        &mut fb,
+        a_arg,
+        if tl { gy } else { c0 },
+        if tl { c0 } else { gy },
+    );
+    let vb = make_view(
+        &mut fb,
+        b_arg,
+        if tr { c0 } else { gx },
+        if tr { gx } else { c0 },
+    );
     let vc = make_view(&mut fb, c_arg, gx, gy);
 
     let sg_sz = fb.push(
@@ -267,7 +262,11 @@ fn build_f1_module(
         let m_slot = mb.md(Md::Value(slot_c));
         let one_c = mb.constant(i32t, Const::Int(1));
         let m_one = mb.md(Md::Value(one_c));
-        let m_acc = mb.md_string(if idx == 2 { "air.read_write" } else { "air.read" });
+        let m_acc = mb.md_string(if idx == 2 {
+            "air.read_write"
+        } else {
+            "air.read"
+        });
         let m_as = mb.md_string("air.address_space");
         let m_tn_k = mb.md_string("air.arg_type_name");
         let m_tn_v = mb.md_string(&format!("tensor<{ty_name}, dextents<int, 2>>"));
@@ -399,7 +398,10 @@ fn f2_matches_cooperative_tensor_k_loop() {
             i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i32t, i32t, i32t, i32t,
         ],
     );
-    let init_decl = mb.declare("__tensorops_impl_matmul2d_op_cooperative_tensor_init", init_ty);
+    let init_decl = mb.declare(
+        "__tensorops_impl_matmul2d_op_cooperative_tensor_init",
+        init_ty,
+    );
     mb.func_mut(init_decl).unwrap().section = Some(Section::Other(sec));
 
     let gep_ty = mb.fn_ty(
@@ -424,8 +426,7 @@ fn f2_matches_cooperative_tensor_k_loop() {
     let st_ty = mb.fn_ty(
         void,
         &[
-            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, p_th, i32t, i32t, i32t, i32t,
-            i32t,
+            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, p_th, i32t, i32t, i32t, i32t, i32t,
         ],
     );
     let st_decl = mb.declare(
@@ -575,11 +576,11 @@ fn f2_matches_cooperative_tensor_k_loop() {
     // Let's switch back to header and compute exact provisional IDs:
     fb.switch_to(b_hdr);
     let k_phi_prov = InstId::new(11); // Wait: let's avoid brittle index math!
-    // Push a placeholder-free loop by switching to body only AFTER we know k_next's id?
-    // No: k_next depends on k_phi, k_phi depends on k_next. We can push k_next first? No,
-    // k_next needs k_phi's Value. Let's inspect `fb.push` return value!
-    // Wait: `k_phi` is the very next push, so `k_phi`'s Value is `Value::Inst(k_phi_id)`,
-    // and we can compute `k_next_id` deterministically as `k_phi_id + 3` (phi, icmp, condbr, then k_next is the first inst of b_body)!
+                                      // Push a placeholder-free loop by switching to body only AFTER we know k_next's id?
+                                      // No: k_next depends on k_phi, k_phi depends on k_next. We can push k_next first? No,
+                                      // k_next needs k_phi's Value. Let's inspect `fb.push` return value!
+                                      // Wait: `k_phi` is the very next push, so `k_phi`'s Value is `Value::Inst(k_phi_id)`,
+                                      // and we can compute `k_next_id` deterministically as `k_phi_id + 3` (phi, icmp, condbr, then k_next is the first inst of b_body)!
     let _ = k_phi_prov;
     let phi_id_est = match fb.push(
         i32t,
@@ -636,10 +637,7 @@ fn f2_matches_cooperative_tensor_k_loop() {
     );
     assert_eq!(k_next, Value::Inst(k_next_id));
 
-    let push_view = |fb: &mut FunctionBuilder<'_>,
-                     backing: Value,
-                     o0: Value,
-                     o1: Value| {
+    let push_view = |fb: &mut FunctionBuilder<'_>, backing: Value, o0: Value, o1: Value| {
         let v = fb.push(
             p_th,
             InstKind::Alloca {
@@ -760,7 +758,11 @@ fn f2_matches_cooperative_tensor_k_loop() {
         let m_slot = mb.md(Md::Value(slot_c));
         let one_c = mb.constant(i32t, Const::Int(1));
         let m_one = mb.md(Md::Value(one_c));
-        let m_acc = mb.md_string(if idx == 2 { "air.read_write" } else { "air.read" });
+        let m_acc = mb.md_string(if idx == 2 {
+            "air.read_write"
+        } else {
+            "air.read"
+        });
         let m_as = mb.md_string("air.address_space");
         let m_tn_k = mb.md_string("air.arg_type_name");
         let m_tn_v = mb.md_string(&format!("tensor<{ty_name}, dextents<int, 2>>"));
@@ -937,14 +939,21 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
     let sg_decl = mb.declare("air.get_simdgroup_size.i32", sg_ty);
     let init_ty = mb.fn_ty(
         void,
-        &[i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i32t, i32t, i32t, i32t],
+        &[
+            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i32t, i32t, i32t, i32t,
+        ],
     );
-    let init_decl = mb.declare("__tensorops_impl_matmul2d_op_cooperative_tensor_init", init_ty);
+    let init_decl = mb.declare(
+        "__tensorops_impl_matmul2d_op_cooperative_tensor_init",
+        init_ty,
+    );
     mb.func_mut(init_decl).unwrap().section = Some(Section::Other(sec));
 
     let num_ty = mb.fn_ty(
         i16t,
-        &[i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i32t, i32t, i32t],
+        &[
+            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i32t, i32t, i32t,
+        ],
     );
     let num_decl = mb.declare(
         "__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements",
@@ -954,7 +963,9 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
 
     let valid_ty = mb.fn_ty(
         i1t,
-        &[i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i16t, i32t, i32t, i32t, i32t],
+        &[
+            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i16t, i32t, i32t, i32t, i32t,
+        ],
     );
     let valid_decl = mb.declare(
         "__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element",
@@ -965,8 +976,8 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
     let coord_ty = mb.fn_ty(
         void,
         &[
-            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i16t, p_th, i32t, i32t, i32t,
-            i32t, i32t,
+            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i16t, p_th, i32t, i32t, i32t, i32t,
+            i32t,
         ],
     );
     let coord_decl = mb.declare(
@@ -977,7 +988,9 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
 
     let gep_ty = mb.fn_ty(
         p_th,
-        &[i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i16t, i32t, i32t, i32t],
+        &[
+            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i16t, i32t, i32t, i32t,
+        ],
     );
     let gep_decl = mb.declare(
         "__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer",
@@ -995,8 +1008,7 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
     let st_ty = mb.fn_ty(
         void,
         &[
-            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, p_th, i32t, i32t, i32t, i32t,
-            i32t,
+            i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, p_th, i32t, i32t, i32t, i32t, i32t,
         ],
     );
     let st_decl = mb.declare(
@@ -1214,7 +1226,13 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
             range: None,
         })),
     );
-    fb.push(void, InstKind::Br { dest: b_hdr, hints: None });
+    fb.push(
+        void,
+        InstKind::Br {
+            dest: b_hdr,
+            hints: None,
+        },
+    );
 
     // Epilogue header (compute provisional IDs for i_phi and i_next pushed immediately in b_latch)
     fb.switch_to(b_hdr);
@@ -1256,7 +1274,13 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
             range: None,
         })),
     );
-    let num_32 = fb.push(i32t, InstKind::Cast { op: CastOp::ZExt, v: num_el });
+    let num_32 = fb.push(
+        i32t,
+        InstKind::Cast {
+            op: CastOp::ZExt,
+            v: num_el,
+        },
+    );
     let cmp = fb.push(
         i1t,
         InstKind::ICmp {
@@ -1288,11 +1312,23 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
         },
     );
     assert_eq!(i_next, Value::Inst(i_next_id));
-    fb.push(void, InstKind::Br { dest: b_hdr, hints: None });
+    fb.push(
+        void,
+        InstKind::Br {
+            dest: b_hdr,
+            hints: None,
+        },
+    );
 
     // Epilogue guard block (`is_valid_element`)
     fb.switch_to(b_body);
-    let i_16 = fb.push(i16t, InstKind::Cast { op: CastOp::Trunc, v: i_phi });
+    let i_16 = fb.push(
+        i16t,
+        InstKind::Cast {
+            op: CastOp::Trunc,
+            v: i_phi,
+        },
+    );
     let is_valid = fb.push(
         i1t,
         InstKind::Call(Box::new(Call {
@@ -1381,7 +1417,11 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
                     range: None,
                 },
             );
-            let base_idx = if matches!(kind, TestEpKind::BiasRelu) { gx } else { gy };
+            let base_idx = if matches!(kind, TestEpKind::BiasRelu) {
+                gx
+            } else {
+                gy
+            };
             let gcol = fb.push(
                 i32t,
                 InstKind::BinOp {
@@ -1392,7 +1432,13 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
                     b: col_c,
                 },
             );
-            let gcol64 = fb.push(i64t, InstKind::Cast { op: CastOp::SExt, v: gcol });
+            let gcol64 = fb.push(
+                i64t,
+                InstKind::Cast {
+                    op: CastOp::SExt,
+                    v: gcol,
+                },
+            );
             let bp = fb.push(
                 p_dev,
                 InstKind::Gep {
@@ -1662,7 +1708,13 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
             atomic: None,
         },
     );
-    fb.push(void, InstKind::Br { dest: b_latch, hints: None });
+    fb.push(
+        void,
+        InstKind::Br {
+            dest: b_latch,
+            hints: None,
+        },
+    );
 
     // Exit block: cooperative store
     fb.switch_to(b_exit);
@@ -1696,7 +1748,11 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
         let m_slot = mb.md(Md::Value(slot_c));
         let one_c = mb.constant(i32t, Const::Int(1));
         let m_one = mb.md(Md::Value(one_c));
-        let m_acc = mb.md_string(if idx == 2 { "air.read_write" } else { "air.read" });
+        let m_acc = mb.md_string(if idx == 2 {
+            "air.read_write"
+        } else {
+            "air.read"
+        });
         let m_as = mb.md_string("air.address_space");
         let m_tn_k = mb.md_string("air.arg_type_name");
         let m_tn_v = mb.md_string(&format!("tensor<{ty_name}, dextents<int, 2>>"));
@@ -1758,8 +1814,8 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
 
 #[test]
 fn f2_matches_fused_vgpr_epilogues_and_refuses_exotic() {
-    let m_br = match_module(&build_f2_epilogue_module(TestEpKind::BiasRelu), None)
-        .expect("Bias1D + ReLU");
+    let m_br =
+        match_module(&build_f2_epilogue_module(TestEpKind::BiasRelu), None).expect("Bias1D + ReLU");
     assert_eq!(
         m_br.spec.epilogue,
         vec![
@@ -1772,8 +1828,7 @@ fn f2_matches_fused_vgpr_epilogues_and_refuses_exotic() {
     );
     crate::emit(&m_br.spec).expect("emit Bias1D + ReLU");
 
-    let m_silu =
-        match_module(&build_f2_epilogue_module(TestEpKind::SiLU), None).expect("SiLU");
+    let m_silu = match_module(&build_f2_epilogue_module(TestEpKind::SiLU), None).expect("SiLU");
     assert_eq!(m_silu.spec.epilogue, vec![EpilogueOp::SiLU]);
     crate::emit(&m_silu.spec).expect("emit SiLU");
 
@@ -1799,7 +1854,10 @@ fn f2_matches_fused_vgpr_epilogues_and_refuses_exotic() {
     // Exotic sin(x) epilogue and wrong-axis bias indexing must cleanly Refuse.
     assert!(match_module(&build_f2_epilogue_module(TestEpKind::ExoticSin), None).is_err());
     assert!(matches!(
-        match_module(&build_f2_epilogue_module(TestEpKind::BiasReluBadIndex), None),
+        match_module(
+            &build_f2_epilogue_module(TestEpKind::BiasReluBadIndex),
+            None
+        ),
         Err(Refuse::UnsupportedForm(_))
     ));
 }

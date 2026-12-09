@@ -152,7 +152,12 @@ pub(crate) fn emit_tier_a(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
                         Op::CooperativeMatrixMulAddKHR,
                         ctx.mat_c,
                         res_id,
-                        &[a_frags[mi as usize], b_frags[ni as usize], cur_accs[idx], flags],
+                        &[
+                            a_frags[mi as usize],
+                            b_frags[ni as usize],
+                            cur_accs[idx],
+                            flags,
+                        ],
                     ),
                     None => ctx.spv.result_with_id(
                         Op::CooperativeMatrixMulAddKHR,
@@ -174,7 +179,9 @@ pub(crate) fn emit_tier_a(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
 
     // K-tail after interior full loop (only executes if k_full < k_eff).
     ctx.set_block(loop_end);
-    let has_tail = ctx.spv.result(Op::ULessThan, boolt, &[k_full, ctx.args.k_eff]);
+    let has_tail = ctx
+        .spv
+        .result(Op::ULessThan, boolt, &[k_full, ctx.args.k_eff]);
     let tail_blk = ctx.spv.id();
     let tail_merge = ctx.spv.id();
     let pred_no_tail = ctx.cur_block;
@@ -252,7 +259,9 @@ fn emit_tier_a_safe_loop(
 
     ctx.set_block(hdr);
     let kt_next = ctx.spv.id();
-    let kt = ctx.spv.result(Op::Phi, u32t, &[k_start, pre, kt_next, cont]);
+    let kt = ctx
+        .spv
+        .result(Op::Phi, u32t, &[k_start, pre, kt_next, cont]);
     let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
     let acc_phis: Vec<u32> = (0..acc_n)
         .map(|i| {
@@ -291,7 +300,9 @@ fn emit_tier_a_safe_loop(
             } else {
                 ctx.spv.result(Op::IAdd, u32t, &[ctx.lane, cs])
             };
-            let o = ctx.spv.result(Op::ShiftRightLogical, u32t, &[u2i, row_shift]);
+            let o = ctx
+                .spv
+                .result(Op::ShiftRightLogical, u32t, &[u2i, row_shift]);
             let ku = ctx.spv.result(Op::BitwiseAnd, u32t, &[u2i, col_mask]);
             let og = ctx.spv.result(Op::IAdd, u32t, &[m_sub, o]);
             let k_off = ctx.spv.result(Op::IMul, u32t, &[ku, c_elems_per_u2]);
@@ -332,7 +343,9 @@ fn emit_tier_a_safe_loop(
                 } else {
                     ctx.spv.result(Op::IAdd, u32t, &[ctx.lane, cs])
                 };
-                let o = ctx.spv.result(Op::ShiftRightLogical, u32t, &[u2i, row_shift]);
+                let o = ctx
+                    .spv
+                    .result(Op::ShiftRightLogical, u32t, &[u2i, row_shift]);
                 let ku = ctx.spv.result(Op::BitwiseAnd, u32t, &[u2i, col_mask]);
                 let og = ctx.spv.result(Op::IAdd, u32t, &[n_sub, o]);
                 let k_off = ctx.spv.result(Op::IMul, u32t, &[ku, c_elems_per_u2]);

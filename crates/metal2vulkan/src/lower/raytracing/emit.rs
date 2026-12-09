@@ -197,12 +197,7 @@ fn u32_to_u64(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
     fb.convert(ConvOp::UConvert, x, ty)
 }
 
-fn bda_load(
-    fb: &mut FunctionBuilder<'_>,
-    addr: SValue,
-    ty: TypeId,
-    align: u32,
-) -> BResult<SValue> {
+fn bda_load(fb: &mut FunctionBuilder<'_>, addr: SValue, ty: TypeId, align: u32) -> BResult<SValue> {
     let p = fb.device_place_read_only(addr, ty)?;
     fb.load(
         p,
@@ -820,112 +815,116 @@ fn emit_curve_aabb_candidate(
                     fb.loop_(
                         &mut (),
                         LoopSpec::default(),
-                        Box::new(move |fb: &mut FunctionBuilder<'_>, ctx: &mut (), lc: &LoopCtx| {
-                            let i = fb.load(step_var, MemAccess::default())?;
-                            let done = fb.binary(BinOp::UGreaterThanEqual, i, nsteps)?;
-                            fb.if_(
-                                ctx,
-                                done,
-                                Box::new(|fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                                    lc.break_(fb)?;
-                                    Ok(ArmEnd::Exits)
-                                }),
-                                None,
-                            )?;
-                            let next_i = fb.binary(BinOp::IAdd, i, one_u)?;
-                            fb.store(step_var, next_i, MemAccess::default())?;
+                        Box::new(
+                            move |fb: &mut FunctionBuilder<'_>, ctx: &mut (), lc: &LoopCtx| {
+                                let i = fb.load(step_var, MemAccess::default())?;
+                                let done = fb.binary(BinOp::UGreaterThanEqual, i, nsteps)?;
+                                fb.if_(
+                                    ctx,
+                                    done,
+                                    Box::new(|fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                                        lc.break_(fb)?;
+                                        Ok(ArmEnd::Exits)
+                                    }),
+                                    None,
+                                )?;
+                                let next_i = fb.binary(BinOp::IAdd, i, one_u)?;
+                                fb.store(step_var, next_i, MemAccess::default())?;
 
-                            let fi = fb.convert(ConvOp::ConvertUToF, i, f32_)?;
-                            let u_num = fb.binary(BinOp::FAdd, fi, half_f)?;
-                            let u = fb.binary(BinOp::FMul, u_num, inv_n)?;
-                            let om = fb.binary(BinOp::FSub, one_f, u)?;
-                            let om2 = fb.binary(BinOp::FMul, om, om)?;
-                            let om3 = fb.binary(BinOp::FMul, om2, om)?;
-                            let u2 = fb.binary(BinOp::FMul, u, u)?;
-                            let u3 = fb.binary(BinOp::FMul, u2, u)?;
-                            let w1_t = fb.binary(BinOp::FMul, three_f, om2)?;
-                            let w1 = fb.binary(BinOp::FMul, w1_t, u)?;
-                            let w2_t = fb.binary(BinOp::FMul, three_f, om)?;
-                            let w2 = fb.binary(BinOp::FMul, w2_t, u2)?;
+                                let fi = fb.convert(ConvOp::ConvertUToF, i, f32_)?;
+                                let u_num = fb.binary(BinOp::FAdd, fi, half_f)?;
+                                let u = fb.binary(BinOp::FMul, u_num, inv_n)?;
+                                let om = fb.binary(BinOp::FSub, one_f, u)?;
+                                let om2 = fb.binary(BinOp::FMul, om, om)?;
+                                let om3 = fb.binary(BinOp::FMul, om2, om)?;
+                                let u2 = fb.binary(BinOp::FMul, u, u)?;
+                                let u3 = fb.binary(BinOp::FMul, u2, u)?;
+                                let w1_t = fb.binary(BinOp::FMul, three_f, om2)?;
+                                let w1 = fb.binary(BinOp::FMul, w1_t, u)?;
+                                let w2_t = fb.binary(BinOp::FMul, three_f, om)?;
+                                let w2 = fb.binary(BinOp::FMul, w2_t, u2)?;
 
-                            let s0 = splat4(fb, om3)?;
-                            let s1 = splat4(fb, w1)?;
-                            let s2 = splat4(fb, w2)?;
-                            let s3 = splat4(fb, u3)?;
-                            let p0 = fb.binary(BinOp::FMul, b0, s0)?;
-                            let p1 = fb.binary(BinOp::FMul, b1, s1)?;
-                            let p2 = fb.binary(BinOp::FMul, b2, s2)?;
-                            let p3 = fb.binary(BinOp::FMul, b3, s3)?;
-                            let p01 = fb.binary(BinOp::FAdd, p0, p1)?;
-                            let p23 = fb.binary(BinOp::FAdd, p2, p3)?;
-                            let pt = fb.binary(BinOp::FAdd, p01, p23)?;
+                                let s0 = splat4(fb, om3)?;
+                                let s1 = splat4(fb, w1)?;
+                                let s2 = splat4(fb, w2)?;
+                                let s3 = splat4(fb, u3)?;
+                                let p0 = fb.binary(BinOp::FMul, b0, s0)?;
+                                let p1 = fb.binary(BinOp::FMul, b1, s1)?;
+                                let p2 = fb.binary(BinOp::FMul, b2, s2)?;
+                                let p3 = fb.binary(BinOp::FMul, b3, s3)?;
+                                let p01 = fb.binary(BinOp::FAdd, p0, p1)?;
+                                let p23 = fb.binary(BinOp::FAdd, p2, p3)?;
+                                let pt = fb.binary(BinOp::FAdd, p01, p23)?;
 
-                            let px = fb.composite_extract(pt, &[0])?;
-                            let py = fb.composite_extract(pt, &[1])?;
-                            let pz = fb.composite_extract(pt, &[2])?;
-                            let pr = fb.composite_extract(pt, &[3])?;
-                            let p3v = fb.composite_construct(vec3, &[px, py, pz])?;
+                                let px = fb.composite_extract(pt, &[0])?;
+                                let py = fb.composite_extract(pt, &[1])?;
+                                let pz = fb.composite_extract(pt, &[2])?;
+                                let pr = fb.composite_extract(pt, &[3])?;
+                                let p3v = fb.composite_construct(vec3, &[px, py, pz])?;
 
-                            let rel = fb.binary(BinOp::FSub, p3v, ro)?;
-                            let proj = fb.binary(BinOp::Dot, rel, rd)?;
-                            let tau = fb.binary(BinOp::FDiv, proj, rd_len2)?;
-                            let tau3 = splat3(fb, tau)?;
-                            let step_v = fb.binary(BinOp::FMul, rd, tau3)?;
-                            let closest = fb.binary(BinOp::FAdd, ro, step_v)?;
-                            let diff = fb.binary(BinOp::FSub, closest, p3v)?;
-                            let dist2 = fb.binary(BinOp::Dot, diff, diff)?;
-                            let r2 = fb.binary(BinOp::FMul, pr, pr)?;
-                            let inside = fb.binary(BinOp::FOrdLessThanEqual, dist2, r2)?;
+                                let rel = fb.binary(BinOp::FSub, p3v, ro)?;
+                                let proj = fb.binary(BinOp::Dot, rel, rd)?;
+                                let tau = fb.binary(BinOp::FDiv, proj, rd_len2)?;
+                                let tau3 = splat3(fb, tau)?;
+                                let step_v = fb.binary(BinOp::FMul, rd, tau3)?;
+                                let closest = fb.binary(BinOp::FAdd, ro, step_v)?;
+                                let diff = fb.binary(BinOp::FSub, closest, p3v)?;
+                                let dist2 = fb.binary(BinOp::Dot, diff, diff)?;
+                                let r2 = fb.binary(BinOp::FMul, pr, pr)?;
+                                let inside = fb.binary(BinOp::FOrdLessThanEqual, dist2, r2)?;
 
-                            fb.if_(
-                                ctx,
-                                inside,
-                                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                                    let rem = fb.binary(BinOp::FSub, r2, dist2)?;
-                                    let rem = fb.glsl(GlslOp::FMax, &[rem, zero_f])?;
-                                    let dt2 = fb.binary(BinOp::FDiv, rem, rd_len2)?;
-                                    let dt = fb.glsl(GlslOp::Sqrt, &[dt2])?;
-                                    let t_near = fb.binary(BinOp::FSub, tau, dt)?;
-                                    let t_far = fb.binary(BinOp::FAdd, tau, dt)?;
-                                    let use_far =
-                                        fb.binary(BinOp::FOrdLessThan, t_near, sc.tmin)?;
-                                    let t_hit = fb.select(use_far, t_far, t_near)?;
-                                    let cur_best =
-                                        fb.load(sc.best_t, MemAccess::default())?;
-                                    let ge_min = fb.binary(
-                                        BinOp::FOrdGreaterThanEqual,
-                                        t_hit,
-                                        sc.tmin,
-                                    )?;
-                                    let le_max =
-                                        fb.binary(BinOp::FOrdLessThan, t_hit, cur_best)?;
-                                    let hit_ok =
-                                        fb.binary(BinOp::LogicalAnd, ge_min, le_max)?;
-                                    fb.if_(
-                                        &mut (),
-                                        hit_ok,
-                                        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                                            fb.store(sc.best_t, t_hit, MemAccess::default())?;
-                                            let du = fb.binary(BinOp::FMul, t_span, u)?;
-                                            let u_glob = fb.binary(BinOp::FAdd, t0, du)?;
-                                            fb.store(
-                                                curve_param,
-                                                u_glob,
-                                                MemAccess::default(),
-                                            )?;
-                                            let yes = bool_c(fb, true)?;
-                                            fb.store(curve_hit, yes, MemAccess::default())?;
-                                            fb.ray_query_generate(query, t_hit)?;
-                                            Ok(ArmEnd::FallThrough(Vec::new()))
-                                        }),
-                                        None,
-                                    )?;
-                                    Ok(ArmEnd::FallThrough(Vec::new()))
-                                }),
-                                None,
-                            )?;
-                            Ok(())
-                        }),
+                                fb.if_(
+                                    ctx,
+                                    inside,
+                                    Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                                        let rem = fb.binary(BinOp::FSub, r2, dist2)?;
+                                        let rem = fb.glsl(GlslOp::FMax, &[rem, zero_f])?;
+                                        let dt2 = fb.binary(BinOp::FDiv, rem, rd_len2)?;
+                                        let dt = fb.glsl(GlslOp::Sqrt, &[dt2])?;
+                                        let t_near = fb.binary(BinOp::FSub, tau, dt)?;
+                                        let t_far = fb.binary(BinOp::FAdd, tau, dt)?;
+                                        let use_far =
+                                            fb.binary(BinOp::FOrdLessThan, t_near, sc.tmin)?;
+                                        let t_hit = fb.select(use_far, t_far, t_near)?;
+                                        let cur_best = fb.load(sc.best_t, MemAccess::default())?;
+                                        let ge_min =
+                                            fb.binary(BinOp::FOrdGreaterThanEqual, t_hit, sc.tmin)?;
+                                        let le_max =
+                                            fb.binary(BinOp::FOrdLessThan, t_hit, cur_best)?;
+                                        let hit_ok =
+                                            fb.binary(BinOp::LogicalAnd, ge_min, le_max)?;
+                                        fb.if_(
+                                            &mut (),
+                                            hit_ok,
+                                            Box::new(
+                                                move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                                                    fb.store(
+                                                        sc.best_t,
+                                                        t_hit,
+                                                        MemAccess::default(),
+                                                    )?;
+                                                    let du = fb.binary(BinOp::FMul, t_span, u)?;
+                                                    let u_glob = fb.binary(BinOp::FAdd, t0, du)?;
+                                                    fb.store(
+                                                        curve_param,
+                                                        u_glob,
+                                                        MemAccess::default(),
+                                                    )?;
+                                                    let yes = bool_c(fb, true)?;
+                                                    fb.store(curve_hit, yes, MemAccess::default())?;
+                                                    fb.ray_query_generate(query, t_hit)?;
+                                                    Ok(ArmEnd::FallThrough(Vec::new()))
+                                                },
+                                            ),
+                                            None,
+                                        )?;
+                                        Ok(ArmEnd::FallThrough(Vec::new()))
+                                    }),
+                                    None,
+                                )?;
+                                Ok(())
+                            },
+                        ),
                     )?;
                     Ok(ArmEnd::FallThrough(Vec::new()))
                 }),
@@ -1072,14 +1071,12 @@ fn emit_motion_aabb_candidate(
                     let addr1 = fb.binary(BinOp::IAdd, base, off1)?;
 
                     let a_splat = splat3(fb, alpha)?;
-                    let lerp3 = |fb: &mut FunctionBuilder<'_>,
-                                 p0: SValue,
-                                 p1: SValue|
-                     -> BResult<SValue> {
-                        let d = fb.binary(BinOp::FSub, p1, p0)?;
-                        let m = fb.binary(BinOp::FMul, d, a_splat)?;
-                        fb.binary(BinOp::FAdd, p0, m)
-                    };
+                    let lerp3 =
+                        |fb: &mut FunctionBuilder<'_>, p0: SValue, p1: SValue| -> BResult<SValue> {
+                            let d = fb.binary(BinOp::FSub, p1, p0)?;
+                            let m = fb.binary(BinOp::FMul, d, a_splat)?;
+                            fb.binary(BinOp::FAdd, p0, m)
+                        };
                     let p0a = load_vec3_bda(fb, addr0, 0)?;
                     let p0b = load_vec3_bda(fb, addr1, 0)?;
                     let tv0 = lerp3(fb, p0a, p0b)?;
@@ -1300,15 +1297,14 @@ fn committed(
             }
             ResultField::FrontFacing => {
                 let hw = get(fb, RayQueryValue::FrontFace)?;
-                let front = if let (Some(mf), Some(rk)) =
-                    (sidecar.and_then(|s| s.motion_ff), raw_kind)
-                {
-                    let gm = is_gen_motion(fb, rk)?;
-                    let mv = fb.load(mf, MemAccess::default())?;
-                    fb.select(gm, mv, hw)?
-                } else {
-                    hw
-                };
+                let front =
+                    if let (Some(mf), Some(rk)) = (sidecar.and_then(|s| s.motion_ff), raw_kind) {
+                        let gm = is_gen_motion(fb, rk)?;
+                        let mv = fb.load(mf, MemAccess::default())?;
+                        fb.select(gm, mv, hw)?
+                    } else {
+                        hw
+                    };
                 fb.binary(BinOp::LogicalNotEqual, front, ccw)?
             }
             ResultField::WorldToObject(n) | ResultField::ObjectToWorld(n) => {

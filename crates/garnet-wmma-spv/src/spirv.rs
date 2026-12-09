@@ -244,12 +244,6 @@ impl Default for SpvBuilder {
     }
 }
 
-impl Default for SpvBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SpvBuilder {
     pub fn new() -> Self {
         let mut b = Self {
@@ -530,9 +524,8 @@ impl SpvBuilder {
 
     /// Assemble the complete SPIR-V binary word stream.
     pub fn finish(self, entry_name: &str, local_size: [u32; 3]) -> Vec<u32> {
-        let mut words = Vec::with_capacity(
-            64 + self.decorations.len() + self.decls.len() + self.body.len(),
-        );
+        let mut words =
+            Vec::with_capacity(64 + self.decorations.len() + self.decls.len() + self.body.len());
         words.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, self.next_id + 1, 0]);
 
         for cap in &self.caps {

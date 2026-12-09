@@ -63,38 +63,35 @@ pub enum LoadedBias {
         aligned16: u32, // bool (valid && s0 == ab && addr % 16 == 0)
     },
     /// Raw 1D StorageBuffer array of `acc_ty`.
-    Buffer1D {
-        buf_var: u32,
-        p_acc_sb: u32,
-    },
+    Buffer1D { buf_var: u32, p_acc_sb: u32 },
 }
 
 /// SSA values loaded from either `VulkanPush48` or `GarnetTensorV1`, consumed uniformly by
 /// Tier A, Tier B, B-direct, and the epilogue.
 #[derive(Clone, Copy)]
 pub struct LoadedArgs {
-    pub a_addr: u32,        // u64
-    pub b_addr: u32,        // u64
-    pub c_addr: u32,        // u64
-    pub m_a: u32,           // u32 (logical M bound of A)
-    pub m_c: u32,           // u32 (logical M bound of C)
-    pub n_b: u32,           // u32 (logical N bound of B)
-    pub n_c: u32,           // u32 (logical N bound of C)
-    pub k_eff: u32,         // u32 (effective K loop bound)
-    pub a_s0_bytes: u32,    // u64 byte stride along dim 0 (contiguous in fast path)
-    pub a_s1_bytes: u32,    // u64 byte stride along dim 1 (outer row stride)
-    pub b_s0_bytes: u32,    // u64
-    pub b_s1_bytes: u32,    // u64
-    pub c_s0_bytes: u32,    // u64
-    pub c_s1_bytes: u32,    // u64
-    pub lda_elems: u32,     // u32 (outer stride in elements; valid when aligned16_ab)
-    pub ldb_elems: u32,     // u32
-    pub ldc_elems: u32,     // u32 (valid when c_aligned16)
-    pub a_valid: u32,       // bool
-    pub b_valid: u32,       // bool
-    pub c_valid: u32,       // bool
-    pub aligned16_ab: u32,  // bool (WG-uniform: A & B valid, 16B aligned, unit dim0 stride)
-    pub c_aligned16: u32,   // bool (WG-uniform: C valid, 16B aligned, unit dim0 stride)
+    pub a_addr: u32,       // u64
+    pub b_addr: u32,       // u64
+    pub c_addr: u32,       // u64
+    pub m_a: u32,          // u32 (logical M bound of A)
+    pub m_c: u32,          // u32 (logical M bound of C)
+    pub n_b: u32,          // u32 (logical N bound of B)
+    pub n_c: u32,          // u32 (logical N bound of C)
+    pub k_eff: u32,        // u32 (effective K loop bound)
+    pub a_s0_bytes: u32,   // u64 byte stride along dim 0 (contiguous in fast path)
+    pub a_s1_bytes: u32,   // u64 byte stride along dim 1 (outer row stride)
+    pub b_s0_bytes: u32,   // u64
+    pub b_s1_bytes: u32,   // u64
+    pub c_s0_bytes: u32,   // u64
+    pub c_s1_bytes: u32,   // u64
+    pub lda_elems: u32,    // u32 (outer stride in elements; valid when aligned16_ab)
+    pub ldb_elems: u32,    // u32
+    pub ldc_elems: u32,    // u32 (valid when c_aligned16)
+    pub a_valid: u32,      // bool
+    pub b_valid: u32,      // bool
+    pub c_valid: u32,      // bool
+    pub aligned16_ab: u32, // bool (WG-uniform: A & B valid, 16B aligned, unit dim0 stride)
+    pub c_aligned16: u32,  // bool (WG-uniform: C valid, 16B aligned, unit dim0 stride)
     pub bias: Option<LoadedBias>,
 }
 
@@ -201,11 +198,7 @@ pub fn declare_iface(
 }
 
 /// Emit entry-block loads decoding `DeclaredIface` into unified `LoadedArgs`.
-pub fn load_args(
-    spv: &mut SpvBuilder,
-    decl: &DeclaredIface,
-    spec: &KernelSpec,
-) -> LoadedArgs {
+pub fn load_args(spv: &mut SpvBuilder, decl: &DeclaredIface, spec: &KernelSpec) -> LoadedArgs {
     let eb = spec.ty.elem_bytes();
     let ab = spec.ty.acc_bytes();
     let u32t = spv.u32_ty;

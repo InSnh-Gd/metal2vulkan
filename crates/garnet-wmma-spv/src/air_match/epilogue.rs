@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Fused VGPR elementwise epilogue pattern matcher for Metal 4 cooperative-tensor `matmul2d`.
 
-use metal2vulkan_air::intrinsics::{AirIntrinsic, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic, Math, MathFn, Sign};
+use metal2vulkan_air::intrinsics::{
+    AirIntrinsic, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic, Math, MathFn, Sign,
+};
 use metal2vulkan_air::ir::{
     BinOp, Body, Callee, CastOp, Const, FloatPredicate, InstId, InstKind, IntPredicate,
     ModuleParts, Type, Value,
@@ -112,7 +114,10 @@ fn match_tanh_call(body: &Body, v: Value) -> Option<Value> {
     let is_tanh = matches!(
         call.callee,
         Callee::Air {
-            op: AirIntrinsic::Math(Math { f: MathFn::Tanh, .. }),
+            op: AirIntrinsic::Math(Math {
+                f: MathFn::Tanh,
+                ..
+            }),
             ..
         }
     );
@@ -210,9 +215,7 @@ fn match_gelu_one_plus_tanh(parts: &ModuleParts, body: &Body, v: Value) -> Optio
         .is_some_and(|c| approx_eq(c, 0.797_884_6, 1e-3))
     {
         sb
-    } else if eval_const_f32(parts, body, sb, 4)
-        .is_some_and(|c| approx_eq(c, 0.797_884_6, 1e-3))
-    {
+    } else if eval_const_f32(parts, body, sb, 4).is_some_and(|c| approx_eq(c, 0.797_884_6, 1e-3)) {
         sa
     } else {
         return None;
@@ -327,7 +330,9 @@ fn match_epilogue_at(
     depth: u32,
 ) -> Result<Vec<EpilogueOp>, Refuse> {
     if depth == 0 {
-        return Err(Refuse::UnsupportedForm("epilogue expression too deep".into()));
+        return Err(Refuse::UnsupportedForm(
+            "epilogue expression too deep".into(),
+        ));
     }
     let v = if out_ty.is_float() {
         strip_fp_casts(body, val)
@@ -346,10 +351,10 @@ fn match_epilogue_at(
         .insts
         .get(id)
         .ok_or_else(|| Refuse::InvalidAir("epilogue inst out of range".into()))?;
-    let rec = |sub: Value| match_epilogue_at(parts, body, sub, load_id, bias_ctx, out_ty, depth - 1);
-    let is_bias = |u: Value| {
-        bias_ctx.is_some_and(|(bid, _)| strip_fp_casts(body, u) == Value::Inst(bid))
-    };
+    let rec =
+        |sub: Value| match_epilogue_at(parts, body, sub, load_id, bias_ctx, out_ty, depth - 1);
+    let is_bias =
+        |u: Value| bias_ctx.is_some_and(|(bid, _)| strip_fp_casts(body, u) == Value::Inst(bid));
 
     match &inst.kind {
         InstKind::FNeg { v: sub, .. } => {
@@ -473,8 +478,7 @@ fn match_epilogue_at(
                     else {
                         return None;
                     };
-                    if !eval_const_f32(parts, body, da, 4)
-                        .is_some_and(|c| approx_eq(c, 1.0, 1e-6))
+                    if !eval_const_f32(parts, body, da, 4).is_some_and(|c| approx_eq(c, 1.0, 1e-6))
                     {
                         return None;
                     }
@@ -532,7 +536,9 @@ fn match_epilogue_at(
                         return Ok(ops);
                     }
                 }
-                Err(Refuse::UnsupportedForm("unsupported fdiv in epilogue".into()))
+                Err(Refuse::UnsupportedForm(
+                    "unsupported fdiv in epilogue".into(),
+                ))
             }
             BinOp::Add => {
                 if let Some((_, bb)) = bias_ctx {
@@ -556,7 +562,9 @@ fn match_epilogue_at(
                     ops.push(EpilogueOp::AddScalarI32(c as i32));
                     Ok(ops)
                 } else {
-                    Err(Refuse::UnsupportedForm("non-constant int add in epilogue".into()))
+                    Err(Refuse::UnsupportedForm(
+                        "non-constant int add in epilogue".into(),
+                    ))
                 }
             }
             BinOp::Sub => {
@@ -565,7 +573,9 @@ fn match_epilogue_at(
                     ops.push(EpilogueOp::AddScalarI32((c as i32).wrapping_neg()));
                     Ok(ops)
                 } else {
-                    Err(Refuse::UnsupportedForm("non-constant int sub in epilogue".into()))
+                    Err(Refuse::UnsupportedForm(
+                        "non-constant int sub in epilogue".into(),
+                    ))
                 }
             }
             BinOp::Mul => {
@@ -578,7 +588,9 @@ fn match_epilogue_at(
                     ops.push(EpilogueOp::MulScalarI32(c as i32));
                     Ok(ops)
                 } else {
-                    Err(Refuse::UnsupportedForm("non-constant int mul in epilogue".into()))
+                    Err(Refuse::UnsupportedForm(
+                        "non-constant int mul in epilogue".into(),
+                    ))
                 }
             }
             _ => Err(Refuse::UnsupportedForm(format!(
@@ -596,12 +608,18 @@ fn match_epilogue_at(
             match cinst.kind {
                 InstKind::FCmp { pred, a, b, .. } => {
                     let is_relu = match pred {
-                        FloatPredicate::Ogt | FloatPredicate::Oge | FloatPredicate::Ugt | FloatPredicate::Uge => {
+                        FloatPredicate::Ogt
+                        | FloatPredicate::Oge
+                        | FloatPredicate::Ugt
+                        | FloatPredicate::Uge => {
                             eval_const_f32(parts, body, b, 4) == Some(0.0)
                                 && *t == a
                                 && eval_const_f32(parts, body, *f, 4) == Some(0.0)
                         }
-                        FloatPredicate::Olt | FloatPredicate::Ole | FloatPredicate::Ult | FloatPredicate::Ule => {
+                        FloatPredicate::Olt
+                        | FloatPredicate::Ole
+                        | FloatPredicate::Ult
+                        | FloatPredicate::Ule => {
                             eval_const_f32(parts, body, b, 4) == Some(0.0)
                                 && eval_const_f32(parts, body, *t, 4) == Some(0.0)
                                 && *f == a
@@ -613,7 +631,9 @@ fn match_epilogue_at(
                         ops.push(EpilogueOp::ReLU);
                         return Ok(ops);
                     }
-                    Err(Refuse::UnsupportedForm("unrecognized fcmp+select in epilogue".into()))
+                    Err(Refuse::UnsupportedForm(
+                        "unrecognized fcmp+select in epilogue".into(),
+                    ))
                 }
                 InstKind::ICmp { pred, a, b } => {
                     let is_relu = match pred {
@@ -634,9 +654,13 @@ fn match_epilogue_at(
                         ops.push(EpilogueOp::ReLU);
                         return Ok(ops);
                     }
-                    Err(Refuse::UnsupportedForm("unrecognized icmp+select in epilogue".into()))
+                    Err(Refuse::UnsupportedForm(
+                        "unrecognized icmp+select in epilogue".into(),
+                    ))
                 }
-                _ => Err(Refuse::UnsupportedForm("unsupported select in epilogue".into())),
+                _ => Err(Refuse::UnsupportedForm(
+                    "unsupported select in epilogue".into(),
+                )),
             }
         }
         InstKind::Call(call) => match call.callee {
@@ -644,12 +668,26 @@ fn match_epilogue_at(
                 op: AirIntrinsic::Math(Math { f: func, .. }),
                 ..
             } => match func {
-                MathFn::FMax | MathFn::Max if call.args.len() == 2 => {
-                    match_fmax_epilogue(parts, body, call.args[0], call.args[1], load_id, bias_ctx, out_ty, depth)
-                }
-                MathFn::FMin | MathFn::Min if call.args.len() == 2 => {
-                    match_fmin_epilogue(parts, body, call.args[0], call.args[1], load_id, bias_ctx, out_ty, depth)
-                }
+                MathFn::FMax | MathFn::Max if call.args.len() == 2 => match_fmax_epilogue(
+                    parts,
+                    body,
+                    call.args[0],
+                    call.args[1],
+                    load_id,
+                    bias_ctx,
+                    out_ty,
+                    depth,
+                ),
+                MathFn::FMin | MathFn::Min if call.args.len() == 2 => match_fmin_epilogue(
+                    parts,
+                    body,
+                    call.args[0],
+                    call.args[1],
+                    load_id,
+                    bias_ctx,
+                    out_ty,
+                    depth,
+                ),
                 MathFn::Clamp if call.args.len() == 3 => {
                     let lo = eval_const_f32(parts, body, call.args[1], 4).ok_or_else(|| {
                         Refuse::UnsupportedForm("non-constant clamp lo in epilogue".into())
@@ -678,7 +716,9 @@ fn match_epilogue_at(
                     } else if let Some(s) = eval_const_f32(parts, body, call.args[0], 4) {
                         (call.args[1], s)
                     } else {
-                        return Err(Refuse::UnsupportedForm("non-constant fma scale in epilogue".into()));
+                        return Err(Refuse::UnsupportedForm(
+                            "non-constant fma scale in epilogue".into(),
+                        ));
                     };
                     let mut ops = rec(x)?;
                     ops.push(EpilogueOp::MulScalarF32(scale.to_bits()));
@@ -723,28 +763,45 @@ fn match_epilogue_at(
                 ))),
             },
             Callee::Llvm {
-                op: LlvmIntrinsic::Float {
-                    op: LlvmFloatOp::MaxNum,
-                    ..
-                },
+                op:
+                    LlvmIntrinsic::Float {
+                        op: LlvmFloatOp::MaxNum,
+                        ..
+                    },
                 ..
-            } if call.args.len() == 2 => {
-                match_fmax_epilogue(parts, body, call.args[0], call.args[1], load_id, bias_ctx, out_ty, depth)
-            }
+            } if call.args.len() == 2 => match_fmax_epilogue(
+                parts,
+                body,
+                call.args[0],
+                call.args[1],
+                load_id,
+                bias_ctx,
+                out_ty,
+                depth,
+            ),
             Callee::Llvm {
-                op: LlvmIntrinsic::Float {
-                    op: LlvmFloatOp::MinNum,
-                    ..
-                },
+                op:
+                    LlvmIntrinsic::Float {
+                        op: LlvmFloatOp::MinNum,
+                        ..
+                    },
                 ..
-            } if call.args.len() == 2 => {
-                match_fmin_epilogue(parts, body, call.args[0], call.args[1], load_id, bias_ctx, out_ty, depth)
-            }
+            } if call.args.len() == 2 => match_fmin_epilogue(
+                parts,
+                body,
+                call.args[0],
+                call.args[1],
+                load_id,
+                bias_ctx,
+                out_ty,
+                depth,
+            ),
             Callee::Llvm {
-                op: LlvmIntrinsic::Int {
-                    op: LlvmIntOp::SMax,
-                    ..
-                },
+                op:
+                    LlvmIntrinsic::Int {
+                        op: LlvmIntOp::SMax,
+                        ..
+                    },
                 ..
             } if call.args.len() == 2 => {
                 if eval_const_int(parts, body, call.args[1], 4) == Some(0) {
@@ -759,7 +816,9 @@ fn match_epilogue_at(
                     Err(Refuse::UnsupportedForm("non-zero smax in epilogue".into()))
                 }
             }
-            _ => Err(Refuse::UnsupportedForm("unsupported call in epilogue".into())),
+            _ => Err(Refuse::UnsupportedForm(
+                "unsupported call in epilogue".into(),
+            )),
         },
         other => Err(Refuse::UnsupportedForm(format!(
             "unsupported epilogue expression {other:?}"
@@ -783,7 +842,9 @@ fn match_fmax_epilogue(
     } else if let Some(c) = eval_const_f32(parts, body, a, 4) {
         (b, c)
     } else {
-        return Err(Refuse::UnsupportedForm("non-constant fmax in epilogue".into()));
+        return Err(Refuse::UnsupportedForm(
+            "non-constant fmax in epilogue".into(),
+        ));
     };
     // Check `fmax(fmin(x, hi), lo)` -> ClampF32 { lo, hi }.
     if let Some((inner, hi)) = unwrap_const_fmin(parts, body, sub) {
@@ -820,7 +881,9 @@ fn match_fmin_epilogue(
     } else if let Some(c) = eval_const_f32(parts, body, a, 4) {
         (b, c)
     } else {
-        return Err(Refuse::UnsupportedForm("non-constant fmin in epilogue".into()));
+        return Err(Refuse::UnsupportedForm(
+            "non-constant fmin in epilogue".into(),
+        ));
     };
     // Check `fmin(fmax(x, lo), hi)` -> ClampF32 { lo, hi }.
     if let Some((inner, lo)) = unwrap_const_fmax(parts, body, sub) {
@@ -901,4 +964,3 @@ fn unwrap_const_fmin(parts: &ModuleParts, body: &Body, v: Value) -> Option<(Valu
         eval_const_f32(parts, body, call.args[0], 4).map(|c| (call.args[1], c))
     }
 }
-

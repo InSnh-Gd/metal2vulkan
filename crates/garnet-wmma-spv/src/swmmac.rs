@@ -16,8 +16,8 @@
 use serde_json::{json, Value};
 
 use crate::spirv::{
-    BuiltIn, Capability, Decoration, FPEncoding, Op, SpvBuilder, StorageClass, COOP_LAYOUT_ROW_MAJOR,
-    COOP_USE_A, COOP_USE_ACC, COOP_USE_B, SCOPE_SUBGROUP,
+    BuiltIn, Capability, Decoration, FPEncoding, Op, SpvBuilder, StorageClass,
+    COOP_LAYOUT_ROW_MAJOR, COOP_USE_A, COOP_USE_ACC, COOP_USE_B, SCOPE_SUBGROUP,
 };
 use crate::{Emitted, Refuse, WMMA_VERSION};
 
@@ -352,8 +352,12 @@ pub fn match_marker_module(
                 }
                 seen_slots[slot] = true;
             }
-            "air.texture" | "air.sampler" | "air.indirect_buffer" | "air.acceleration_structure"
-            | "air.visible_function_table" | "air.intersection_function_table" => {
+            "air.texture"
+            | "air.sampler"
+            | "air.indirect_buffer"
+            | "air.acceleration_structure"
+            | "air.visible_function_table"
+            | "air.intersection_function_table" => {
                 return None;
             }
             // Built-in thread/threadgroup position arguments are allowed.
@@ -423,7 +427,9 @@ fn declare_params_struct(spv: &mut SpvBuilder, n_u32_fields: usize, binding: u32
 /// `2x2` `16x16` FP32 accumulators per wave, double-buffered padded LDS, bounds-checked).
 pub fn emit_fp8_dense(spec: &Fp8DenseSpec) -> Result<Emitted, Refuse> {
     if spec.entry.is_empty() {
-        return Err(Refuse::InvalidBindings("empty FP8 marker entry name".into()));
+        return Err(Refuse::InvalidBindings(
+            "empty FP8 marker entry name".into(),
+        ));
     }
 
     let mut spv = SpvBuilder::new();
@@ -468,9 +474,18 @@ pub fn emit_fp8_dense(spec: &Fp8DenseSpec) -> Result<Emitted, Refuse> {
     let use_a = spv.const_u32(COOP_USE_A);
     let use_b = spv.const_u32(COOP_USE_B);
     let use_acc = spv.const_u32(COOP_USE_ACC);
-    let cm_a = spv.declare(Op::TypeCooperativeMatrixKHR, &[fp8t, scope_sg, c16, c16, use_a]);
-    let cm_b = spv.declare(Op::TypeCooperativeMatrixKHR, &[fp8t, scope_sg, c16, c16, use_b]);
-    let cm_c = spv.declare(Op::TypeCooperativeMatrixKHR, &[f32t, scope_sg, c16, c16, use_acc]);
+    let cm_a = spv.declare(
+        Op::TypeCooperativeMatrixKHR,
+        &[fp8t, scope_sg, c16, c16, use_a],
+    );
+    let cm_b = spv.declare(
+        Op::TypeCooperativeMatrixKHR,
+        &[fp8t, scope_sg, c16, c16, use_b],
+    );
+    let cm_c = spv.declare(
+        Op::TypeCooperativeMatrixKHR,
+        &[f32t, scope_sg, c16, c16, use_acc],
+    );
     let cm_c_zero = spv.decl_result(Op::ConstantNull, cm_c, &[]);
     let p_fn_cmc = spv.ptr_type(StorageClass::Function, cm_c);
 
@@ -493,10 +508,18 @@ pub fn emit_fp8_dense(spec: &Fp8DenseSpec) -> Result<Emitted, Refuse> {
 
     // Built-ins.
     let (wg_id_var, p_in_uvec3) = spv.global_var(StorageClass::Input, spv.uvec3_ty);
-    spv.decorate(wg_id_var, Decoration::BuiltIn, &[BuiltIn::WorkgroupId as u32]);
+    spv.decorate(
+        wg_id_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::WorkgroupId as u32],
+    );
     let p_in_u32 = spv.ptr_type(StorageClass::Input, u32t);
     let (tid_var, _) = spv.global_var(StorageClass::Input, u32t);
-    spv.decorate(tid_var, Decoration::BuiltIn, &[BuiltIn::LocalInvocationIndex as u32]);
+    spv.decorate(
+        tid_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::LocalInvocationIndex as u32],
+    );
     let (sg_var, _) = spv.global_var(StorageClass::Input, u32t);
     spv.decorate(sg_var, Decoration::BuiltIn, &[BuiltIn::SubgroupId as u32]);
     let (lane_var, _) = spv.global_var(StorageClass::Input, u32t);
@@ -514,7 +537,10 @@ pub fn emit_fp8_dense(spec: &Fp8DenseSpec) -> Result<Emitted, Refuse> {
     let _ = p_in_uvec3;
 
     // Function body start.
-    spv.emit(Op::Function, &[spv.void_ty, spv.entry_fn, 0, spv.fn_void_ty]);
+    spv.emit(
+        Op::Function,
+        &[spv.void_ty, spv.entry_fn, 0, spv.fn_void_ty],
+    );
     let entry_lbl = spv.id();
     spv.label(entry_lbl);
 
@@ -621,11 +647,7 @@ pub fn emit_fp8_dense(spec: &Fp8DenseSpec) -> Result<Emitted, Refuse> {
             }
             spv.sg_barrier();
             let base_ptr = spv.result(Op::AccessChain, p_wg_f32, &[lds_c, wave_c_base]);
-            let loaded = spv.result(
-                Op::CooperativeMatrixLoadKHR,
-                cm_c,
-                &[base_ptr, c0, c16],
-            );
+            let loaded = spv.result(Op::CooperativeMatrixLoadKHR, cm_c, &[base_ptr, c0, c16]);
             spv.emit(Op::Store, &[acc_vars[(wm * 2 + wn) as usize], loaded]);
             spv.sg_barrier();
         }
@@ -956,7 +978,9 @@ fn build_fp8_dense_meta_v3(spec: &Fp8DenseSpec) -> Value {
 /// per wave, two `K=32` `v_swmmac` steps per `BK=64` block using `index_key=0` and `index_key=1`).
 pub fn emit_swmmac(spec: &SwmmacSpec) -> Result<Emitted, Refuse> {
     if spec.entry.is_empty() {
-        return Err(Refuse::InvalidBindings("empty swmmac marker entry name".into()));
+        return Err(Refuse::InvalidBindings(
+            "empty swmmac marker entry name".into(),
+        ));
     }
 
     let op = spec.op;
@@ -1049,10 +1073,18 @@ pub fn emit_swmmac(spec: &SwmmacSpec) -> Result<Emitted, Refuse> {
 
     // Built-ins.
     let (wg_id_var, _) = spv.global_var(StorageClass::Input, spv.uvec3_ty);
-    spv.decorate(wg_id_var, Decoration::BuiltIn, &[BuiltIn::WorkgroupId as u32]);
+    spv.decorate(
+        wg_id_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::WorkgroupId as u32],
+    );
     let p_in_u32 = spv.ptr_type(StorageClass::Input, u32t);
     let (tid_var, _) = spv.global_var(StorageClass::Input, u32t);
-    spv.decorate(tid_var, Decoration::BuiltIn, &[BuiltIn::LocalInvocationIndex as u32]);
+    spv.decorate(
+        tid_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::LocalInvocationIndex as u32],
+    );
     let (sg_var, _) = spv.global_var(StorageClass::Input, u32t);
     spv.decorate(sg_var, Decoration::BuiltIn, &[BuiltIn::SubgroupId as u32]);
     let (lane_var, _) = spv.global_var(StorageClass::Input, u32t);
@@ -1063,7 +1095,11 @@ pub fn emit_swmmac(spec: &SwmmacSpec) -> Result<Emitted, Refuse> {
     );
 
     // StorageBuffers: 0=A_compressed, 1=B_dense, 2=C_out, 3=idx (u32[]), 4=Params (8 x u32).
-    let in_ty = if in_eb == 2 { u16_ty.unwrap() } else { u8_ty.unwrap() };
+    let in_ty = if in_eb == 2 {
+        u16_ty.unwrap()
+    } else {
+        u8_ty.unwrap()
+    };
     let out_ty = if out_eb == 2 { u16_ty.unwrap() } else { u32t };
     let (buf_a, p_a_in) = declare_raw_storage_array(&mut spv, in_ty, in_eb, 0, true);
     let (buf_b, p_b_in) = declare_raw_storage_array(&mut spv, in_ty, in_eb, 1, true);
@@ -1072,13 +1108,15 @@ pub fn emit_swmmac(spec: &SwmmacSpec) -> Result<Emitted, Refuse> {
     let (buf_p, p_p_u32) = declare_params_struct(&mut spv, 8, 4);
 
     // Entry function.
-    spv.emit(Op::Function, &[spv.void_ty, spv.entry_fn, 0, spv.fn_void_ty]);
+    spv.emit(
+        Op::Function,
+        &[spv.void_ty, spv.entry_fn, 0, spv.fn_void_ty],
+    );
     let entry_lbl = spv.id();
     spv.label(entry_lbl);
 
-    let acc_vars: [u32; 4] = std::array::from_fn(|_| {
-        spv.result(Op::Variable, p_fn_d, &[StorageClass::Function as u32])
-    });
+    let acc_vars: [u32; 4] =
+        std::array::from_fn(|_| spv.result(Op::Variable, p_fn_d, &[StorageClass::Function as u32]));
     for &v in &acc_vars {
         spv.emit(Op::Store, &[v, d_zero]);
     }
@@ -1193,42 +1231,49 @@ pub fn emit_swmmac(spec: &SwmmacSpec) -> Result<Emitted, Refuse> {
     spv.label(lbl_ai_m);
 
     // Helper: pack `4 / in_eb` scalar elements from StorageBuffer (bounds-checked) into 1 `u32`.
-    let load_packed_in =
-        |spv: &mut SpvBuilder, buf: u32, p_in: u32, row: u32, row_lim: u32, col0: u32, col_lim: u32, ld: u32| -> u32 {
-            let elems_per_word = 4 / in_eb;
-            let mut acc = c0;
-            for e in 0..elems_per_word {
-                let ce = spv.const_u32(e);
-                let col = spv.result(Op::IAdd, u32t, &[col0, ce]);
-                let in_r = spv.result(Op::ULessThan, boolt, &[row, row_lim]);
-                let in_c = spv.result(Op::ULessThan, boolt, &[col, col_lim]);
-                let in_b = spv.result(Op::LogicalAnd, boolt, &[in_r, in_c]);
-                let lt = spv.id();
-                let lf = spv.id();
-                let lm = spv.id();
-                spv.selection_merge(lm);
-                spv.branch_cond(in_b, lt, lf);
-                spv.label(lt);
-                let ro = spv.result(Op::IMul, u32t, &[row, ld]);
-                let gi = spv.result(Op::IAdd, u32t, &[ro, col]);
-                let ptr = spv.result(Op::AccessChain, p_in, &[buf, c0, gi]);
-                let raw = spv.result(Op::Load, in_ty, &[ptr]);
-                let w = spv.result(Op::UConvert, u32t, &[raw]);
-                spv.branch(lm);
-                spv.label(lf);
-                spv.branch(lm);
-                spv.label(lm);
-                let v = spv.result(Op::Phi, u32t, &[w, lt, c0, lf]);
-                if e == 0 {
-                    acc = v;
-                } else {
-                    let sh = spv.const_u32(e * in_eb * 8);
-                    let shifted = spv.result(Op::ShiftLeftLogical, u32t, &[v, sh]);
-                    acc = spv.result(Op::BitwiseOr, u32t, &[acc, shifted]);
-                }
+    let load_packed_in = |spv: &mut SpvBuilder,
+                          buf: u32,
+                          p_in: u32,
+                          row: u32,
+                          row_lim: u32,
+                          col0: u32,
+                          col_lim: u32,
+                          ld: u32|
+     -> u32 {
+        let elems_per_word = 4 / in_eb;
+        let mut acc = c0;
+        for e in 0..elems_per_word {
+            let ce = spv.const_u32(e);
+            let col = spv.result(Op::IAdd, u32t, &[col0, ce]);
+            let in_r = spv.result(Op::ULessThan, boolt, &[row, row_lim]);
+            let in_c = spv.result(Op::ULessThan, boolt, &[col, col_lim]);
+            let in_b = spv.result(Op::LogicalAnd, boolt, &[in_r, in_c]);
+            let lt = spv.id();
+            let lf = spv.id();
+            let lm = spv.id();
+            spv.selection_merge(lm);
+            spv.branch_cond(in_b, lt, lf);
+            spv.label(lt);
+            let ro = spv.result(Op::IMul, u32t, &[row, ld]);
+            let gi = spv.result(Op::IAdd, u32t, &[ro, col]);
+            let ptr = spv.result(Op::AccessChain, p_in, &[buf, c0, gi]);
+            let raw = spv.result(Op::Load, in_ty, &[ptr]);
+            let w = spv.result(Op::UConvert, u32t, &[raw]);
+            spv.branch(lm);
+            spv.label(lf);
+            spv.branch(lm);
+            spv.label(lm);
+            let v = spv.result(Op::Phi, u32t, &[w, lt, c0, lf]);
+            if e == 0 {
+                acc = v;
+            } else {
+                let sh = spv.const_u32(e * in_eb * 8);
+                let shifted = spv.result(Op::ShiftLeftLogical, u32t, &[v, sh]);
+                acc = spv.result(Op::BitwiseOr, u32t, &[acc, shifted]);
             }
-            acc
-        };
+        }
+        acc
+    };
 
     // Helper: load one 64x32 compressed A block and one 64x64 dense B block (transposed to [n][k])
     // into LDS stage `stage_idx` for dense K offset `k_base`.
@@ -1736,14 +1781,62 @@ mod tests {
     #[test]
     fn swmmac_all_eight_variants_match_radv_gfx12_abi() {
         let cases = [
-            ("garnet_sparse_gemm_2_4_f16_f32", SwmmacOp::F32F16, 0, 0x0, (8, 4, 8)),
-            ("garnet_sparse_gemm_2_4_bf16_f32", SwmmacOp::F32BF16, 1, 0x0, (8, 4, 8)),
-            ("garnet_sparse_gemm_2_4_f16_f16", SwmmacOp::F16F16, 2, 0x0, (4, 4, 8)),
-            ("garnet_sparse_gemm_2_4_bf16_bf16", SwmmacOp::BF16BF16, 3, 0x0, (4, 4, 8)),
-            ("garnet_sparse_gemm_2_4_i8_i32", SwmmacOp::I32I8, 4, 0x6, (8, 2, 4)),
-            ("garnet_sparse_gemm_2_4_u8_i32", SwmmacOp::I32U8, 4, 0x0, (8, 2, 4)),
-            ("garnet_sparse_gemm_2_4_e4m3_f32", SwmmacOp::F32E4M3, 7, 0x0, (8, 2, 4)),
-            ("garnet_sparse_gemm_2_4_e5m2_f32", SwmmacOp::F32E5M2, 10, 0x0, (8, 2, 4)),
+            (
+                "garnet_sparse_gemm_2_4_f16_f32",
+                SwmmacOp::F32F16,
+                0,
+                0x0,
+                (8, 4, 8),
+            ),
+            (
+                "garnet_sparse_gemm_2_4_bf16_f32",
+                SwmmacOp::F32BF16,
+                1,
+                0x0,
+                (8, 4, 8),
+            ),
+            (
+                "garnet_sparse_gemm_2_4_f16_f16",
+                SwmmacOp::F16F16,
+                2,
+                0x0,
+                (4, 4, 8),
+            ),
+            (
+                "garnet_sparse_gemm_2_4_bf16_bf16",
+                SwmmacOp::BF16BF16,
+                3,
+                0x0,
+                (4, 4, 8),
+            ),
+            (
+                "garnet_sparse_gemm_2_4_i8_i32",
+                SwmmacOp::I32I8,
+                4,
+                0x6,
+                (8, 2, 4),
+            ),
+            (
+                "garnet_sparse_gemm_2_4_u8_i32",
+                SwmmacOp::I32U8,
+                4,
+                0x0,
+                (8, 2, 4),
+            ),
+            (
+                "garnet_sparse_gemm_2_4_e4m3_f32",
+                SwmmacOp::F32E4M3,
+                7,
+                0x0,
+                (8, 2, 4),
+            ),
+            (
+                "garnet_sparse_gemm_2_4_e5m2_f32",
+                SwmmacOp::F32E5M2,
+                10,
+                0x0,
+                (8, 2, 4),
+            ),
         ];
 
         for (entry, op, want_opcode, want_base_flags, (want_d, want_a, want_b)) in cases {
@@ -1810,15 +1903,8 @@ mod tests {
                         // OpExtInst: res_ty, res_id, set, inst, operands...
                         val_ty.insert(ops[1], ops[0]);
                         if Some(ops[2]) == ext_id {
-                            swmmac_calls.push((
-                                ops[0],
-                                ops[3],
-                                ops[4],
-                                ops[5],
-                                ops[6],
-                                ops[7],
-                                ops[8],
-                            ));
+                            swmmac_calls
+                                .push((ops[0], ops[3], ops[4], ops[5], ops[6], ops[7], ops[8]));
                         }
                     }
                     _ => {}
@@ -1830,7 +1916,10 @@ mod tests {
                 caps.contains(&(Capability::Vector16 as u32)),
                 "{entry}: missing Capability::Vector16 (7)"
             );
-            assert!(ext_id.is_some(), "{entry}: missing ExtInstImport {SWMMAC_EXT_NAME}");
+            assert!(
+                ext_id.is_some(),
+                "{entry}: missing ExtInstImport {SWMMAC_EXT_NAME}"
+            );
             // 2x2 accumulators x 2 K=32 steps = 8 OpExtInst calls per BK=64 block.
             assert_eq!(swmmac_calls.len(), 8, "{entry}: expected 8 v_swmmac calls");
 
@@ -1838,7 +1927,11 @@ mod tests {
             let mut saw_key1 = false;
             for (res_ty, inst_op, a_id, b_id, idx_id, c_id, flags_id) in swmmac_calls {
                 assert_eq!(inst_op, want_opcode, "{entry}: wrong opcode");
-                assert_eq!(type_width.get(&res_ty), Some(&want_d), "{entry}: wrong D width");
+                assert_eq!(
+                    type_width.get(&res_ty),
+                    Some(&want_d),
+                    "{entry}: wrong D width"
+                );
                 assert_eq!(
                     val_ty.get(&a_id).and_then(|t| type_width.get(t)),
                     Some(&want_a),
@@ -1859,7 +1952,9 @@ mod tests {
                     Some(&want_d),
                     "{entry}: wrong C width"
                 );
-                let fl = *const_u32.get(&flags_id).expect("flags must be constant u32");
+                let fl = *const_u32
+                    .get(&flags_id)
+                    .expect("flags must be constant u32");
                 if fl == want_base_flags {
                     saw_key0 = true;
                 } else if fl == (want_base_flags | 0x1) {
@@ -1921,7 +2016,11 @@ mod tests {
             for i in 0..8 {
                 a_vgpr[lane][i] = a_comp[rc * 16 + half * 8 + i];
             }
-            let chunks: [usize; 4] = if half == 0 { [0, 1, 4, 5] } else { [2, 3, 6, 7] };
+            let chunks: [usize; 4] = if half == 0 {
+                [0, 1, 4, 5]
+            } else {
+                [2, 3, 6, 7]
+            };
             for (ci, &ch) in chunks.iter().enumerate() {
                 for e in 0..4 {
                     b_vgpr[lane][ci * 4 + e] = b_dense[(ch * 4 + e) * n + rc];

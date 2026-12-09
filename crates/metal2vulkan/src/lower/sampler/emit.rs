@@ -811,7 +811,11 @@ fn load_source(
             let Some(&(binding, image)) = cx.decl.families.sampler.combined.get(&key) else {
                 return Err(cx.fail(format!("combined binding {key:?} is not declared")));
             };
-            Ok((LoadedSource::Sampled(binding.sampled_image(fb)?), image, None))
+            Ok((
+                LoadedSource::Sampled(binding.sampled_image(fb)?),
+                image,
+                None,
+            ))
         }
         // Under the identity domains the heap element through the slot's or constexpr sampler's
         // element of the set-1 sampler array of the use, as a texture slot's sampling reads it.

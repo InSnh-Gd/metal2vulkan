@@ -346,9 +346,15 @@ fn normalize_bool_loops_rewrites_two_iteration_bool_phi_exits() {
         let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
         let text = body_text(&e);
         if exit_on_true {
-            assert!(text.contains("icmp eq"), "expected icmp eq counter:\n{text}");
+            assert!(
+                text.contains("icmp eq"),
+                "expected icmp eq counter:\n{text}"
+            );
         } else {
-            assert!(text.contains("icmp ne"), "expected icmp ne counter:\n{text}");
+            assert!(
+                text.contains("icmp ne"),
+                "expected icmp ne counter:\n{text}"
+            );
         }
         assert!(text.contains("i32 2"), "expected trip bound 2:\n{text}");
         if extra_use {
@@ -414,7 +420,13 @@ fn alloca_struct_loop_unrolls_and_eliminates_private_temporaries() {
             fmf: FastMath::NONE,
         },
     );
-    let iz = f.push(i64t, InstKind::Cast { op: CastOp::ZExt, v: i });
+    let iz = f.push(
+        i64t,
+        InstKind::Cast {
+            op: CastOp::ZExt,
+            v: i,
+        },
+    );
     let src_p = f.push(
         dev,
         InstKind::Gep {
@@ -480,8 +492,14 @@ fn alloca_struct_loop_unrolls_and_eliminates_private_temporaries() {
     let abi = abi(vec![kernel(k, vec![buffer(0, 0), buffer(1, 1)])], vec![]);
     let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
     let text = body_text(&e);
-    assert!(!text.contains("phi i16"), "4-trip alloca loop should unroll:\n{text}");
-    assert!(!text.contains("alloca"), "unrolled alloca should forward away:\n{text}");
+    assert!(
+        !text.contains("phi i16"),
+        "4-trip alloca loop should unroll:\n{text}"
+    );
+    assert!(
+        !text.contains("alloca"),
+        "unrolled alloca should forward away:\n{text}"
+    );
 }
 
 /// Small barrier-free constant-trip floating-point loops get `Unroll::Full` so downstream
@@ -565,7 +583,9 @@ fn small_counted_fp_loop_gets_unroll_full_hint() {
         let k = f.finish();
         let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
         for (phi, back) in [(i, next_i), (acc, next_acc)] {
-            let Value::Inst(phi) = phi else { unreachable!() };
+            let Value::Inst(phi) = phi else {
+                unreachable!()
+            };
             let InstKind::Phi { incoming, .. } = &mut body.insts.get_mut(phi).unwrap().kind else {
                 unreachable!()
             };

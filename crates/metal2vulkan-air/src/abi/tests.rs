@@ -3196,7 +3196,12 @@ fn opengl_glsl_multi_tu_metadata_and_center_flat_decode() {
         let v2 = node(&mut b, &[I(2), I(8), I(0)]);
         let l1 = node(
             &mut b,
-            &[S(if opengl { "OpenGL GLSL" } else { "Metal" }), I(1), I(0), I(0)],
+            &[
+                S(if opengl { "OpenGL GLSL" } else { "Metal" }),
+                I(1),
+                I(0),
+                I(0),
+            ],
         );
         let l2 = node(&mut b, &[S("Metal"), I(4), I(0), I(0)]);
         let o1 = node(&mut b, &[S("air.compile.framebuffer_fetch_disable")]);

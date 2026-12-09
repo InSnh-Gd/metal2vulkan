@@ -260,7 +260,9 @@ impl TileCfg {
     pub const fn lds_bytes(self) -> u32 {
         match self.tier {
             Tier::A => 0,
-            Tier::B | Tier::BDirect | Tier::ADirect => (self.lds_a_uvec2() + self.lds_b_uvec2()) * 8,
+            Tier::B | Tier::BDirect | Tier::ADirect => {
+                (self.lds_a_uvec2() + self.lds_b_uvec2()) * 8
+            }
         }
     }
 
@@ -453,8 +455,11 @@ pub fn select_tile_for_matmul(
     } else {
         BK_PAYLOAD_BYTES
     };
-    TileCfg::lookup_bk(m, n, simdgroups, tier, bk_payload)
-        .ok_or(Refuse::UnsupportedTile { m, n, simdgroups })
+    TileCfg::lookup_bk(m, n, simdgroups, tier, bk_payload).ok_or(Refuse::UnsupportedTile {
+        m,
+        n,
+        simdgroups,
+    })
 }
 
 // Compile-time structural proofs over every tile in ALL_TILES.
@@ -465,7 +470,9 @@ const _: () = {
         assert!(t.wave_m * t.wave_n == t.simdgroups);
         assert!(t.bm.is_multiple_of(t.wave_m * WMMA_DIM));
         assert!(t.bn.is_multiple_of(t.wave_n * WMMA_DIM));
-        assert!(t.bk_payload_bytes == BK_PAYLOAD_BYTES || t.bk_payload_bytes == BK_PAYLOAD_BYTES_WIDE);
+        assert!(
+            t.bk_payload_bytes == BK_PAYLOAD_BYTES || t.bk_payload_bytes == BK_PAYLOAD_BYTES_WIDE
+        );
         assert!(bank_conflict_free_16_rows(t.lds_row_dwords()));
         assert!(t.allocated_lds_bytes() <= MAX_LDS_BYTES);
         // Per-wave 1024 B C-epilogue/init scratch fits inside the active scratch LDS buffer.

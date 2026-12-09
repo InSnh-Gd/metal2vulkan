@@ -223,7 +223,12 @@ fn conv2d_air_match_fail_closed_guards() {
             Ok(c) => c,
             Err(_) => return None,
         };
-        child.stdin.as_mut().unwrap().write_all(ll.as_bytes()).unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(ll.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),

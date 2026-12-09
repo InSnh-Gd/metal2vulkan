@@ -73,8 +73,12 @@ pub struct GarnetProfileExtras {
     pub simd_wmma_disabled: bool,
 }
 
+fn parse_simd_wmma_disabled(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
 fn simd_wmma_disabled() -> bool {
-    std::env::var_os("GARNET_NO_SIMD_WMMA").is_some_and(|v| v == "1")
+    parse_simd_wmma_disabled(std::env::var_os("GARNET_NO_SIMD_WMMA").as_deref())
 }
 
 #[repr(C)]
@@ -208,6 +212,13 @@ fn enable_extension(extensions: &mut BTreeSet<VkExtension>, api: ApiVersion, ext
 /// Build a validated `DeviceDescription` and `Device` from `GarnetxV4DeviceProfile`.
 pub fn build_device(
     profile: &GarnetxV4DeviceProfile,
+) -> Result<(Device, GarnetProfileExtras), String> {
+    build_device_with_simd_wmma_override(profile, simd_wmma_disabled())
+}
+
+fn build_device_with_simd_wmma_override(
+    profile: &GarnetxV4DeviceProfile,
+    no_simd_wmma: bool,
 ) -> Result<(Device, GarnetProfileExtras), String> {
     profile.validate()?;
     let api = decode_api_version(profile.api_version);
@@ -541,7 +552,6 @@ pub fn build_device(
             VkFeature::DynamicRenderingLocalRead,
         );
     }
-    let no_simd_wmma = simd_wmma_disabled();
     if (f & FEAT_COOPERATIVE_MATRIX) != 0 && !no_simd_wmma {
         enable_feature(
             &mut features,
@@ -868,13 +878,9 @@ pub fn profile_fingerprint_bytes(device: &Device, extras: GarnetProfileExtras) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::RwLock;
-
-    static WMMA_ENV_LOCK: RwLock<()> = RwLock::new(());
 
     #[test]
     fn fingerprint_changes_on_matrix_feature_bits_and_wmma_version() {
-        let _guard = WMMA_ENV_LOCK.read().unwrap();
         let base_p = GarnetxV4DeviceProfile::default_radv();
         let (dev_base, ex_base) = build_device(&base_p).expect("baseline profile");
         let fp_base = profile_fingerprint_bytes(&dev_base, ex_base);
@@ -977,23 +983,18 @@ mod tests {
 
     #[test]
     fn cooperative_matrix_default_on_and_kill_switch_disables() {
-        let _write = WMMA_ENV_LOCK.write().unwrap();
-        struct EnvReset(Option<std::ffi::OsString>);
-        impl Drop for EnvReset {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("GARNET_NO_SIMD_WMMA", v),
-                    None => std::env::remove_var("GARNET_NO_SIMD_WMMA"),
-                }
-            }
-        }
-        let _reset = EnvReset(std::env::var_os("GARNET_NO_SIMD_WMMA"));
+        use std::ffi::OsStr;
+
+        assert!(!parse_simd_wmma_disabled(None));
+        assert!(!parse_simd_wmma_disabled(Some(OsStr::new("0"))));
+        assert!(parse_simd_wmma_disabled(Some(OsStr::new("1"))));
 
         let mut p = GarnetxV4DeviceProfile::default_radv();
         p.feature_flags |= FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16;
 
-        std::env::remove_var("GARNET_NO_SIMD_WMMA");
-        let (dev_on, ex_on) = build_device(&p).expect("wmma enabled");
+        let (dev_on, ex_on) =
+            build_device_with_simd_wmma_override(&p, parse_simd_wmma_disabled(None))
+                .expect("wmma enabled");
         assert!(!ex_on.simd_wmma_disabled);
         assert!(dev_on
             .profile()
@@ -1012,8 +1013,11 @@ mod tests {
             .contains(&VkFeature::ShaderBFloat16CooperativeMatrix));
         let fp_on = profile_fingerprint_bytes(&dev_on, ex_on);
 
-        std::env::set_var("GARNET_NO_SIMD_WMMA", "1");
-        let (dev_off, ex_off) = build_device(&p).expect("wmma kill-switched");
+        let (dev_off, ex_off) = build_device_with_simd_wmma_override(
+            &p,
+            parse_simd_wmma_disabled(Some(OsStr::new("1"))),
+        )
+        .expect("wmma kill-switched");
         assert!(ex_off.simd_wmma_disabled);
         assert!(!dev_off
             .profile()

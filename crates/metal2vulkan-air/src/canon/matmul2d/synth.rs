@@ -994,7 +994,15 @@ mod tests {
     fn matmul2d_models_uint8_into_int32_and_uint32() {
         assert_eq!(elem_bytes(DataType::UInt8), Some(1));
         assert_eq!(elem_bytes(DataType::UInt32), Some(4));
-        assert!(modeled_types([DataType::UInt8, DataType::UInt8, DataType::Int32]));
-        assert!(modeled_types([DataType::UInt8, DataType::UInt8, DataType::UInt32]));
+        assert!(modeled_types([
+            DataType::UInt8,
+            DataType::UInt8,
+            DataType::Int32
+        ]));
+        assert!(modeled_types([
+            DataType::UInt8,
+            DataType::UInt8,
+            DataType::UInt32
+        ]));
     }
 }

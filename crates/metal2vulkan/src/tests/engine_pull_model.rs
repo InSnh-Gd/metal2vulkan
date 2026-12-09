@@ -133,10 +133,7 @@ fn an_offset_read_where_the_quad_may_have_left_is_lowered_via_entry_plane() {
                         .iter()
                         .find(|s| s.stage == crate::vk::ShaderStage::FRAGMENT)
                         .expect("fragment stage");
-                    assert!(
-                        !frag.spirv.is_empty(),
-                        "{what}: empty fragment SPIR-V"
-                    );
+                    assert!(!frag.spirv.is_empty(), "{what}: empty fragment SPIR-V");
                     compiled += 1;
                 }
                 Err(e) => panic!("{what}: unexpected error {e:?}"),

@@ -2284,9 +2284,11 @@ fn compute_stage_input_descriptor_translates_validates_and_fails_closed() {
         GARNETX_V4_OPT_WIDE_BUFFERS,
         GARNETX_V4_OPT_STANDALONE_STAGE,
     ] {
-        let mut opts = GarnetxV4CompileOptions::default();
-        opts.flags = flags;
-        opts.vertex_descriptor = &vdesc;
+        let opts = GarnetxV4CompileOptions {
+            flags,
+            vertex_descriptor: &vdesc,
+            ..GarnetxV4CompileOptions::default()
+        };
         err.fill(0);
         let rc = garnetx_v4_translate_stage(
             bitcode.as_ptr(),
@@ -2343,8 +2345,10 @@ fn compute_stage_input_descriptor_translates_validates_and_fails_closed() {
         "module_create failed: {}",
         err_str(&err)
     );
-    let mut opts_mod = GarnetxV4CompileOptions::default();
-    opts_mod.vertex_descriptor = &vdesc;
+    let opts_mod = GarnetxV4CompileOptions {
+        vertex_descriptor: &vdesc,
+        ..GarnetxV4CompileOptions::default()
+    };
     err.fill(0);
     let rc_mod = garnetx_v4_translate_stage_modules(
         mod_ptr,
@@ -2383,8 +2387,10 @@ fn compute_stage_input_descriptor_translates_validates_and_fails_closed() {
         ..vdesc
     };
     for bad in [&bad_reserved, &bad_index_buf] {
-        let mut opts_bad = GarnetxV4CompileOptions::default();
-        opts_bad.vertex_descriptor = bad;
+        let opts_bad = GarnetxV4CompileOptions {
+            vertex_descriptor: bad,
+            ..GarnetxV4CompileOptions::default()
+        };
         err.fill(0);
         let rc_bad = garnetx_v4_translate_stage(
             bitcode.as_ptr(),

@@ -40,10 +40,7 @@ fn spirv_uses_group_non_uniform(words: &[u32]) -> bool {
     false
 }
 
-fn effective_compute_subgroup(
-    sm: &StageModule,
-    raw: &GarnetxV4DeviceProfile,
-) -> (u32, u32, u32) {
+fn effective_compute_subgroup(sm: &StageModule, raw: &GarnetxV4DeviceProfile) -> (u32, u32, u32) {
     let mut req_sg = sm.required_subgroup_size.unwrap_or(0);
     let mut req_full = u32::from(
         sm.stage_flags
@@ -125,10 +122,11 @@ fn extract_private_arena_slot_bytes(deps: &[RuntimeDependency]) -> u32 {
 }
 
 fn interface_needs_zero_address(interface: &PipelineInterface) -> bool {
-    interface
-        .push
-        .iter()
-        .any(|p| p.fields.iter().any(|f| matches!(f.field, PushField::ZeroAddress)))
+    interface.push.iter().any(|p| {
+        p.fields
+            .iter()
+            .any(|f| matches!(f.field, PushField::ZeroAddress))
+    })
 }
 
 #[derive(Serialize)]
@@ -846,7 +844,10 @@ fn serialize_wmma_slot_slice_meta(
     let obj = meta
         .as_object_mut()
         .ok_or_else(|| "WMMA metadata root is not a JSON object".to_owned())?;
-    obj.insert("abi_version".to_owned(), serde_json::json!(GARNETX_ABI_VERSION));
+    obj.insert(
+        "abi_version".to_owned(),
+        serde_json::json!(GARNETX_ABI_VERSION),
+    );
     obj.insert("kind".to_owned(), serde_json::json!("compute"));
     obj.insert(
         "bind_plan".to_owned(),

@@ -441,7 +441,10 @@ mod tests {
             epilogue: Vec::new(),
             use_split_barrier: false,
         };
-        assert!(matches!(emit(&bad_tile), Err(Refuse::UnsupportedTile { .. })));
+        assert!(matches!(
+            emit(&bad_tile),
+            Err(Refuse::UnsupportedTile { .. })
+        ));
     }
 
     #[test]
@@ -525,7 +528,12 @@ mod tests {
                     );
                     spirv_val_check(
                         &emitted.words,
-                        &format!("ep_{}_{}x{}_{name}", ty.tensor_matrix_tag().unwrap(), tile.bm, tile.bn),
+                        &format!(
+                            "ep_{}_{}x{}_{name}",
+                            ty.tensor_matrix_tag().unwrap(),
+                            tile.bm,
+                            tile.bn
+                        ),
                     );
                 }
             }

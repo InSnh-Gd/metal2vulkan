@@ -1220,7 +1220,10 @@ impl Working {
                                     push_working(&mut self.links, (me, o), &mut self.charged, m)?
                                 }
                                 None => {
-                                    self.charge(map_entry_bytes::<(u32, (usize, usize)), u32>(), m)?;
+                                    self.charge(
+                                        map_entry_bytes::<(u32, (usize, usize)), u32>(),
+                                        m,
+                                    )?;
                                     self.first_load.insert(key, me);
                                 }
                             }
@@ -1343,8 +1346,8 @@ fn infer_identity_group_access(
     access: &mut [Option<ImageAccess>],
     m: &mut Meter,
 ) -> Result<(), Error> {
-    use crate::air::intrinsics::{Access as TexAccess, TexOp};
     use crate::air::intrinsics::AirIntrinsic;
+    use crate::air::intrinsics::{Access as TexAccess, TexOp};
     use crate::air::ir::Callee;
 
     let mut needs_storage = vec![false; access.len()];

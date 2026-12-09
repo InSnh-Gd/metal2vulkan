@@ -27,12 +27,7 @@ struct LoadedTensor4D {
     valid: u32,       // bool
 }
 
-fn load_tensor_4d(
-    spv: &mut SpvBuilder,
-    buf_var: u32,
-    p_u64: u32,
-    p_u32: u32,
-) -> LoadedTensor4D {
+fn load_tensor_4d(spv: &mut SpvBuilder, buf_var: u32, p_u64: u32, p_u32: u32) -> LoadedTensor4D {
     let u32t = spv.u32_ty;
     let u64t = spv.u64_ty;
     let boolt = spv.bool_ty;
@@ -194,13 +189,17 @@ impl ConvEmit {
             let pty = self.p_u16_g.expect("u16 global ptr");
             let uty = self.u16_ty.expect("u16 ty");
             let ptr = self.spv.result(Op::ConvertUToPtr, pty, &[addr]);
-            let v16 = self.spv.result(Op::Load, uty, &[ptr, MEM_ACCESS_ALIGNED, 2]);
+            let v16 = self
+                .spv
+                .result(Op::Load, uty, &[ptr, MEM_ACCESS_ALIGNED, 2]);
             self.spv.result(Op::UConvert, u32t, &[v16])
         } else {
             let pty = self.p_u8_g.expect("u8 global ptr");
             let uty = self.u8_ty.expect("u8 ty");
             let ptr = self.spv.result(Op::ConvertUToPtr, pty, &[addr]);
-            let v8 = self.spv.result(Op::Load, uty, &[ptr, MEM_ACCESS_ALIGNED, 1]);
+            let v8 = self
+                .spv
+                .result(Op::Load, uty, &[ptr, MEM_ACCESS_ALIGNED, 1]);
             self.spv.result(Op::UConvert, u32t, &[v8])
         };
         let pred_true = self.cur_block;
@@ -232,7 +231,9 @@ impl ConvEmit {
             let pty = self.p_u16_g.expect("u16 global ptr");
             let uty = self.u16_ty.expect("u16 ty");
             let ptr = self.spv.result(Op::ConvertUToPtr, pty, &[addr]);
-            let v16 = self.spv.result(Op::Load, uty, &[ptr, MEM_ACCESS_ALIGNED, 2]);
+            let v16 = self
+                .spv
+                .result(Op::Load, uty, &[ptr, MEM_ACCESS_ALIGNED, 2]);
             self.spv.result(Op::UConvert, u32t, &[v16])
         };
         let pred_true = self.cur_block;
@@ -269,9 +270,11 @@ impl ConvEmit {
 
     fn emit_mul_add(&mut self, a: u32, b: u32, c: u32) -> u32 {
         match self.spec.ty.mul_add_flags() {
-            Some(flags) => self
-                .spv
-                .result(Op::CooperativeMatrixMulAddKHR, self.mat_c, &[a, b, c, flags]),
+            Some(flags) => self.spv.result(
+                Op::CooperativeMatrixMulAddKHR,
+                self.mat_c,
+                &[a, b, c, flags],
+            ),
             None => self
                 .spv
                 .result(Op::CooperativeMatrixMulAddKHR, self.mat_c, &[a, b, c]),
@@ -293,7 +296,9 @@ impl ConvEmit {
                 self.spv.branch_cond(lt, ld_blk, merge_blk);
                 self.set_block(ld_blk);
                 let c0 = self.spv.const_u32(0);
-                let ptr = self.spv.result(Op::AccessChain, p_acc_sb, &[buf_var, c0, o]);
+                let ptr = self
+                    .spv
+                    .result(Op::AccessChain, p_acc_sb, &[buf_var, c0, o]);
                 let v = self.spv.result(Op::Load, acc_ty, &[ptr]);
                 let pred_true = self.cur_block;
                 self.spv.branch(merge_blk);
@@ -561,9 +566,15 @@ impl ConvEmit {
         let ic_fit_ext = self
             .spv
             .result(Op::ULessThanEqual, boolt, &[ic_end, src_t.ext[0]]);
-        let k_vec_ok0 = self.spv.result(Op::LogicalAnd, boolt, &[src_unit_stride, kg0_ok]);
-        let k_vec_ok1 = self.spv.result(Op::LogicalAnd, boolt, &[k_vec_ok0, ic_fit_c]);
-        let k_vec_ok = self.spv.result(Op::LogicalAnd, boolt, &[k_vec_ok1, ic_fit_ext]);
+        let k_vec_ok0 = self
+            .spv
+            .result(Op::LogicalAnd, boolt, &[src_unit_stride, kg0_ok]);
+        let k_vec_ok1 = self
+            .spv
+            .result(Op::LogicalAnd, boolt, &[k_vec_ok0, ic_fit_c]);
+        let k_vec_ok = self
+            .spv
+            .result(Op::LogicalAnd, boolt, &[k_vec_ok1, ic_fit_ext]);
         let kw0_d = self.spv.result(Op::IMul, u32t, &[kw0, c_dx]);
         let kh0_d = self.spv.result(Op::IMul, u32t, &[kh0, c_dy]);
 
@@ -638,11 +649,9 @@ impl ConvEmit {
             self.spv.branch(merge_blk);
 
             self.set_block(merge_blk);
-            let packed = self.spv.result(
-                Op::Phi,
-                uvec2t,
-                &[vec_val, vec_end, scalar_val, scalar_end],
-            );
+            let packed =
+                self.spv
+                    .result(Op::Phi, uvec2t, &[vec_val, vec_end, scalar_val, scalar_end]);
             let row_off = self.spv.result(Op::IMul, u32t, &[row_l, c_a_row_u2]);
             let dst0 = self.spv.result(Op::IAdd, u32t, &[stage_base, row_off]);
             let dst = self.spv.result(Op::IAdd, u32t, &[dst0, a_col_u2]);
@@ -687,12 +696,18 @@ impl ConvEmit {
         let c_stage_stride = self.spv.const_u32(bk * b_row_u2);
         let stage_base = self.spv.result(Op::IMul, u32t, &[stage, c_stage_stride]);
         let og_end = self.spv.result(Op::IAdd, u32t, &[og0, c_epu]);
-        let og_fit_n = self.spv.result(Op::ULessThanEqual, boolt, &[og_end, n_work]);
+        let og_fit_n = self
+            .spv
+            .result(Op::ULessThanEqual, boolt, &[og_end, n_work]);
         let og_fit_ext = self
             .spv
             .result(Op::ULessThanEqual, boolt, &[og_end, wts_t.ext[0]]);
-        let o_vec0 = self.spv.result(Op::LogicalAnd, boolt, &[wts_unit_stride, og_fit_n]);
-        let o_vec_ok = self.spv.result(Op::LogicalAnd, boolt, &[o_vec0, og_fit_ext]);
+        let o_vec0 = self
+            .spv
+            .result(Op::LogicalAnd, boolt, &[wts_unit_stride, og_fit_n]);
+        let o_vec_ok = self
+            .spv
+            .result(Op::LogicalAnd, boolt, &[o_vec0, og_fit_ext]);
 
         for it in 0..4u32 {
             let k_l = if it == 0 {
@@ -762,11 +777,9 @@ impl ConvEmit {
             self.spv.branch(merge_blk);
 
             self.set_block(merge_blk);
-            let packed = self.spv.result(
-                Op::Phi,
-                uvec2t,
-                &[vec_val, vec_end, scalar_val, scalar_end],
-            );
+            let packed =
+                self.spv
+                    .result(Op::Phi, uvec2t, &[vec_val, vec_end, scalar_val, scalar_end]);
             let row_off = self.spv.result(Op::IMul, u32t, &[k_l, c_b_row_u2]);
             let dst0 = self.spv.result(Op::IAdd, u32t, &[stage_base, row_off]);
             let dst = self.spv.result(Op::IAdd, u32t, &[dst0, b_col_u2]);
@@ -871,7 +884,11 @@ pub fn emit_conv2d(spec: &Conv2dSpec) -> Result<Emitted, Refuse> {
     register_capabilities(&mut spv, spec.ty);
 
     let (wg_id_var, _) = spv.global_var(StorageClass::Input, spv.uvec3_ty);
-    spv.decorate(wg_id_var, Decoration::BuiltIn, &[BuiltIn::WorkgroupId as u32]);
+    spv.decorate(
+        wg_id_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::WorkgroupId as u32],
+    );
     let (local_idx_var, _) = spv.global_var(StorageClass::Input, spv.u32_ty);
     spv.decorate(
         local_idx_var,
@@ -879,7 +896,11 @@ pub fn emit_conv2d(spec: &Conv2dSpec) -> Result<Emitted, Refuse> {
         &[BuiltIn::LocalInvocationIndex as u32],
     );
     let (sg_id_var, _) = spv.global_var(StorageClass::Input, spv.u32_ty);
-    spv.decorate(sg_id_var, Decoration::BuiltIn, &[BuiltIn::SubgroupId as u32]);
+    spv.decorate(
+        sg_id_var,
+        Decoration::BuiltIn,
+        &[BuiltIn::SubgroupId as u32],
+    );
 
     let u8_ty = if spec.ty.needs_8bit_storage() {
         Some(spv.declare(Op::TypeInt, &[8, 0]))
@@ -942,8 +963,14 @@ pub fn emit_conv2d(spec: &Conv2dSpec) -> Result<Emitted, Refuse> {
     let c_use_a = spv.const_u32(COOP_USE_A);
     let c_use_b = spv.const_u32(COOP_USE_B);
     let c_use_acc = spv.const_u32(COOP_USE_ACC);
-    let mat_a = spv.declare(Op::TypeCooperativeMatrixKHR, &[a_ty, c_sg, c_16, c_16, c_use_a]);
-    let mat_b = spv.declare(Op::TypeCooperativeMatrixKHR, &[b_ty, c_sg, c_16, c_16, c_use_b]);
+    let mat_a = spv.declare(
+        Op::TypeCooperativeMatrixKHR,
+        &[a_ty, c_sg, c_16, c_16, c_use_a],
+    );
+    let mat_b = spv.declare(
+        Op::TypeCooperativeMatrixKHR,
+        &[b_ty, c_sg, c_16, c_16, c_use_b],
+    );
     let mat_c = spv.declare(
         Op::TypeCooperativeMatrixKHR,
         &[acc_ty, c_sg, c_16, c_16, c_use_acc],
@@ -988,7 +1015,8 @@ pub fn emit_conv2d(spec: &Conv2dSpec) -> Result<Emitted, Refuse> {
     spv.emit(Op::Function, &[void_ty, entry_fn, 0, fn_ty]);
     let entry_blk = spv.id();
     spv.label(entry_blk);
-    let tmp_mat_var = p_mat_c_fn.map(|pty| spv.result(Op::Variable, pty, &[StorageClass::Function as u32]));
+    let tmp_mat_var =
+        p_mat_c_fn.map(|pty| spv.result(Op::Variable, pty, &[StorageClass::Function as u32]));
 
     let (buffers, p_u64, p_u32, decl_bias) = match decl_iface {
         DeclaredIface::GarnetTensorV1 {
@@ -1063,15 +1091,25 @@ pub fn emit_conv2d(spec: &Conv2dSpec) -> Result<Emitted, Refuse> {
     let c_b_mask = ctx.spv.const_u32(b_payload_u2 - 1);
     let c_b_shift = ctx.spv.const_u32(b_payload_u2.trailing_zeros());
     let b_col_u2 = ctx.spv.result(Op::BitwiseAnd, u32t, &[tid, c_b_mask]);
-    let b_k_base = ctx.spv.result(Op::ShiftRightLogical, u32t, &[tid, c_b_shift]);
+    let b_k_base = ctx
+        .spv
+        .result(Op::ShiftRightLogical, u32t, &[tid, c_b_shift]);
     let c_epu = ctx.spv.const_u32(elems_per_u2);
     let b_n_local = ctx.spv.result(Op::IMul, u32t, &[b_col_u2, c_epu]);
 
     // Check unit-stride dim0 once for vectorized 64-bit uvec2 global loads.
-    let src_s0_eq = ctx.spv.result(Op::IEqual, boolt, &[src_t.stride[0], c_eb64]);
-    let src_unit_stride = ctx.spv.result(Op::LogicalAnd, boolt, &[src_t.valid, src_s0_eq]);
-    let wts_s0_eq = ctx.spv.result(Op::IEqual, boolt, &[wts_t.stride[0], c_eb64]);
-    let wts_unit_stride = ctx.spv.result(Op::LogicalAnd, boolt, &[wts_t.valid, wts_s0_eq]);
+    let src_s0_eq = ctx
+        .spv
+        .result(Op::IEqual, boolt, &[src_t.stride[0], c_eb64]);
+    let src_unit_stride = ctx
+        .spv
+        .result(Op::LogicalAnd, boolt, &[src_t.valid, src_s0_eq]);
+    let wts_s0_eq = ctx
+        .spv
+        .result(Op::IEqual, boolt, &[wts_t.stride[0], c_eb64]);
+    let wts_unit_stride = ctx
+        .spv
+        .result(Op::LogicalAnd, boolt, &[wts_t.valid, wts_s0_eq]);
     let _ = u64t;
 
     let (w_base, h_base, n_base) = match spec.tile_slice {
@@ -1364,12 +1402,21 @@ pub fn emit_conv2d(spec: &Conv2dSpec) -> Result<Emitted, Refuse> {
     let acc_nexts = [ctx.spv.id(), ctx.spv.id(), ctx.spv.id(), ctx.spv.id()];
     ctx.spv
         .emit(Op::Phi, &[u32t, k0, c0, k_pre, k_next_phi, k_cont]);
-    ctx.spv
-        .emit(Op::Phi, &[u32t, stage_phi, c0, k_pre, stage_next_phi, k_cont]);
+    ctx.spv.emit(
+        Op::Phi,
+        &[u32t, stage_phi, c0, k_pre, stage_next_phi, k_cont],
+    );
     for i in 0..4 {
         ctx.spv.emit(
             Op::Phi,
-            &[ctx.mat_c, acc_phis[i], acc_init[i], k_pre, acc_nexts[i], k_cont],
+            &[
+                ctx.mat_c,
+                acc_phis[i],
+                acc_init[i],
+                k_pre,
+                acc_nexts[i],
+                k_cont,
+            ],
         );
     }
     let k_after = ctx.spv.result(Op::IAdd, u32t, &[k0, c_bk]);
@@ -1638,4 +1685,3 @@ pub fn emit_conv2d(spec: &Conv2dSpec) -> Result<Emitted, Refuse> {
         meta_v3,
     })
 }
-

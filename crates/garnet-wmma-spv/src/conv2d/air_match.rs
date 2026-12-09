@@ -5,11 +5,13 @@ use std::collections::{HashMap, HashSet};
 
 use metal2vulkan_air::bitcode::{decode_module, DecodeOptions};
 use metal2vulkan_air::budget::{Budget, Meter};
-use metal2vulkan_air::container::{bitcode_stream, parse as parse_container, FunctionStage, Library};
+use metal2vulkan_air::container::{
+    bitcode_stream, parse as parse_container, FunctionStage, Library,
+};
 use metal2vulkan_air::intrinsics::{AirIntrinsic, LlvmFloatOp, LlvmIntrinsic, Math, MathFn};
 use metal2vulkan_air::ir::{
-    BinOp, Body, Call, Callee, Const, ConstId, FuncId, InstId, InstKind, Md, MdId,
-    ModuleParts, Section, Type, Value,
+    BinOp, Body, Call, Callee, Const, ConstId, FuncId, InstId, InstKind, Md, MdId, ModuleParts,
+    Section, Type, Value,
 };
 
 use super::Conv2dSpec;
@@ -170,8 +172,7 @@ struct RawDesc {
 fn strip_casts(body: &Body, mut v: Value) -> Value {
     for _ in 0..8 {
         if let Value::Inst(id) = v {
-            if let Some(InstKind::Cast { v: inner, .. }) = body.insts.get(id).map(|i| &i.kind)
-            {
+            if let Some(InstKind::Cast { v: inner, .. }) = body.insts.get(id).map(|i| &i.kind) {
                 v = *inner;
                 continue;
             }
@@ -181,14 +182,19 @@ fn strip_casts(body: &Body, mut v: Value) -> Value {
     v
 }
 
-fn unwrap_const_global(parts: &ModuleParts, mut c: ConstId) -> Option<metal2vulkan_air::ir::GlobalId> {
+fn unwrap_const_global(
+    parts: &ModuleParts,
+    mut c: ConstId,
+) -> Option<metal2vulkan_air::ir::GlobalId> {
     for _ in 0..8 {
         match &parts.consts.get(c)?.value {
             Const::GlobalAddr(g) => return Some(*g),
             Const::Expr(metal2vulkan_air::ir::ConstExpr::Cast { ops, .. }) => c = ops[0],
             Const::Expr(metal2vulkan_air::ir::ConstExpr::Gep { ops, .. })
                 if !ops.is_empty()
-                    && ops[1..].iter().all(|&idx| read_int_c(parts, idx) == Some(0)) =>
+                    && ops[1..]
+                        .iter()
+                        .all(|&idx| read_int_c(parts, idx) == Some(0)) =>
             {
                 c = ops[0];
             }
@@ -206,7 +212,10 @@ fn read_desc(body: &Body, parts: &ModuleParts, v: Value) -> Option<RawDesc> {
                 if matches!(
                     call.callee,
                     Callee::Llvm {
-                        op: LlvmIntrinsic::Memcpy { volatile: false, .. },
+                        op: LlvmIntrinsic::Memcpy {
+                            volatile: false,
+                            ..
+                        },
                         ..
                     }
                 ) {
@@ -352,8 +361,9 @@ fn trace_tensor_arg(
             if p == Value::Inst(alloca_id) {
                 is_root = true;
             } else if let Value::Inst(gid) = p {
-                if let Some(InstKind::Gep { base: gb, indices, .. }) =
-                    body.insts.get(gid).map(|i| &i.kind)
+                if let Some(InstKind::Gep {
+                    base: gb, indices, ..
+                }) = body.insts.get(gid).map(|i| &i.kind)
                 {
                     if strip_casts(body, *gb) == Value::Inst(alloca_id) {
                         is_root = true;
@@ -426,7 +436,12 @@ fn decl_name<'a>(parts: &'a ModuleParts, callee: &Callee) -> Option<&'a str> {
     sym_str(parts, func.name)
 }
 
-fn is_coords0_load(body: &Body, parts: &ModuleParts, v: Value, coord_bases: &HashSet<InstId>) -> bool {
+fn is_coords0_load(
+    body: &Body,
+    parts: &ModuleParts,
+    v: Value,
+    coord_bases: &HashSet<InstId>,
+) -> bool {
     let mut cur = v;
     for _ in 0..4 {
         let Value::Inst(id) = cur else {
@@ -445,7 +460,9 @@ fn is_coords0_load(body: &Body, parts: &ModuleParts, v: Value, coord_bases: &Has
                     {
                         if let Value::Inst(bid) = strip_casts(body, *base) {
                             if coord_bases.contains(&bid)
-                                && indices.iter().all(|&ix| eval_int(body, parts, ix, 4) == Some(0))
+                                && indices
+                                    .iter()
+                                    .all(|&ix| eval_int(body, parts, ix, 4) == Some(0))
                             {
                                 return true;
                             }
@@ -597,14 +614,18 @@ fn match_coop_epilogue(
         }
         InstKind::Call(call) => match call.callee {
             Callee::Air {
-                op: AirIntrinsic::Math(Math { f: MathFn::FMax, .. }),
+                op:
+                    AirIntrinsic::Math(Math {
+                        f: MathFn::FMax, ..
+                    }),
                 ..
             }
             | Callee::Llvm {
-                op: LlvmIntrinsic::Float {
-                    op: LlvmFloatOp::MaxNum,
-                    ..
-                },
+                op:
+                    LlvmIntrinsic::Float {
+                        op: LlvmFloatOp::MaxNum,
+                        ..
+                    },
                 ..
             } if call.args.len() == 2 => {
                 for &(x, y) in &[(call.args[0], call.args[1]), (call.args[1], call.args[0])] {
@@ -717,7 +738,10 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<ConvKern
             let Some(Md::Node { ops, .. }) = parts.metadata.get(entry_md) else {
                 continue;
             };
-            let Some(fid) = ops.first().and_then(|o| o.and_then(|id| md_func(parts, id))) else {
+            let Some(fid) = ops
+                .first()
+                .and_then(|o| o.and_then(|id| md_func(parts, id)))
+            else {
                 continue;
             };
             let Some(func) = parts.funcs.get(fid) else {
@@ -759,8 +783,9 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<ConvKern
                         "conv2d parameter metadata item malformed".into(),
                     ));
                 };
-                let Some(pidx) =
-                    p_ops.first().and_then(|o| o.and_then(|id| md_u32(parts, id)))
+                let Some(pidx) = p_ops
+                    .first()
+                    .and_then(|o| o.and_then(|id| md_u32(parts, id)))
                 else {
                     return Err(Refuse::InvalidBindings(
                         "conv2d parameter metadata missing index".into(),
@@ -815,8 +840,7 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<ConvKern
                     Some("air.buffer") => {
                         if extra_buf_param.is_some() {
                             return Err(Refuse::UnsupportedForm(
-                                "conv2d multiple buffer parameters fall back to plain AIR"
-                                    .into(),
+                                "conv2d multiple buffer parameters fall back to plain AIR".into(),
                             ));
                         }
                         let slot = loc_idx.filter(|&s| s < 31).ok_or_else(|| {
@@ -890,10 +914,7 @@ pub fn has_conv2d_decl(parts: &ModuleParts) -> bool {
 }
 
 /// Match a Metal 4 `convolution2d` kernel in raw AIR or metallib bytes for the GFX12 WMMA fast path.
-pub fn match_conv2d_air_bytes(
-    air: &[u8],
-    entry: Option<&str>,
-) -> Result<MatchedConv2d, Refuse> {
+pub fn match_conv2d_air_bytes(air: &[u8], entry: Option<&str>) -> Result<MatchedConv2d, Refuse> {
     let stream = match parse_container(air)
         .map_err(|e| Refuse::InvalidAir(format!("container parse: {e}")))?
     {
@@ -962,8 +983,7 @@ pub fn match_conv2d_module(
                                     ));
                                 }
                                 run_call = Some((rest, call.as_ref()));
-                            } else if rest.starts_with("cooperative_destination_tensor_store_")
-                            {
+                            } else if rest.starts_with("cooperative_destination_tensor_store_") {
                                 if store_call.is_some() {
                                     return Err(Refuse::UnsupportedForm(
                                         "multiple convolution2d cooperative stores".into(),
@@ -1006,14 +1026,15 @@ pub fn match_conv2d_module(
                         }
                     } else if !is_pure_size_helper(parts, *fid, 4) {
                         return Err(Refuse::UnsupportedForm(
-                            "conv2d kernel calls helper function; falling back to plain AIR"
-                                .into(),
+                            "conv2d kernel calls helper function; falling back to plain AIR".into(),
                         ));
                     }
                 }
                 Callee::Air { op, .. } => match op {
                     AirIntrinsic::SimdgroupSize(_) => {}
-                    AirIntrinsic::Math(Math { f: MathFn::FMax, .. }) => {
+                    AirIntrinsic::Math(Math {
+                        f: MathFn::FMax, ..
+                    }) => {
                         saw_fmax_call = true;
                     }
                     _ => {
@@ -1024,11 +1045,11 @@ pub fn match_conv2d_module(
                     }
                 },
                 Callee::Llvm { op, .. } => match op {
-                    LlvmIntrinsic::Memcpy { volatile: false, .. } => {
+                    LlvmIntrinsic::Memcpy {
+                        volatile: false, ..
+                    } => {
                         let Some(&dst_arg) = call.args.first() else {
-                            return Err(Refuse::UnsupportedForm(
-                                "conv2d malformed memcpy".into(),
-                            ));
+                            return Err(Refuse::UnsupportedForm("conv2d malformed memcpy".into()));
                         };
                         if !ptr_root_is_alloca(body, dst_arg) {
                             return Err(Refuse::UnsupportedForm(
@@ -1061,7 +1082,9 @@ pub fn match_conv2d_module(
     }
 
     let Some((run_rest, call)) = run_call else {
-        return Err(Refuse::UnsupportedForm("no convolution2d run in kernel".into()));
+        return Err(Refuse::UnsupportedForm(
+            "no convolution2d run in kernel".into(),
+        ));
     };
 
     let is_coop = run_rest.starts_with("run_cooperative_");
@@ -1070,90 +1093,91 @@ pub fn match_conv2d_module(
             "conv2d direct kernel has unexpected extra ops".into(),
         ));
     }
-    let (a_ty, w_ty, d_ty, act_obj, wts_obj, dst_obj, off_ptr) = if is_coop {
-        let toks: Vec<&str> = run_rest
-            .strip_prefix("run_cooperative_")
-            .unwrap()
-            .split('_')
-            .collect();
-        if toks.len() != 5 || toks[0] != "dv" || toks[2] != "dv" {
-            return Err(Refuse::UnsupportedForm(format!(
-                "conv2d cooperative run form {run_rest}"
-            )));
-        }
-        let at = parse_elem(toks[1])
-            .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d act {}", toks[1])))?;
-        let wt = parse_elem(toks[3])
-            .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d wts {}", toks[3])))?;
-        let dt = parse_acc(toks[4])
-            .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d dst {}", toks[4])))?;
-        let sc = store_call.ok_or_else(|| {
-            Refuse::UnsupportedForm("conv2d cooperative run without store".into())
-        })?;
-        for &pos in &[2usize, 4] {
-            if !matches!(
-                call.args.get(pos).and_then(|&v| eval_int(body, parts, v, 4)),
-                Some(0 | 1)
-            ) {
-                return Err(Refuse::UnsupportedForm("conv2d non-global tensor".into()));
+    let (a_ty, w_ty, d_ty, act_obj, wts_obj, dst_obj, off_ptr) =
+        if is_coop {
+            let toks: Vec<&str> = run_rest
+                .strip_prefix("run_cooperative_")
+                .unwrap()
+                .split('_')
+                .collect();
+            if toks.len() != 5 || toks[0] != "dv" || toks[2] != "dv" {
+                return Err(Refuse::UnsupportedForm(format!(
+                    "conv2d cooperative run form {run_rest}"
+                )));
             }
-        }
-        let act_arg = *call
-            .args
-            .get(1)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d cooperative run missing act arg".into()))?;
-        let wts_arg = *call
-            .args
-            .get(3)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d cooperative run missing wts arg".into()))?;
-        let dst_arg = *sc
-            .args
-            .get(2)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d cooperative store missing dst arg".into()))?;
-        let off_arg = *call
-            .args
-            .get(7)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d cooperative run missing offset arg".into()))?;
-        (at, wt, dt, act_arg, wts_arg, dst_arg, off_arg)
-    } else {
-        let toks: Vec<&str> = run_rest.strip_prefix("run_").unwrap().split('_').collect();
-        if toks.len() != 6 || toks[0] != "dv" || toks[2] != "dv" || toks[4] != "dv" {
-            return Err(Refuse::UnsupportedForm(format!(
-                "conv2d direct run form {run_rest}"
-            )));
-        }
-        let at = parse_elem(toks[1])
-            .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d act {}", toks[1])))?;
-        let wt = parse_elem(toks[3])
-            .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d wts {}", toks[3])))?;
-        let dt = parse_acc(toks[5])
-            .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d dst {}", toks[5])))?;
-        for &pos in &[2usize, 4, 6] {
-            if !matches!(
-                call.args.get(pos).and_then(|&v| eval_int(body, parts, v, 4)),
-                Some(0 | 1)
-            ) {
-                return Err(Refuse::UnsupportedForm("conv2d non-global tensor".into()));
+            let at = parse_elem(toks[1])
+                .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d act {}", toks[1])))?;
+            let wt = parse_elem(toks[3])
+                .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d wts {}", toks[3])))?;
+            let dt = parse_acc(toks[4])
+                .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d dst {}", toks[4])))?;
+            let sc = store_call.ok_or_else(|| {
+                Refuse::UnsupportedForm("conv2d cooperative run without store".into())
+            })?;
+            for &pos in &[2usize, 4] {
+                if !matches!(
+                    call.args
+                        .get(pos)
+                        .and_then(|&v| eval_int(body, parts, v, 4)),
+                    Some(0 | 1)
+                ) {
+                    return Err(Refuse::UnsupportedForm("conv2d non-global tensor".into()));
+                }
             }
-        }
-        let act_arg = *call
-            .args
-            .get(1)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing act arg".into()))?;
-        let wts_arg = *call
-            .args
-            .get(3)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing wts arg".into()))?;
-        let dst_arg = *call
-            .args
-            .get(5)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing dst arg".into()))?;
-        let off_arg = *call
-            .args
-            .get(8)
-            .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing offset arg".into()))?;
-        (at, wt, dt, act_arg, wts_arg, dst_arg, off_arg)
-    };
+            let act_arg = *call.args.get(1).ok_or_else(|| {
+                Refuse::InvalidAir("conv2d cooperative run missing act arg".into())
+            })?;
+            let wts_arg = *call.args.get(3).ok_or_else(|| {
+                Refuse::InvalidAir("conv2d cooperative run missing wts arg".into())
+            })?;
+            let dst_arg = *sc.args.get(2).ok_or_else(|| {
+                Refuse::InvalidAir("conv2d cooperative store missing dst arg".into())
+            })?;
+            let off_arg = *call.args.get(7).ok_or_else(|| {
+                Refuse::InvalidAir("conv2d cooperative run missing offset arg".into())
+            })?;
+            (at, wt, dt, act_arg, wts_arg, dst_arg, off_arg)
+        } else {
+            let toks: Vec<&str> = run_rest.strip_prefix("run_").unwrap().split('_').collect();
+            if toks.len() != 6 || toks[0] != "dv" || toks[2] != "dv" || toks[4] != "dv" {
+                return Err(Refuse::UnsupportedForm(format!(
+                    "conv2d direct run form {run_rest}"
+                )));
+            }
+            let at = parse_elem(toks[1])
+                .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d act {}", toks[1])))?;
+            let wt = parse_elem(toks[3])
+                .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d wts {}", toks[3])))?;
+            let dt = parse_acc(toks[5])
+                .ok_or_else(|| Refuse::UnsupportedType(format!("conv2d dst {}", toks[5])))?;
+            for &pos in &[2usize, 4, 6] {
+                if !matches!(
+                    call.args
+                        .get(pos)
+                        .and_then(|&v| eval_int(body, parts, v, 4)),
+                    Some(0 | 1)
+                ) {
+                    return Err(Refuse::UnsupportedForm("conv2d non-global tensor".into()));
+                }
+            }
+            let act_arg = *call
+                .args
+                .get(1)
+                .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing act arg".into()))?;
+            let wts_arg = *call
+                .args
+                .get(3)
+                .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing wts arg".into()))?;
+            let dst_arg = *call
+                .args
+                .get(5)
+                .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing dst arg".into()))?;
+            let off_arg = *call
+                .args
+                .get(8)
+                .ok_or_else(|| Refuse::InvalidAir("conv2d direct run missing offset arg".into()))?;
+            (at, wt, dt, act_arg, wts_arg, dst_arg, off_arg)
+        };
 
     let mma_ty = MmaType {
         a: a_ty,
@@ -1250,8 +1274,7 @@ pub fn match_conv2d_module(
                 }
                 if !ptr_root_is_alloca(body, *ptr) {
                     return Err(Refuse::UnsupportedForm(
-                        "conv2d kernel writes non-local memory; falling back to plain AIR"
-                            .into(),
+                        "conv2d kernel writes non-local memory; falling back to plain AIR".into(),
                     ));
                 }
             }
@@ -1261,9 +1284,8 @@ pub fn match_conv2d_module(
 
     let mut epilogue = Vec::new();
     if is_coop && !coop_store_vals.is_empty() {
-        let ld = acc_load_id.ok_or_else(|| {
-            Refuse::UnsupportedForm("conv2d coop store without load".into())
-        })?;
+        let ld = acc_load_id
+            .ok_or_else(|| Refuse::UnsupportedForm("conv2d coop store without load".into()))?;
         if coop_store_vals.len() != 1 {
             return Err(Refuse::UnsupportedForm(
                 "conv2d multiple coop stores".into(),

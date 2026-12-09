@@ -1164,7 +1164,8 @@ fn try_emit_marker_from_decoded(
         if prof.max_compute_workgroup_size_x > 0 && local_x > prof.max_compute_workgroup_size_x {
             return false;
         }
-        if prof.max_compute_shared_memory_size > 0 && lds_bytes > prof.max_compute_shared_memory_size
+        if prof.max_compute_shared_memory_size > 0
+            && lds_bytes > prof.max_compute_shared_memory_size
         {
             return false;
         }
@@ -1187,13 +1188,9 @@ fn try_emit_marker_from_decoded(
                 (prof.feature_flags & device_profile::FEAT_SHADER_SPLIT_BARRIER) != 0;
             let emitted = garnet_wmma_spv::swmmac::emit_fp8_dense(&spec).ok()?;
             let spv = emitted.to_bytes();
-            let meta = metadata::serialize_marker_wmma_meta(
-                &spec.entry,
-                &[0, 1, 2, 3],
-                &emitted,
-                prof,
-            )
-            .ok()?;
+            let meta =
+                metadata::serialize_marker_wmma_meta(&spec.entry, &[0, 1, 2, 3], &emitted, prof)
+                    .ok()?;
             Some((spv, meta))
         }
         garnet_wmma_spv::swmmac::MarkerKind::Sparse24(spec) => {
@@ -1212,13 +1209,9 @@ fn try_emit_marker_from_decoded(
             }
             let emitted = garnet_wmma_spv::swmmac::emit_swmmac(&spec).ok()?;
             let spv = emitted.to_bytes();
-            let meta = metadata::serialize_marker_wmma_meta(
-                &spec.entry,
-                &[0, 1, 2, 3, 4],
-                &emitted,
-                prof,
-            )
-            .ok()?;
+            let meta =
+                metadata::serialize_marker_wmma_meta(&spec.entry, &[0, 1, 2, 3, 4], &emitted, prof)
+                    .ok()?;
             Some((spv, meta))
         }
     }
@@ -5708,12 +5701,8 @@ entry:
         assert!(!spv_has_opcode(&spv_fp8_fb, 4459));
 
         // With GARNETX_V4_OPT_NO_FOLD_MATMUL2D -> bypasses FP8 marker fast path cleanly.
-        let (spv_fp8_nf, _, meta_fp8_nf) = translate_stage_ok(
-            &fp8_bc,
-            "garnet_fp8_gemm_e4m3_nt",
-            &fp8_prof,
-            &no_fold_opts,
-        );
+        let (spv_fp8_nf, _, meta_fp8_nf) =
+            translate_stage_ok(&fp8_bc, "garnet_fp8_gemm_e4m3_nt", &fp8_prof, &no_fold_opts);
         check_spv_header_and_val(&spv_fp8_nf);
         assert!(meta_fp8_nf.get("wmma").is_none());
         assert!(!spv_has_opcode(&spv_fp8_nf, 4459));
@@ -5779,11 +5768,9 @@ entry:
         );
         check_spv_header_and_val(&spv_sp_fb);
         assert!(meta_sp_fb.get("wmma").is_none());
-        assert!(
-            !spv_sp_fb
-                .windows(b"SPV_GARNET_rdna4_swmmac".len())
-                .any(|w| w == b"SPV_GARNET_rdna4_swmmac")
-        );
+        assert!(!spv_sp_fb
+            .windows(b"SPV_GARNET_rdna4_swmmac".len())
+            .any(|w| w == b"SPV_GARNET_rdna4_swmmac"));
 
         // With GARNETX_V4_OPT_NO_FOLD_MATMUL2D -> bypasses SWMMAC marker even with bit 38 set.
         let (spv_sp_nf, _, meta_sp_nf) = translate_stage_ok(
@@ -5794,11 +5781,9 @@ entry:
         );
         check_spv_header_and_val(&spv_sp_nf);
         assert!(meta_sp_nf.get("wmma").is_none());
-        assert!(
-            !spv_sp_nf
-                .windows(b"SPV_GARNET_rdna4_swmmac".len())
-                .any(|w| w == b"SPV_GARNET_rdna4_swmmac")
-        );
+        assert!(!spv_sp_nf
+            .windows(b"SPV_GARNET_rdna4_swmmac".len())
+            .any(|w| w == b"SPV_GARNET_rdna4_swmmac"));
 
         // 4. Malformed marker (only 3 buffers instead of 5) -> fail-closed fallback even with bit 38 set.
         let bad_sp_ll = r#"

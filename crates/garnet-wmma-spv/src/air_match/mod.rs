@@ -14,7 +14,9 @@ use std::collections::{HashMap, HashSet};
 
 use metal2vulkan_air::bitcode::{decode_module, DecodeOptions};
 use metal2vulkan_air::budget::{Budget, Meter};
-use metal2vulkan_air::container::{bitcode_stream, parse as parse_container, FunctionStage, Library};
+use metal2vulkan_air::container::{
+    bitcode_stream, parse as parse_container, FunctionStage, Library,
+};
 use metal2vulkan_air::intrinsics::{
     AirIntrinsic, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic, Math, MathFn, Sign, Tensor,
 };
@@ -31,7 +33,6 @@ use crate::iface::Interface;
 use crate::tile::select_tile_for_matmul;
 use crate::types::{AccType, ElemType, MmaType};
 use crate::{BiasBinding, EpilogueOp, KDim, KernelSpec, Mode, Refuse};
-
 
 mod affine;
 mod epilogue;
@@ -150,7 +151,12 @@ pub fn match_module(parts: &ModuleParts, entry: Option<&str>) -> Result<MatchedK
         let pty = fn_params
             .get(t.param_idx as usize)
             .and_then(|&tid| parts.types.get(tid));
-        if !matches!(pty, Some(Type::Ptr { space: AddrSpace::Device })) {
+        if !matches!(
+            pty,
+            Some(Type::Ptr {
+                space: AddrSpace::Device
+            })
+        ) {
             return Err(Refuse::InvalidBindings(
                 "tensor parameter is not device pointer".into(),
             ));
@@ -160,7 +166,12 @@ pub fn match_module(parts: &ModuleParts, entry: Option<&str>) -> Result<MatchedK
         let pty = fn_params
             .get(b.param_idx as usize)
             .and_then(|&tid| parts.types.get(tid));
-        if !matches!(pty, Some(Type::Ptr { space: AddrSpace::Device })) {
+        if !matches!(
+            pty,
+            Some(Type::Ptr {
+                space: AddrSpace::Device
+            })
+        ) {
             return Err(Refuse::InvalidBindings(
                 "bias parameter is not device pointer".into(),
             ));
@@ -203,7 +214,10 @@ struct KernelMeta {
 }
 
 fn sym_str(parts: &ModuleParts, sym: metal2vulkan_air::ir::Sym) -> Option<&str> {
-    parts.symbols.get(sym).and_then(|b| std::str::from_utf8(b).ok())
+    parts
+        .symbols
+        .get(sym)
+        .and_then(|b| std::str::from_utf8(b).ok())
 }
 
 fn md_str(parts: &ModuleParts, id: MdId) -> Option<&str> {
@@ -281,7 +295,11 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
         let Some(ops) = md_node(parts, k_id) else {
             continue;
         };
-        let Some(func_id) = ops.first().and_then(|o| *o).and_then(|id| md_func(parts, id)) else {
+        let Some(func_id) = ops
+            .first()
+            .and_then(|o| *o)
+            .and_then(|id| md_func(parts, id))
+        else {
             continue;
         };
         let func = parts
@@ -306,8 +324,9 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
         matched = Some((func_id, fname.to_owned(), inputs_id));
     }
 
-    let (func, entry_name, inputs_id) = matched
-        .ok_or_else(|| Refuse::InvalidAir("requested kernel entry not found in !air.kernel".into()))?;
+    let (func, entry_name, inputs_id) = matched.ok_or_else(|| {
+        Refuse::InvalidAir("requested kernel entry not found in !air.kernel".into())
+    })?;
     let input_nodes = md_node(parts, inputs_id)
         .ok_or_else(|| Refuse::InvalidAir("kernel inputs metadata is not a node".into()))?;
 
@@ -367,8 +386,11 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
                     }
                     i += 1;
                 }
-                Some("air.read") | Some("air.write") | Some("air.read_write")
-                | Some("air.arg_name") | Some("air.arg_type_size")
+                Some("air.read")
+                | Some("air.write")
+                | Some("air.read_write")
+                | Some("air.arg_name")
+                | Some("air.arg_type_size")
                 | Some("air.arg_type_align_size") => {
                     if matches!(
                         key,
@@ -496,11 +518,7 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
     Ok(KernelMeta {
         func,
         entry_name,
-        tensors: [
-            tensors[0].clone(),
-            tensors[1].clone(),
-            tensors[2].clone(),
-        ],
+        tensors: [tensors[0].clone(), tensors[1].clone(), tensors[2].clone()],
         bias,
         tgid_param,
     })
@@ -519,7 +537,11 @@ struct RawDesc {
 impl RawDesc {
     fn from_fields(fields: [u64; 7]) -> Option<Self> {
         let [m, n, k, tl, tr, _relaxed, mode] = fields;
-        let pos = |v: u64| u32::try_from(v).ok().filter(|&x| x > 0 && x <= i32::MAX as u32);
+        let pos = |v: u64| {
+            u32::try_from(v)
+                .ok()
+                .filter(|&x| x > 0 && x <= i32::MAX as u32)
+        };
         let flag = |v: u64| match v {
             0 => Some(false),
             1 => Some(true),
@@ -616,7 +638,9 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
             ..
         } => Ok(MmCall::PureMath),
         Callee::Llvm {
-            op: LlvmIntrinsic::Memcpy { volatile: false, .. },
+            op: LlvmIntrinsic::Memcpy {
+                volatile: false, ..
+            },
             ..
         } => Ok(MmCall::MemcpyDesc),
         Callee::UnknownIntrinsic(fid) => {
@@ -688,7 +712,9 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
                 "disallowed call to '{name_str}'"
             )))
         }
-        _ => Err(Refuse::SideEffect("disallowed indirect or unbound call".into())),
+        _ => Err(Refuse::SideEffect(
+            "disallowed indirect or unbound call".into(),
+        )),
     }
 }
 
@@ -921,10 +947,8 @@ fn detect_f2_loops(
                 ..
             }) => {
                 // Expect `guard_t` -> `guard_f` (latch) -> `bid`.
-                let t_to_latch =
-                    matches!(block_term(body, *guard_t), Some(InstKind::Br { dest, .. }) if *dest == *guard_f);
-                let latch_to_hdr =
-                    matches!(block_term(body, *guard_f), Some(InstKind::Br { dest, .. }) if *dest == bid);
+                let t_to_latch = matches!(block_term(body, *guard_t), Some(InstKind::Br { dest, .. }) if *dest == *guard_f);
+                let latch_to_hdr = matches!(block_term(body, *guard_f), Some(InstKind::Br { dest, .. }) if *dest == bid);
                 if !(t_to_latch && latch_to_hdr) {
                     return Err(Refuse::UnsupportedForm(
                         "conditional branch inside loop is not a canonical is_valid_element guard"
@@ -1436,10 +1460,7 @@ fn analyze_body(
                                 .first()
                                 .and_then(|&v| eval_const_int(parts, body, v, 16))
                                 .and_then(OperandIndex::from_raw);
-                            let storage = call
-                                .args
-                                .get(8)
-                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let storage = call.args.get(8).and_then(|&v| resolve_ptr(v, &aliases));
                             let idx_ok = call
                                 .args
                                 .get(9)
@@ -1461,8 +1482,7 @@ fn analyze_body(
                             ep_coord_alloca = coords;
                         }
                         MmCall::TensorDataPtr => {
-                            if !in_ep_work(bid)
-                                || !meta.bias.as_ref().is_some_and(|b| b.is_tensor)
+                            if !in_ep_work(bid) || !meta.bias.as_ref().is_some_and(|b| b.is_tensor)
                             {
                                 return Err(Refuse::UnsupportedForm(
                                     "global tensor data pointer outside 1D bias epilogue".into(),
@@ -1494,8 +1514,7 @@ fn analyze_body(
                             ep_bias_ptr = Some((iid, bidx));
                         }
                         MmCall::TensorDirectRead => {
-                            if !in_ep_work(bid)
-                                || !meta.bias.as_ref().is_some_and(|b| b.is_tensor)
+                            if !in_ep_work(bid) || !meta.bias.as_ref().is_some_and(|b| b.is_tensor)
                             {
                                 return Err(Refuse::UnsupportedForm(
                                     "air.read_tensor outside 1D bias epilogue".into(),
@@ -1552,10 +1571,10 @@ fn analyze_body(
                                 .get(1)
                                 .and_then(|&v| read_desc_global(parts, v))
                                 .ok_or_else(|| {
-                                    Refuse::UnsupportedForm(
-                                        "matmul2d_descriptor is not a constant global".into(),
-                                    )
-                                })?;
+                                Refuse::UnsupportedForm(
+                                    "matmul2d_descriptor is not a constant global".into(),
+                                )
+                            })?;
                             desc_allocas.insert(dst, desc);
                         }
                         MmCall::CoopInit => {
@@ -1585,10 +1604,7 @@ fn analyze_body(
                                     "coop load before coop init".into(),
                                 ));
                             }
-                            let storage = call
-                                .args
-                                .get(8)
-                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let storage = call.args.get(8).and_then(|&v| resolve_ptr(v, &aliases));
                             if storage != coop_storage_alloca {
                                 return Err(Refuse::UnsupportedForm(
                                     "coop load storage mismatch".into(),
@@ -1602,10 +1618,7 @@ fn analyze_body(
                                 .first()
                                 .and_then(|&v| eval_const_int(parts, body, v, 16))
                                 .and_then(OperandIndex::from_raw);
-                            let storage = call
-                                .args
-                                .get(8)
-                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let storage = call.args.get(8).and_then(|&v| resolve_ptr(v, &aliases));
                             let idx = call
                                 .args
                                 .get(9)
@@ -1641,10 +1654,7 @@ fn analyze_body(
                                     ));
                                 }
                             }
-                            let storage = call
-                                .args
-                                .get(8)
-                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let storage = call.args.get(8).and_then(|&v| resolve_ptr(v, &aliases));
                             if storage != coop_storage_alloca {
                                 return Err(Refuse::UnsupportedForm(
                                     "coop store storage mismatch".into(),
@@ -1878,12 +1888,10 @@ fn analyze_body(
                         "tensor view backing mismatch".into(),
                     ));
                 }
-                let o0 = view.origin[0].ok_or_else(|| {
-                    Refuse::NonAffineOrigin("missing slice origin dim 0".into())
-                })?;
-                let o1 = view.origin[1].ok_or_else(|| {
-                    Refuse::NonAffineOrigin("missing slice origin dim 1".into())
-                })?;
+                let o0 = view.origin[0]
+                    .ok_or_else(|| Refuse::NonAffineOrigin("missing slice origin dim 0".into()))?;
+                let o1 = view.origin[1]
+                    .ok_or_else(|| Refuse::NonAffineOrigin("missing slice origin dim 1".into()))?;
                 if o0 != exp_o0 || o1 != exp_o1 {
                     return Err(Refuse::NonAffineOrigin(format!(
                         "slice origin ({o0:?}, {o1:?}) != expected ({exp_o0:?}, {exp_o1:?})"
@@ -1891,7 +1899,9 @@ fn analyze_body(
                 }
                 Ok(())
             }
-            _ => Err(Refuse::UnsupportedForm("unsupported descriptor type".into())),
+            _ => Err(Refuse::UnsupportedForm(
+                "unsupported descriptor type".into(),
+            )),
         }
     };
 
@@ -1950,7 +1960,11 @@ fn analyze_body(
                 mode: desc.mode,
                 iface: Interface::GarnetTensorV1 {
                     entry: meta.entry_name.clone(),
-                    slots: [meta.tensors[0].slot, meta.tensors[1].slot, meta.tensors[2].slot],
+                    slots: [
+                        meta.tensors[0].slot,
+                        meta.tensors[1].slot,
+                        meta.tensors[2].slot,
+                    ],
                 },
                 swizzle_group_m,
                 epilogue: Vec::new(),
@@ -2027,7 +2041,13 @@ fn analyze_body(
         };
         check_operand(op_vals[0], op_dtypes[0], tensor_args[0], a_o0, a_o1)?;
         check_operand(op_vals[1], op_dtypes[1], tensor_args[1], b_o0, b_o1)?;
-        check_operand(store_view, store_dtype, tensor_args[2], tgid_x_bn, tgid_y_bm)?;
+        check_operand(
+            store_view,
+            store_dtype,
+            tensor_args[2],
+            tgid_x_bn,
+            tgid_y_bm,
+        )?;
 
         // Decode optional fused VGPR elementwise epilogue loop.
         let mut epilogue = Vec::new();
@@ -2079,7 +2099,9 @@ fn analyze_body(
                 ));
             }
             if meta.bias.is_some()
-                && !epilogue.iter().any(|op| matches!(op, EpilogueOp::Bias1D(_)))
+                && !epilogue
+                    .iter()
+                    .any(|op| matches!(op, EpilogueOp::Bias1D(_)))
             {
                 return Err(Refuse::UnsupportedForm(
                     "bias load was not consumed as a fused Bias1D add".into(),
@@ -2096,7 +2118,11 @@ fn analyze_body(
             mode: final_mode,
             iface: Interface::GarnetTensorV1 {
                 entry: meta.entry_name.clone(),
-                slots: [meta.tensors[0].slot, meta.tensors[1].slot, meta.tensors[2].slot],
+                slots: [
+                    meta.tensors[0].slot,
+                    meta.tensors[1].slot,
+                    meta.tensors[2].slot,
+                ],
             },
             swizzle_group_m,
             epilogue,
@@ -2120,12 +2146,12 @@ fn build_and_check_type(
     dest: AirDataType,
     tensors: &[TensorParam; 3],
 ) -> Result<MmaType, Refuse> {
-    let a = map_elem(left)
-        .ok_or_else(|| Refuse::UnsupportedType(format!("left operand {left:?}")))?;
+    let a =
+        map_elem(left).ok_or_else(|| Refuse::UnsupportedType(format!("left operand {left:?}")))?;
     let b = map_elem(right)
         .ok_or_else(|| Refuse::UnsupportedType(format!("right operand {right:?}")))?;
-    let out = map_acc(dest)
-        .ok_or_else(|| Refuse::UnsupportedType(format!("dest operand {dest:?}")))?;
+    let out =
+        map_acc(dest).ok_or_else(|| Refuse::UnsupportedType(format!("dest operand {dest:?}")))?;
     let acc = if matches!((a, b, out), (ElemType::U8, ElemType::U8, AccType::I32)) {
         AccType::U32
     } else {

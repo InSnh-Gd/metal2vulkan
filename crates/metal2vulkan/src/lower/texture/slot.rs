@@ -1459,10 +1459,8 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         }
         let buffer = s.shape.is_some_and(|x| x.dim == ImageDim::Buffer);
         let atomic = s.uses.atomic;
-        let tile_map = !identity
-            && !s.uses.untiled_residency
-            && !atomic
-            && s.shape.is_some_and(tiled_shape);
+        let tile_map =
+            !identity && !s.uses.untiled_residency && !atomic && s.shape.is_some_and(tiled_shape);
         let sparse_arm = residency && !tile_map && !s.uses.plain_residency && !buffer && !atomic;
         if tile_map {
             counts.storage_buffers = counts.storage_buffers.saturating_add(1);
