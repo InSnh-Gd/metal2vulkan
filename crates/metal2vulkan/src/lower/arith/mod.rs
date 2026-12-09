@@ -307,6 +307,12 @@ pub enum ArithStrategy {
         form: Form,
         contract: Contraction,
     },
+    /// Fast-math `k / sqrt(x)` (`fast`/`arcp`/`afn` on `float` lanes): `OpFMul(k, InverseSqrt(x))`.
+    FastDivSqrt {
+        form: Form,
+        contract: Contraction,
+        arg: ValueId,
+    },
     /// Metal's precise division on `float` or `half` lanes (an `fdiv` without `arcp` on `float`,
     /// any `fdiv` on `half`): the device's `OpFDiv`, its divisor kept in Vulkan's range, a `half`
     /// one's 16 bits wide under the 16-bit float controls ([`divide::native`],
@@ -428,6 +434,7 @@ impl FamilyStrategy for ArithStrategy {
             S::F16 { .. } => ops::F16,
             S::Float { .. } | S::FNeg { .. } | S::FloatCompare { .. } => "arith.float",
             S::FastDivide { .. } => FAST_DIVIDE,
+            S::FastDivSqrt { .. } => "arith.fast_div_sqrt",
             S::NativeDivide { .. } => divide::NATIVE,
             S::Cast { .. } => "arith.cast",
             S::Bitcast {
@@ -466,11 +473,13 @@ impl FamilyStrategy for ArithStrategy {
             S::Fma(f) => f.name(),
             S::FastFmod { .. } => FAST_FMOD,
             S::Convert {
-                kind: ConvertKind::ToInt { round: Some(_), .. },
+                kind:
+                    ConvertKind::ToInt { round: Some(_), .. }
+                    | ConvertKind::ToIntInRange { round: Some(_), .. },
                 ..
             } => "arith.convert.saturating.rounded",
             S::Convert {
-                kind: ConvertKind::ToInt { .. },
+                kind: ConvertKind::ToInt { .. } | ConvertKind::ToIntInRange { .. },
                 ..
             } => "arith.convert.saturating",
             S::Convert {
@@ -538,6 +547,7 @@ impl FamilyStrategy for ArithStrategy {
             S::F16 { form, .. } => ops::f16_binary_words(*form),
             // The device's division.
             S::FastDivide { .. } => 16,
+            S::FastDivSqrt { .. } => 24,
             S::NativeDivide { form } => divide::native_words(*form),
             // The bits' two conversions, the operation, and the mask's and its types' share.
             S::FNeg { .. } | S::Select => 8,
@@ -631,7 +641,8 @@ impl FamilyStrategy for ArithStrategy {
 fn suffix_words(kind: ConvertKind, from: Form) -> u32 {
     let lanes = u32::from(from.lanes);
     match kind {
-        ConvertKind::ToInt { round: Some(_), .. } => 8,
+        ConvertKind::ToInt { round: Some(_), .. }
+        | ConvertKind::ToIntInRange { round: Some(_), .. } => 8,
         ConvertKind::ToFloat {
             directed: Some(_), ..
         } => 160 + 128 + 16 * lanes,
@@ -1288,6 +1299,29 @@ fn select_in(
                 // divisor kept in Vulkan's range ([`divide::native`]), its NaN the device's (Metal
                 // answers its canonical one). No device is measured to read a quotient's denormals
                 // as Metal does.
+                Held::Float(FloatFmt::F32)
+                    if *op == AirBin::FDiv
+                        && chunk.is_none()
+                        && (fmf.contains(FastMath::ARCP) || fmf.contains(FastMath::AFN))
+                        && match_sqrt_arg_id(cx, at, *b).is_some() =>
+                {
+                    let Some(sqrt_arg) = match_sqrt_arg_id(cx, at, *b) else {
+                        return Err(cx.invariant("sqrt argument vanished"));
+                    };
+                    let notes = float_binop_notes(*op, FloatFmt::F32, *fmf, cx.profile);
+                    cx.precision.extend(notes.unwrap_or_default());
+                    cx.precision.insert(PrecisionNote::NativeDivision);
+                    cx.precision.insert(PrecisionNote::NativeTranscendentals);
+                    note_rewrites(cx, (*op, *fmf), *a, *b);
+                    fp_env(cx, *fmf, f);
+                    let contract = contraction(*fmf);
+                    let s = S::FastDivSqrt {
+                        form: f,
+                        contract,
+                        arg: sqrt_arg,
+                    };
+                    with_nan(cx, s, Some(nan::NanAnswer::Canonical))
+                }
                 Held::Float(fmt) if divide::precise(*op, fmt, *fmf) => {
                     let notes = float_binop_notes(*op, fmt, *fmf, cx.profile);
                     cx.precision.extend(notes.unwrap_or_default());
@@ -2431,10 +2465,20 @@ fn select_convert(
         },
     };
     let kind = honored(cx.inputs.open_cl_mode, c, kind, from, to);
+    let kind = match kind {
+        ConvertKind::ToInt { signed, round }
+            if chunk.is_none() && to_int_is_provably_in_range(cx, x, from, to, signed, round) =>
+        {
+            ConvertKind::ToIntInRange { signed, round }
+        }
+        other => other,
+    };
     let consistent = match kind {
         ConvertKind::Float => from.is_float() && to.is_float(),
         ConvertKind::ToFloat { .. } => !from.is_float() && to.is_float(),
-        ConvertKind::ToInt { .. } => from.is_float() && to.is_int(),
+        ConvertKind::ToInt { .. } | ConvertKind::ToIntInRange { .. } => {
+            from.is_float() && to.is_int()
+        }
         ConvertKind::Int { .. } => !from.is_float() && to.is_int(),
         ConvertKind::FromFp8(_)
         | ConvertKind::Fp8ToInt { .. }
@@ -2560,6 +2604,12 @@ pub fn emit(
             }
         }
         S::IndexWord(w) => access::index::emit_word(cx, fb, w)?,
+        S::FastDivSqrt { contract, arg, .. } => {
+            let k = nth(cx, &xs, 0)?;
+            let x = cx.operand(fb, *arg)?;
+            let rsqrt = fb.glsl(crate::spirv::ir::GlslOp::InverseSqrt, &[x])?;
+            fb.binary_with(crate::spirv::ir::BinOp::FMul, k, rsqrt, *contract)?
+        }
         S::SinCos { shape, store, fast } => {
             let p = nth(cx, &xs, 0)?;
             let lib = lib(cx);
@@ -2595,6 +2645,7 @@ fn arity(s: &ArithStrategy) -> Option<usize> {
         | S::Pack { .. }
         | S::ExtractConst(_)
         | S::SinCos { .. }
+        | S::FastDivSqrt { .. }
         | S::WordBitcast { .. }
         | S::LaneExtract { at: Some(_), .. } => Some(1),
         S::InsertConst(_) | S::LaneInsert { at: Some(_), .. } | S::ChunkedDot { .. } => Some(2),
@@ -2628,6 +2679,7 @@ fn value(
         S::IndexExtension
         | S::IndexWord(_)
         | S::SinCos { .. }
+        | S::FastDivSqrt { .. }
         | S::PointerAggregate
         | S::Handle(_)
         | S::Forward(_)
@@ -2830,4 +2882,422 @@ fn value(
             }
         }
     })
+}
+
+/// If `v` is an `air.[fast_]sqrt` or `llvm.sqrt` call in the same basic block as `at`, return
+/// its argument's [`ValueId`] so fast-math `k / sqrt(x)` can fold to `k * InverseSqrt(x)`.
+fn match_sqrt_arg_id(cx: &SelectCx<'_>, at: InstId, v: Value) -> Option<ValueId> {
+    use crate::air::ir::Callee;
+
+    let Value::Inst(id) = v else {
+        return None;
+    };
+    let same_block = cx
+        .body
+        .blocks
+        .values()
+        .any(|b| b.start <= at && at < b.end && b.start <= id && id < b.end);
+    if !same_block {
+        return None;
+    }
+    let inst = cx.body.insts.get(id)?;
+    let InstKind::Call(call) = &inst.kind else {
+        return None;
+    };
+    let is_sqrt = matches!(
+        call.callee,
+        Callee::Air {
+            op: AirIntrinsic::Math(Math {
+                f: MathFn::Sqrt,
+                ..
+            }),
+            ..
+        } | Callee::Llvm {
+            op: LlvmIntrinsic::Float {
+                op: LlvmFloatOp::Sqrt,
+                ..
+            },
+            ..
+        }
+    );
+    match &*call.args {
+        [arg] if is_sqrt => cx.values.id(*arg),
+        _ => None,
+    }
+}
+
+/// Finite float constant bounds `(min, max)` across all lanes of `v`, or `None` if not a finite
+/// constant scalar/vector.
+fn const_f32_bounds(cx: &SelectCx<'_>, v: Value) -> Option<(f64, f64)> {
+    use crate::air::ir::{Const, Type};
+
+    let Value::Const(cid) = v else {
+        return None;
+    };
+    let c = cx.entry.module.consts().get(cid)?;
+    let decode_scalar = |cid: crate::air::ir::ConstId| -> Option<f64> {
+        let sc = cx.entry.module.consts().get(cid)?;
+        match sc.value {
+            Const::Null => Some(0.0),
+            Const::Float(bits) => {
+                let ty = cx.entry.module.types().get(sc.ty)?;
+                let val = match ty {
+                    Type::Float => f64::from(f32::from_bits(bits as u32)),
+                    Type::Double => f64::from_bits(bits),
+                    _ => return None,
+                };
+                val.is_finite().then_some(val)
+            }
+            _ => None,
+        }
+    };
+    match &c.value {
+        Const::Null => Some((0.0, 0.0)),
+        Const::Float(_) => {
+            let x = decode_scalar(cid)?;
+            Some((x, x))
+        }
+        Const::Aggregate(elems) if !elems.is_empty() => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &e in elems.iter() {
+                let x = decode_scalar(e)?;
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+        }
+        _ => None,
+    }
+}
+
+/// Sound recursive finite-interval analysis for `f32` expressions: returns `(lo, hi, non_nan)`
+/// where `non_nan == true` means every lane is mathematically guaranteed not to be NaN, `lo` is
+/// a finite lower bound (`>= lo`), and `hi` is a finite upper bound (`<= hi`).
+fn prove_f32_bounds(cx: &SelectCx<'_>, v: Value, depth: u8) -> (Option<f64>, Option<f64>, bool) {
+    use crate::air::ir::Callee;
+
+    if depth == 0 {
+        return (None, None, false);
+    }
+    if let Some((lo, hi)) = const_f32_bounds(cx, v) {
+        return (Some(lo), Some(hi), true);
+    }
+    let Value::Inst(id) = v else {
+        return (None, None, false);
+    };
+    let Some(inst) = cx.body.insts.get(id) else {
+        return (None, None, false);
+    };
+    let fabs_bounds = |arg: Value| {
+        let (lo, hi, nn) = prove_f32_bounds(cx, arg, depth - 1);
+        match (lo, hi, nn) {
+            (Some(l), Some(h), true) => {
+                let new_lo = if l <= 0.0 && h >= 0.0 {
+                    0.0
+                } else {
+                    l.abs().min(h.abs())
+                };
+                (Some(new_lo), Some(l.abs().max(h.abs())), true)
+            }
+            _ => (None, None, false),
+        }
+    };
+    match &inst.kind {
+        InstKind::Call(call) => match (&call.callee, &*call.args) {
+            (
+                Callee::Air {
+                    op: AirIntrinsic::Math(m),
+                    ..
+                },
+                args,
+            ) => match (m.f, args) {
+                (MathFn::Saturate, _) => (Some(0.0), Some(1.0), true),
+                (MathFn::Clamp, [_, lo_arg, hi_arg]) => {
+                    let Some((lo_min, lo_max)) = const_f32_bounds(cx, *lo_arg) else {
+                        return (None, None, false);
+                    };
+                    let Some((hi_min, hi_max)) = const_f32_bounds(cx, *hi_arg) else {
+                        return (None, None, false);
+                    };
+                    if lo_max <= hi_min {
+                        // `NClamp(x, lo, hi)` maps NaN to `lo`, so the result is always finite
+                        // in `[lo_min, hi_max]`.
+                        (Some(lo_min), Some(hi_max), true)
+                    } else {
+                        (None, None, false)
+                    }
+                }
+                (MathFn::FMin | MathFn::Min, [a, b]) => {
+                    prove_minmax_bounds(cx, *a, *b, true, depth - 1)
+                }
+                (MathFn::FMax | MathFn::Max, [a, b]) => {
+                    prove_minmax_bounds(cx, *a, *b, false, depth - 1)
+                }
+                (MathFn::Floor, [x]) => {
+                    let (lo, hi, nn) = prove_f32_bounds(cx, *x, depth - 1);
+                    (lo.map(f64::floor), hi.map(f64::floor), nn)
+                }
+                (MathFn::Ceil, [x]) => {
+                    let (lo, hi, nn) = prove_f32_bounds(cx, *x, depth - 1);
+                    (lo.map(f64::ceil), hi.map(f64::ceil), nn)
+                }
+                (MathFn::Trunc, [x]) => {
+                    let (lo, hi, nn) = prove_f32_bounds(cx, *x, depth - 1);
+                    (lo.map(f64::trunc), hi.map(f64::trunc), nn)
+                }
+                (MathFn::Rint | MathFn::Round, [x]) => {
+                    let (lo, hi, nn) = prove_f32_bounds(cx, *x, depth - 1);
+                    (lo.map(f64::floor), hi.map(f64::ceil), nn)
+                }
+                (MathFn::Fabs, [x]) => fabs_bounds(*x),
+                _ => (None, None, false),
+            },
+            (
+                Callee::Llvm {
+                    op: LlvmIntrinsic::Float { op, .. },
+                    ..
+                },
+                args,
+            ) => match (op, args) {
+                (LlvmFloatOp::MinNum, [a, b]) => prove_minmax_bounds(cx, *a, *b, true, depth - 1),
+                (LlvmFloatOp::MaxNum, [a, b]) => prove_minmax_bounds(cx, *a, *b, false, depth - 1),
+                (LlvmFloatOp::FAbs, [x]) => fabs_bounds(*x),
+                _ => (None, None, false),
+            },
+            _ => (None, None, false),
+        },
+        &InstKind::BinOp { op, a, b, .. } => match op {
+            AirBin::FAdd => {
+                let (l1, h1, n1) = prove_f32_bounds(cx, a, depth - 1);
+                let (l2, h2, n2) = prove_f32_bounds(cx, b, depth - 1);
+                match (l1, h1, n1, l2, h2, n2) {
+                    (Some(l1), Some(h1), true, Some(l2), Some(h2), true) => {
+                        match (f32_add_floor(l1, l2), f32_add_ceil(h1, h2)) {
+                            (Some(lo), Some(hi)) => (Some(lo), Some(hi), true),
+                            _ => (None, None, false),
+                        }
+                    }
+                    _ => (None, None, false),
+                }
+            }
+            AirBin::FSub => {
+                let (l1, h1, n1) = prove_f32_bounds(cx, a, depth - 1);
+                let (l2, h2, n2) = prove_f32_bounds(cx, b, depth - 1);
+                match (l1, h1, n1, l2, h2, n2) {
+                    (Some(l1), Some(h1), true, Some(l2), Some(h2), true) => {
+                        match (f32_add_floor(l1, -h2), f32_add_ceil(h1, -l2)) {
+                            (Some(lo), Some(hi)) => (Some(lo), Some(hi), true),
+                            _ => (None, None, false),
+                        }
+                    }
+                    _ => (None, None, false),
+                }
+            }
+            AirBin::FMul => {
+                let (l1, h1, n1) = prove_f32_bounds(cx, a, depth - 1);
+                let (l2, h2, n2) = prove_f32_bounds(cx, b, depth - 1);
+                match (l1, h1, n1, l2, h2, n2) {
+                    (Some(l1), Some(h1), true, Some(l2), Some(h2), true) => {
+                        let ps = [l1 * l2, l1 * h2, h1 * l2, h1 * h2];
+                        if ps.iter().all(|p| p.is_finite()) {
+                            let min_p = ps.iter().copied().fold(f64::INFINITY, f64::min);
+                            let max_p = ps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            match (f32_floor_bound(min_p), f32_ceil_bound(max_p)) {
+                                (Some(lo), Some(hi)) => (Some(lo), Some(hi), true),
+                                _ => (None, None, false),
+                            }
+                        } else {
+                            (None, None, false)
+                        }
+                    }
+                    _ => (None, None, false),
+                }
+            }
+            _ => (None, None, false),
+        },
+        &InstKind::FNeg { v, .. } => {
+            let (lo, hi, nn) = prove_f32_bounds(cx, v, depth - 1);
+            (hi.map(|h| -h), lo.map(|l| -l), nn)
+        }
+        &InstKind::Select { t, f, .. } => {
+            let (l1, h1, n1) = prove_f32_bounds(cx, t, depth - 1);
+            let (l2, h2, n2) = prove_f32_bounds(cx, f, depth - 1);
+            match (l1, h1, n1, l2, h2, n2) {
+                (Some(l1), Some(h1), true, Some(l2), Some(h2), true) => {
+                    (Some(l1.min(l2)), Some(h1.max(h2)), true)
+                }
+                _ => (None, None, false),
+            }
+        }
+        &InstKind::Cast {
+            op: CastOp::SIToFP | CastOp::UIToFP,
+            v: src,
+        } => {
+            let Ok(src_ty) = ty_of(cx, src) else {
+                return (None, None, false);
+            };
+            let bits = match cx.entry.module.types().get(src_ty) {
+                Some(crate::air::ir::Type::Int(b)) => *b,
+                Some(crate::air::ir::Type::Vector { elem, .. }) => {
+                    match cx.entry.module.types().get(*elem) {
+                        Some(crate::air::ir::Type::Int(b)) => *b,
+                        _ => return (None, None, false),
+                    }
+                }
+                _ => return (None, None, false),
+            };
+            if bits <= 16 {
+                let signed = matches!(
+                    inst.kind,
+                    InstKind::Cast {
+                        op: CastOp::SIToFP,
+                        ..
+                    }
+                );
+                let lo = if signed {
+                    -((1u64 << (bits - 1)) as f64)
+                } else {
+                    0.0
+                };
+                let hi = if signed {
+                    ((1u64 << (bits - 1)) - 1) as f64
+                } else {
+                    ((1u64 << bits) - 1) as f64
+                };
+                (Some(lo), Some(hi), true)
+            } else {
+                (None, None, false)
+            }
+        }
+        _ => (None, None, false),
+    }
+}
+
+/// Greatest finite `f32` value `<= x` (outward lower rounding for sound `f32` interval arithmetic).
+fn f32_floor_bound(x: f64) -> Option<f64> {
+    if !x.is_finite() {
+        return None;
+    }
+    let f = x as f32;
+    if !f.is_finite() {
+        return None;
+    }
+    let r = if f64::from(f) > x { f.next_down() } else { f };
+    r.is_finite().then_some(f64::from(r))
+}
+
+/// Least finite `f32` value `>= x` (outward upper rounding for sound `f32` interval arithmetic).
+fn f32_ceil_bound(x: f64) -> Option<f64> {
+    if !x.is_finite() {
+        return None;
+    }
+    let f = x as f32;
+    if !f.is_finite() {
+        return None;
+    }
+    let r = if f64::from(f) < x { f.next_up() } else { f };
+    r.is_finite().then_some(f64::from(r))
+}
+
+/// Sound outward lower bound on `f32` addition `a + b` for `a >= l1`, `b >= l2`, including when
+/// `l1` and `l2` differ in exponent enough to lose precision in `f64`.
+fn f32_add_floor(l1: f64, l2: f64) -> Option<f64> {
+    let mut lo = f32_floor_bound(l1 + l2)?;
+    if (l2 < 0.0 && lo >= l1) || (l1 < 0.0 && lo >= l2) {
+        let stepped = (lo as f32).next_down();
+        if !stepped.is_finite() {
+            return None;
+        }
+        lo = f64::from(stepped);
+    }
+    Some(lo)
+}
+
+/// Sound outward upper bound on `f32` addition `a + b` for `a <= h1`, `b <= h2`.
+fn f32_add_ceil(h1: f64, h2: f64) -> Option<f64> {
+    let mut hi = f32_ceil_bound(h1 + h2)?;
+    if (h2 > 0.0 && hi <= h1) || (h1 > 0.0 && hi <= h2) {
+        let stepped = (hi as f32).next_up();
+        if !stepped.is_finite() {
+            return None;
+        }
+        hi = f64::from(stepped);
+    }
+    Some(hi)
+}
+
+fn prove_minmax_bounds(
+    cx: &SelectCx<'_>,
+    a: Value,
+    b: Value,
+    is_min: bool,
+    depth: u8,
+) -> (Option<f64>, Option<f64>, bool) {
+    let pair = if let Some(c) = const_f32_bounds(cx, b) {
+        Some((a, c))
+    } else {
+        const_f32_bounds(cx, a).map(|c| (b, c))
+    };
+    let Some((other, (c_lo, c_hi))) = pair else {
+        return (None, None, false);
+    };
+    let (o_lo, o_hi, _) = prove_f32_bounds(cx, other, depth);
+    // `NMin`/`NMax` with a finite constant never returns NaN: if `other` is NaN, the result is `c`.
+    if is_min {
+        let hi = Some(o_hi.map_or(c_hi, |h| h.min(c_hi)));
+        let lo = o_lo.map(|l| l.min(c_lo));
+        (lo, hi, true)
+    } else {
+        let lo = Some(o_lo.map_or(c_lo, |l| l.max(c_lo)));
+        let hi = o_hi.map(|h| h.max(c_hi));
+        (lo, hi, true)
+    }
+}
+
+/// Whether `x` in `air.convert` to integer `to` is provably finite and post-rounding within both
+/// `to`'s exact integer range and `[-2^24, 2^24]`.
+fn to_int_is_provably_in_range(
+    cx: &SelectCx<'_>,
+    x: Value,
+    from: Form,
+    to: Form,
+    signed: bool,
+    round: Option<crate::air::intrinsics::Rounding>,
+) -> bool {
+    use crate::air::intrinsics::Rounding;
+
+    if from.float_fmt() != Some(FloatFmt::F32) || !to.is_int() || to.bits() < 8 {
+        return false;
+    }
+    let (Some(lo), Some(hi), true) = prove_f32_bounds(cx, x, 8) else {
+        return false;
+    };
+    let (r_lo, r_hi) = match round {
+        Some(Rounding::Down) => (lo.floor(), hi.floor()),
+        Some(Rounding::Up) => (lo.ceil(), hi.ceil()),
+        Some(Rounding::Even) => (lo.floor(), hi.ceil()),
+        Some(Rounding::Zero) | None => (lo.trunc(), hi.trunc()),
+    };
+    if !r_lo.is_finite() || !r_hi.is_finite() || r_lo > r_hi {
+        return false;
+    }
+    let bits = u32::from(to.bits());
+    let bound_lo = if signed {
+        -((1u64 << (bits.min(25) - 1)) as f64)
+    } else {
+        0.0
+    };
+    let bound_hi = if signed {
+        if bits <= 24 {
+            ((1u64 << (bits - 1)) - 1) as f64
+        } else {
+            16_777_216.0
+        }
+    } else if bits <= 24 {
+        ((1u64 << bits) - 1) as f64
+    } else {
+        16_777_216.0
+    };
+    r_lo >= bound_lo && r_hi <= bound_hi
 }

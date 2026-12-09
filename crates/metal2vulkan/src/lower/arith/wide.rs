@@ -937,7 +937,7 @@ pub fn convert(
                 None => Ok(r),
             }
         }
-        ConvertKind::ToInt { signed, round } => {
+        ConvertKind::ToInt { signed, round } | ConvertKind::ToIntInRange { signed, round } => {
             // The NaN test reads `x`; the clamp, the bounds and the conversion read its integral
             // value.
             let xr = math::integral(fb, round, x)?;
@@ -2175,7 +2175,9 @@ fn select_convert(
     let int_like = |f: Form| f.is_bool() || f.is_wide() || (f.is_int() && f.container() == 32);
     let ok = match kind {
         ConvertKind::ToFloat { .. } => from.is_wide() && to.is_float(),
-        ConvertKind::ToInt { .. } => from.is_float() && to.is_wide(),
+        ConvertKind::ToInt { .. } | ConvertKind::ToIntInRange { .. } => {
+            from.is_float() && to.is_wide()
+        }
         ConvertKind::Int { .. } => int_like(from) && int_like(to) && !to.is_bool(),
         ConvertKind::Float
         | ConvertKind::FromFp8(_)

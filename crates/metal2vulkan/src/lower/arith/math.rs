@@ -2414,6 +2414,12 @@ pub enum ConvertKind {
         signed: bool,
         round: Option<Rounding>,
     },
+    /// Float to integer whose source is provably finite and post-rounding within both the
+    /// destination integer range and `[-2^24, 2^24]`, eliding the NaN/saturation guard.
+    ToIntInRange {
+        signed: bool,
+        round: Option<Rounding>,
+    },
     /// Integer (`signed` source) to integer, wrapping; where `saturate` names the destination's
     /// signedness (`.sat`, honored in OpenCL mode), clamped to the destination's range first
     /// ([`saturation_bounds`]).
@@ -2538,6 +2544,17 @@ pub fn convert(
                 return Ok(x);
             }
             cast(fb, c, from, to, x)
+        }
+        ConvertKind::ToIntInRange { signed, round } => {
+            let xr = integral(fb, round, x)?;
+            let t = ty(fb, to)?;
+            let op = if signed {
+                ConvOp::ConvertFToS
+            } else {
+                ConvOp::ConvertFToU
+            };
+            let r = fb.convert(op, xr, t)?;
+            mask(fb, to, r)
         }
         ConvertKind::ToInt { signed, round } => {
             let n = u32::from(to.bits());

@@ -70,6 +70,7 @@ pub(super) fn eval(p: &Prog<'_>, op: GlslOp, args: &[Value], vals: &[Val]) -> IR
             float::sub(w, a, r(f(a)?.floor())?)
         }),
         GlslOp::Sqrt => lanes(1, &|x| r(f(at(x, 0)?)?.sqrt())),
+        GlslOp::InverseSqrt => lanes(1, &|x| r(1.0 / f(at(x, 0)?)?.sqrt())),
         // The `f64` power rounded once: one of the answers Vulkan's bound on `Pow` allows (a test
         // that runs it bounds the device's answer, not this one).
         GlslOp::Pow => lanes(2, &|x| r(f(at(x, 0)?)?.powf(f(at(x, 1)?)?))),
