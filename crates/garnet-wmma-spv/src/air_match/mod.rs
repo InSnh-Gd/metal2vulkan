@@ -10,12 +10,14 @@
 //! Anything outside the tile table, element type table, affine `threadgroup_position_in_grid`
 //! origins, or side-effect-free body fails closed with `Err(Refuse)`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use metal2vulkan_air::bitcode::{decode_module, DecodeOptions};
 use metal2vulkan_air::budget::{Budget, Meter};
 use metal2vulkan_air::container::{bitcode_stream, parse as parse_container, FunctionStage, Library};
-use metal2vulkan_air::intrinsics::{AirIntrinsic, LlvmIntrinsic, Tensor};
+use metal2vulkan_air::intrinsics::{
+    AirIntrinsic, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic, Math, MathFn, Sign, Tensor,
+};
 use metal2vulkan_air::ir::{
     AddrSpace, ArgIdx, BinOp, BlockId, Body, Call, Callee, CastOp, Const, ConstExpr, FuncId,
     InstId, InstKind, IntPredicate, Md, MdId, ModuleParts, Section, Type, Value,
@@ -26,10 +28,18 @@ use metal2vulkan_air::tensor_ops::{
 };
 
 use crate::iface::Interface;
-use crate::tile::select_tile;
+use crate::tile::select_tile_for_matmul;
 use crate::types::{AccType, ElemType, MmaType};
-use crate::{KDim, KernelSpec, Mode, Refuse};
+use crate::{BiasBinding, EpilogueOp, KDim, KernelSpec, Mode, Refuse};
 
+
+mod affine;
+mod epilogue;
+#[cfg(test)]
+mod tests;
+
+use affine::{eval_affine, eval_const_int, verify_bias_col_index, Affine};
+use epilogue::match_epilogue_expr;
 /// Which canonical Metal 4 `matmul2d` body shape matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchedForm {
@@ -124,14 +134,15 @@ pub fn match_module(parts: &ModuleParts, entry: Option<&str>) -> Result<MatchedK
         }
     }
 
-    // Verify parameter types match metadata: 3 device tensor pointers + tgid vector.
+    // Verify parameter types match metadata: 3 device tensor pointers + optional 1D bias + tgid vector.
     let fn_params = match parts.types.get(func.ty) {
         Some(Type::Function { params, .. }) => params,
         _ => return Err(Refuse::InvalidAir("entry type is not a function".into())),
     };
-    if fn_params.len() != 4 {
+    let expected_params = if kernel_meta.bias.is_some() { 5 } else { 4 };
+    if fn_params.len() != expected_params {
         return Err(Refuse::UnsupportedForm(format!(
-            "expected 4 parameters (3 tensors + tgid), got {}",
+            "expected {expected_params} parameters, got {}",
             fn_params.len()
         )));
     }
@@ -145,6 +156,16 @@ pub fn match_module(parts: &ModuleParts, entry: Option<&str>) -> Result<MatchedK
             ));
         }
     }
+    if let Some(b) = &kernel_meta.bias {
+        let pty = fn_params
+            .get(b.param_idx as usize)
+            .and_then(|&tid| parts.types.get(tid));
+        if !matches!(pty, Some(Type::Ptr { space: AddrSpace::Device })) {
+            return Err(Refuse::InvalidBindings(
+                "bias parameter is not device pointer".into(),
+            ));
+        }
+    }
     let tgid_ty = fn_params
         .get(kernel_meta.tgid_param as usize)
         .and_then(|&tid| parts.types.get(tid));
@@ -154,7 +175,7 @@ pub fn match_module(parts: &ModuleParts, entry: Option<&str>) -> Result<MatchedK
         ));
     }
 
-    // Analyze body for F1 vs F2.
+    // Analyze body for F1 vs F2 (with optional fused VGPR epilogue).
     analyze_body(parts, body, &kernel_meta)
 }
 
@@ -165,10 +186,19 @@ struct TensorParam {
     elem_name: String,
 }
 
+#[derive(Clone, Debug)]
+struct BiasParam {
+    param_idx: u32,
+    slot: u32,
+    is_tensor: bool,
+    elem_name: String,
+}
+
 struct KernelMeta {
     func: FuncId,
     entry_name: String,
     tensors: [TensorParam; 3],
+    bias: Option<BiasParam>,
     tgid_param: u32,
 }
 
@@ -176,7 +206,7 @@ fn sym_str(parts: &ModuleParts, sym: metal2vulkan_air::ir::Sym) -> Option<&str> 
     parts.symbols.get(sym).and_then(|b| std::str::from_utf8(b).ok())
 }
 
-fn md_str<'a>(parts: &'a ModuleParts, id: MdId) -> Option<&'a str> {
+fn md_str(parts: &ModuleParts, id: MdId) -> Option<&str> {
     match parts.metadata.get(id)? {
         Md::String(s) => sym_str(parts, *s),
         _ => None,
@@ -210,21 +240,33 @@ fn md_node(parts: &ModuleParts, id: MdId) -> Option<&[Option<MdId>]> {
     }
 }
 
-/// Extract the element scalar name from `"tensor<half, dextents<int, 2>>"` (or `const`/`device` qualified).
-fn parse_tensor_type_name(s: &str) -> Option<&str> {
+/// Extract `(rank, elem_name)` from `"tensor<half, dextents<int, 2>>"` or `"tensor<float, dextents<int, 1>>"`.
+fn parse_tensor_type_rank_and_elem(s: &str) -> Option<(u32, &str)> {
     let inner = s.strip_prefix("tensor<")?;
     let (head, rest) = inner.split_once(',')?;
     let rest = rest.trim();
-    if !(rest.starts_with("dextents<int, 2>>") || rest.starts_with("dextents<int32_t, 2>>")) {
+    let rank = if rest.starts_with("dextents<int, 2>>") || rest.starts_with("dextents<int32_t, 2>>")
+    {
+        2
+    } else if rest.starts_with("dextents<int, 1>>") || rest.starts_with("dextents<int32_t, 1>>") {
+        1
+    } else {
         return None;
-    }
+    };
     let elem = head
         .trim()
         .strip_prefix("device ")
         .unwrap_or(head.trim())
         .trim();
     let elem = elem.strip_prefix("const ").unwrap_or(elem).trim();
-    Some(elem)
+    Some((rank, elem))
+}
+
+fn clean_scalar_type_name(s: &str) -> &str {
+    let s = s.trim();
+    let s = s.strip_prefix("device ").unwrap_or(s).trim();
+    let s = s.strip_prefix("const ").unwrap_or(s).trim();
+    s.trim_end_matches('*').trim()
 }
 
 fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMeta, Refuse> {
@@ -270,6 +312,7 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
         .ok_or_else(|| Refuse::InvalidAir("kernel inputs metadata is not a node".into()))?;
 
     let mut tensors: Vec<TensorParam> = Vec::new();
+    let mut bias: Option<BiasParam> = None;
     let mut tgid_param: Option<u32> = None;
 
     for opt_id in input_nodes {
@@ -286,6 +329,7 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
             .ok_or_else(|| Refuse::InvalidAir("input metadata missing param index".into()))?;
 
         let mut is_tensor = false;
+        let mut is_buffer = false;
         let mut is_tgid = false;
         let mut slot: Option<u32> = None;
         let mut addr_space: Option<u64> = None;
@@ -296,6 +340,7 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
             let key = fields[i].and_then(|id| md_str(parts, id));
             match key {
                 Some("air.tensor") => is_tensor = true,
+                Some("air.buffer") => is_buffer = true,
                 Some("air.threadgroup_position_in_grid") => is_tgid = true,
                 Some("air.location_index") => {
                     slot = fields
@@ -342,13 +387,13 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
             i += 1;
         }
 
-        if is_tgid && !is_tensor {
+        if is_tgid && !is_tensor && !is_buffer {
             if tgid_param.replace(param_idx).is_some() {
                 return Err(Refuse::InvalidBindings(
                     "duplicate threadgroup_position_in_grid".into(),
                 ));
             }
-        } else if is_tensor && !is_tgid {
+        } else if is_tensor && !is_tgid && !is_buffer {
             if addr_space != Some(1) {
                 return Err(Refuse::InvalidBindings(
                     "tensor parameter must be in device address space 1".into(),
@@ -357,21 +402,68 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
             let slot = slot
                 .filter(|&s| s < 31)
                 .ok_or_else(|| Refuse::InvalidBindings("missing or invalid tensor slot".into()))?;
-            let elem_name = type_name
+            let (rank, elem_name) = type_name
                 .as_deref()
-                .and_then(parse_tensor_type_name)
+                .and_then(parse_tensor_type_rank_and_elem)
                 .ok_or_else(|| {
                     Refuse::UnsupportedForm(format!(
                         "unsupported tensor arg_type_name {:?}",
                         type_name
                     ))
+                })?;
+            if rank == 2 {
+                tensors.push(TensorParam {
+                    param_idx,
+                    slot,
+                    elem_name: elem_name.to_owned(),
+                });
+            } else if rank == 1
+                && bias
+                    .replace(BiasParam {
+                        param_idx,
+                        slot,
+                        is_tensor: true,
+                        elem_name: elem_name.to_owned(),
+                    })
+                    .is_some()
+            {
+                return Err(Refuse::UnsupportedForm(
+                    "multiple 1D bias parameters unsupported".into(),
+                ));
+            }
+        } else if is_buffer && !is_tgid && !is_tensor {
+            if addr_space != Some(1) {
+                return Err(Refuse::InvalidBindings(
+                    "bias buffer parameter must be in device address space 1".into(),
+                ));
+            }
+            let slot = slot
+                .filter(|&s| s < 31)
+                .ok_or_else(|| Refuse::InvalidBindings("missing or invalid buffer slot".into()))?;
+            let elem_name = type_name
+                .as_deref()
+                .map(clean_scalar_type_name)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Refuse::UnsupportedForm(format!(
+                        "unsupported buffer arg_type_name {:?}",
+                        type_name
+                    ))
                 })?
                 .to_owned();
-            tensors.push(TensorParam {
-                param_idx,
-                slot,
-                elem_name,
-            });
+            if bias
+                .replace(BiasParam {
+                    param_idx,
+                    slot,
+                    is_tensor: false,
+                    elem_name,
+                })
+                .is_some()
+            {
+                return Err(Refuse::UnsupportedForm(
+                    "multiple device buffer parameters unsupported".into(),
+                ));
+            }
         } else {
             return Err(Refuse::UnsupportedForm(
                 "unexpected kernel parameter role".into(),
@@ -383,7 +475,7 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
         .ok_or_else(|| Refuse::InvalidBindings("missing threadgroup_position_in_grid".into()))?;
     if tensors.len() != 3 {
         return Err(Refuse::InvalidBindings(format!(
-            "expected exactly 3 tensor parameters, found {}",
+            "expected exactly 3 2D tensor parameters, found {}",
             tensors.len()
         )));
     }
@@ -393,6 +485,14 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
             "duplicate tensor binding slots {slots:?}"
         )));
     }
+    if let Some(b) = &bias {
+        if slots.contains(&b.slot) {
+            return Err(Refuse::InvalidBindings(format!(
+                "bias slot {} collides with tensor slots {slots:?}",
+                b.slot
+            )));
+        }
+    }
     Ok(KernelMeta {
         func,
         entry_name,
@@ -401,82 +501,11 @@ fn find_kernel_meta(parts: &ModuleParts, entry: Option<&str>) -> Result<KernelMe
             tensors[1].clone(),
             tensors[2].clone(),
         ],
+        bias,
         tgid_param,
     })
 }
 
-/// Affine integer expression: `cx * tgid.x + cy * tgid.y + ck * loop_k + bias`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Affine {
-    cx: i64,
-    cy: i64,
-    ck: i64,
-    bias: i64,
-}
-
-impl Affine {
-    const fn konst(v: i64) -> Self {
-        Self {
-            cx: 0,
-            cy: 0,
-            ck: 0,
-            bias: v,
-        }
-    }
-    const fn tgid_x() -> Self {
-        Self {
-            cx: 1,
-            cy: 0,
-            ck: 0,
-            bias: 0,
-        }
-    }
-    const fn tgid_y() -> Self {
-        Self {
-            cx: 0,
-            cy: 1,
-            ck: 0,
-            bias: 0,
-        }
-    }
-    const fn loop_k() -> Self {
-        Self {
-            cx: 0,
-            cy: 0,
-            ck: 1,
-            bias: 0,
-        }
-    }
-    fn as_const(self) -> Option<i64> {
-        (self.cx == 0 && self.cy == 0 && self.ck == 0).then_some(self.bias)
-    }
-    fn add(self, o: Self) -> Option<Self> {
-        Some(Self {
-            cx: self.cx.checked_add(o.cx)?,
-            cy: self.cy.checked_add(o.cy)?,
-            ck: self.ck.checked_add(o.ck)?,
-            bias: self.bias.checked_add(o.bias)?,
-        })
-    }
-    fn sub(self, o: Self) -> Option<Self> {
-        Some(Self {
-            cx: self.cx.checked_sub(o.cx)?,
-            cy: self.cy.checked_sub(o.cy)?,
-            ck: self.ck.checked_sub(o.ck)?,
-            bias: self.bias.checked_sub(o.bias)?,
-        })
-    }
-    fn scale(self, s: i64) -> Option<Self> {
-        Some(Self {
-            cx: self.cx.checked_mul(s)?,
-            cy: self.cy.checked_mul(s)?,
-            ck: self.ck.checked_mul(s)?,
-            bias: self.bias.checked_mul(s)?,
-        })
-    }
-}
-
-/// Raw parsed `matmul2d_descriptor` (allows `k == 0` as macOS 26 dynamic K).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RawDesc {
     m: u32,
@@ -521,6 +550,9 @@ impl RawDesc {
 enum MmCall {
     Run(RunForm),
     CoopInit,
+    CoopNumElements,
+    CoopIsValidElement,
+    CoopGetCoordinate,
     CoopGetElemPtr,
     CoopLoadDv(AirDataType),
     CoopStoreDv(AirDataType),
@@ -528,6 +560,9 @@ enum MmCall {
     SimdgroupSize,
     MemcpyDesc,
     TensorExtent,
+    TensorDataPtr,
+    TensorDirectRead,
+    PureMath,
 }
 
 fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
@@ -540,6 +575,46 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
             op: AirIntrinsic::Tensor(Tensor::Extent { .. } | Tensor::GlobalExtent { .. }),
             ..
         } => Ok(MmCall::TensorExtent),
+        Callee::Air {
+            op: AirIntrinsic::Tensor(Tensor::GlobalDataPtr { .. }),
+            ..
+        } => Ok(MmCall::TensorDataPtr),
+        Callee::Air {
+            op: AirIntrinsic::Tensor(Tensor::GlobalRead { .. }),
+            ..
+        } => Ok(MmCall::TensorDirectRead),
+        Callee::Air {
+            op:
+                AirIntrinsic::Math(Math {
+                    f:
+                        MathFn::FMax
+                        | MathFn::Max
+                        | MathFn::FMin
+                        | MathFn::Min
+                        | MathFn::Clamp
+                        | MathFn::Saturate
+                        | MathFn::Exp
+                        | MathFn::Tanh
+                        | MathFn::Fma
+                        | MathFn::IMax(Sign::Signed)
+                        | MathFn::IMin(Sign::Signed)
+                        | MathFn::IClamp(_),
+                    ..
+                }),
+            ..
+        } => Ok(MmCall::PureMath),
+        Callee::Llvm {
+            op:
+                LlvmIntrinsic::Float {
+                    op: LlvmFloatOp::MaxNum | LlvmFloatOp::MinNum | LlvmFloatOp::Fma,
+                    ..
+                }
+                | LlvmIntrinsic::Int {
+                    op: LlvmIntOp::SMax | LlvmIntOp::SMin | LlvmIntOp::UMax | LlvmIntOp::UMin,
+                    ..
+                },
+            ..
+        } => Ok(MmCall::PureMath),
         Callee::Llvm {
             op: LlvmIntrinsic::Memcpy { volatile: false, .. },
             ..
@@ -576,23 +651,26 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
                 match mm {
                     MatMul2dFn::Run(rf) => return Ok(MmCall::Run(rf)),
                     MatMul2dFn::TensorInit => return Ok(MmCall::CoopInit),
+                    MatMul2dFn::TensorNumElements => return Ok(MmCall::CoopNumElements),
+                    MatMul2dFn::TensorIsValidElement => return Ok(MmCall::CoopIsValidElement),
+                    MatMul2dFn::TensorGetCoordinate => return Ok(MmCall::CoopGetCoordinate),
                     MatMul2dFn::TensorGetElementPointer => return Ok(MmCall::CoopGetElemPtr),
                     MatMul2dFn::Unmodeled => {
-                        if let Some(rest) = name.strip_prefix(PREFIX) {
-                            if let Ok(rest_s) = std::str::from_utf8(rest) {
-                                if let Some(tok) = rest_s.strip_prefix("cooperative_tensor_load_dv_")
-                                {
-                                    if let Some(dt) = AirDataType::from_token(tok) {
-                                        return Ok(MmCall::CoopLoadDv(dt));
-                                    }
-                                }
-                                if let Some(tok) =
-                                    rest_s.strip_prefix("cooperative_tensor_store_dv_")
-                                {
-                                    if let Some(dt) = AirDataType::from_token(tok) {
-                                        return Ok(MmCall::CoopStoreDv(dt));
-                                    }
-                                }
+                        if let Some(rest) = name
+                            .strip_prefix(PREFIX)
+                            .and_then(|r| std::str::from_utf8(r).ok())
+                        {
+                            if let Some(elem) = rest
+                                .strip_prefix("cooperative_tensor_load_dv_")
+                                .and_then(parse_coop_tensor_elem)
+                            {
+                                return Ok(MmCall::CoopLoadDv(elem));
+                            }
+                            if let Some(elem) = rest
+                                .strip_prefix("cooperative_tensor_store_dv_")
+                                .and_then(parse_coop_tensor_elem)
+                            {
+                                return Ok(MmCall::CoopStoreDv(elem));
                             }
                         }
                         return Err(Refuse::UnsupportedForm(format!(
@@ -614,113 +692,10 @@ fn classify_call(parts: &ModuleParts, call: &Call) -> Result<MmCall, Refuse> {
     }
 }
 
-fn eval_const_int(parts: &ModuleParts, body: &Body, v: Value, depth: u32) -> Option<u64> {
-    if depth == 0 {
-        return None;
-    }
-    match v {
-        Value::Const(c) => match parts.consts.get(c)?.value {
-            Const::Int(x) => Some(x),
-            _ => None,
-        },
-        Value::Arg(_) => None,
-        Value::Inst(id) => {
-            let inst = body.insts.get(id)?;
-            match &inst.kind {
-                InstKind::Call(c) => match c.callee {
-                    Callee::Air {
-                        op: AirIntrinsic::SimdgroupSize(_),
-                        ..
-                    } => Some(32),
-                    _ => None,
-                },
-                InstKind::Cast {
-                    op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
-                    v,
-                } => eval_const_int(parts, body, *v, depth - 1),
-                InstKind::BinOp { op, a, b, .. } => {
-                    let av = eval_const_int(parts, body, *a, depth - 1)?;
-                    let bv = eval_const_int(parts, body, *b, depth - 1)?;
-                    match op {
-                        BinOp::Add => Some(av.wrapping_add(bv)),
-                        BinOp::Sub => Some(av.wrapping_sub(bv)),
-                        BinOp::Mul => Some(av.wrapping_mul(bv)),
-                        BinOp::Shl if bv < 64 => Some(av << bv),
-                        BinOp::LShr if bv < 64 => Some(av >> bv),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        }
-    }
-}
-
-fn eval_affine(
-    parts: &ModuleParts,
-    body: &Body,
-    v: Value,
-    tgid_arg: ArgIdx,
-    loop_k_phi: Option<InstId>,
-    depth: u32,
-) -> Option<Affine> {
-    if depth == 0 {
-        return None;
-    }
-    match v {
-        Value::Const(c) => match parts.consts.get(c)?.value {
-            Const::Int(x) => Some(Affine::konst(x as i32 as i64)),
-            _ => None,
-        },
-        Value::Arg(_) => None,
-        Value::Inst(id) => {
-            if Some(id) == loop_k_phi {
-                return Some(Affine::loop_k());
-            }
-            let inst = body.insts.get(id)?;
-            match &inst.kind {
-                InstKind::ExtractElement { vec, idx } => {
-                    if *vec != Value::Arg(tgid_arg) {
-                        return None;
-                    }
-                    match eval_const_int(parts, body, *idx, depth - 1)? {
-                        0 => Some(Affine::tgid_x()),
-                        1 => Some(Affine::tgid_y()),
-                        _ => None,
-                    }
-                }
-                InstKind::Cast {
-                    op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
-                    v,
-                } => eval_affine(parts, body, *v, tgid_arg, loop_k_phi, depth - 1),
-                InstKind::BinOp { op, a, b, .. } => {
-                    let ea = eval_affine(parts, body, *a, tgid_arg, loop_k_phi, depth - 1)?;
-                    let eb = eval_affine(parts, body, *b, tgid_arg, loop_k_phi, depth - 1)?;
-                    match op {
-                        BinOp::Add => ea.add(eb),
-                        BinOp::Sub => ea.sub(eb),
-                        BinOp::Mul => {
-                            if let Some(s) = eb.as_const() {
-                                ea.scale(s)
-                            } else if let Some(s) = ea.as_const() {
-                                eb.scale(s)
-                            } else {
-                                None
-                            }
-                        }
-                        BinOp::Shl => {
-                            let sh = eb.as_const()?;
-                            if !(0..=30).contains(&sh) {
-                                return None;
-                            }
-                            ea.scale(1i64 << sh)
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        }
+fn parse_coop_tensor_elem(tok: &str) -> Option<AirDataType> {
+    match tok {
+        "bf" => Some(AirDataType::BFloat16),
+        other => AirDataType::from_token(other),
     }
 }
 
@@ -812,6 +787,7 @@ struct TensorView {
 /// Optional F2 K-loop induction metadata.
 #[derive(Clone, Copy, Debug)]
 struct LoopInfo {
+    header: BlockId,
     body: BlockId,
     exit: BlockId,
     k_phi: InstId,
@@ -819,124 +795,258 @@ struct LoopInfo {
     k_bound: KDim,
 }
 
-/// Detect a canonical single K-loop in F2:
-/// `entry -> header(phi k = 0 / k + step, icmp ult/slt k, bound) -> body -> header | exit`.
-fn detect_f2_loop(
+/// Optional F2 post-loop cooperative-tensor epilogue loop metadata.
+#[derive(Clone, Copy, Debug)]
+struct EpilogueLoopInfo {
+    header: BlockId,
+    body: BlockId,
+    work_block: BlockId,
+    latch: BlockId,
+    exit: BlockId,
+    i_phi: InstId,
+}
+
+fn block_term(body: &Body, bid: BlockId) -> Option<&InstKind> {
+    body.blocks
+        .get(bid)
+        .and_then(|b| b.last())
+        .and_then(|id| body.insts.get(id))
+        .map(|i| &i.kind)
+}
+
+fn is_coop_num_elements(parts: &ModuleParts, body: &Body, mut v: Value) -> bool {
+    for _ in 0..4 {
+        let Value::Inst(id) = v else {
+            return false;
+        };
+        let Some(inst) = body.insts.get(id) else {
+            return false;
+        };
+        match &inst.kind {
+            InstKind::Cast {
+                op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
+                v: inner,
+            } => v = *inner,
+            InstKind::Call(call) => {
+                return matches!(classify_call(parts, call), Ok(MmCall::CoopNumElements));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_coop_valid_elem(parts: &ModuleParts, body: &Body, v: Value, i_phi: InstId) -> bool {
+    let Value::Inst(id) = v else {
+        return false;
+    };
+    let Some(inst) = body.insts.get(id) else {
+        return false;
+    };
+    let InstKind::Call(call) = &inst.kind else {
+        return false;
+    };
+    if !matches!(classify_call(parts, call), Ok(MmCall::CoopIsValidElement)) {
+        return false;
+    }
+    call.args
+        .get(9)
+        .is_some_and(|&arg| is_loop_index_expr(body, arg, i_phi))
+}
+
+fn is_loop_index_expr(body: &Body, mut v: Value, i_phi: InstId) -> bool {
+    for _ in 0..4 {
+        let Value::Inst(id) = v else {
+            return false;
+        };
+        if id == i_phi {
+            return true;
+        }
+        let Some(inst) = body.insts.get(id) else {
+            return false;
+        };
+        match inst.kind {
+            InstKind::Cast {
+                op: CastOp::Trunc | CastOp::ZExt | CastOp::SExt,
+                v: inner,
+            } => v = inner,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Detect canonical F2 K-loop and/or cooperative-tensor epilogue loop in `body`.
+fn detect_f2_loops(
     parts: &ModuleParts,
     body: &Body,
     tensor_args: [ArgIdx; 3],
-) -> Result<Option<LoopInfo>, Refuse> {
+) -> Result<(Option<LoopInfo>, Option<EpilogueLoopInfo>), Refuse> {
     if body.blocks.len() == 1 {
-        return Ok(None);
+        return Ok((None, None));
     }
-    if body.blocks.len() != 4 {
-        return Err(Refuse::UnsupportedForm(format!(
-            "unexpected CFG with {} basic blocks (only 1-block F1/F2 or 4-block F2 K-loop supported)",
-            body.blocks.len()
-        )));
-    }
-    // Find the single conditional branch header block.
-    let mut loop_info = None;
+
+    let mut k_loop: Option<LoopInfo> = None;
+    let mut ep_loop: Option<EpilogueLoopInfo> = None;
+    let mut guard_blocks: HashSet<BlockId> = HashSet::new();
+
     for (bid, blk) in body.blocks.iter() {
-        let Some(term_id) = blk.last() else {
-            continue;
-        };
-        let Some(term) = body.insts.get(term_id) else {
-            continue;
-        };
-        if let InstKind::CondBr {
+        let Some(InstKind::CondBr {
             c: cond,
             t: then_dest,
             f: else_dest,
             ..
-        } = &term.kind
-        {
-            // Check `then_dest` branches unconditionally back to `bid`.
-            let then_blk = body
-                .blocks
-                .get(*then_dest)
-                .ok_or_else(|| Refuse::InvalidAir("loop body block out of range".into()))?;
-            let back_ok = then_blk
-                .last()
-                .and_then(|id| body.insts.get(id))
-                .is_some_and(|i| matches!(i.kind, InstKind::Br { dest, .. } if dest == bid));
-            if !back_ok {
+        }) = block_term(body, bid)
+        else {
+            continue;
+        };
+        // Skip conditional branches that belong to an epilogue `if (is_valid_element(i))` guard;
+        // we verify them when analyzing loop headers below.
+        let has_phi = blk.inst_ids().any(|iid| {
+            body.insts
+                .get(iid)
+                .is_some_and(|i| matches!(i.kind, InstKind::Phi { .. }))
+        });
+        if !has_phi {
+            guard_blocks.insert(bid);
+            continue;
+        }
+
+        // Determine loop latch (direct back-edge from `then_dest`, or guarded `then_dest -> if_then -> latch -> bid`).
+        let (work_block, latch) = match block_term(body, *then_dest) {
+            Some(InstKind::Br { dest, .. }) if *dest == bid => (*then_dest, *then_dest),
+            Some(InstKind::CondBr {
+                t: guard_t,
+                f: guard_f,
+                ..
+            }) => {
+                // Expect `guard_t` -> `guard_f` (latch) -> `bid`.
+                let t_to_latch =
+                    matches!(block_term(body, *guard_t), Some(InstKind::Br { dest, .. }) if *dest == *guard_f);
+                let latch_to_hdr =
+                    matches!(block_term(body, *guard_f), Some(InstKind::Br { dest, .. }) if *dest == bid);
+                if !(t_to_latch && latch_to_hdr) {
+                    return Err(Refuse::UnsupportedForm(
+                        "conditional branch inside loop is not a canonical is_valid_element guard"
+                            .into(),
+                    ));
+                }
+                (*guard_t, *guard_f)
+            }
+            _ => {
                 return Err(Refuse::UnsupportedForm(
-                    "conditional branch is not a canonical K-loop".into(),
+                    "conditional branch is not a canonical F2 loop".into(),
                 ));
             }
-            // Locate the sole induction PHI in `bid`.
-            let mut phi_id = None;
-            let mut k_step = None;
-            for iid in blk.inst_ids() {
-                if let Some(inst) = body.insts.get(iid) {
-                    if let InstKind::Phi { incoming, .. } = &inst.kind {
-                        if incoming.len() != 2 || phi_id.is_some() {
-                            return Err(Refuse::UnsupportedForm(
-                                "F2 loop header must have a single 2-way K induction PHI".into(),
-                            ));
-                        }
-                        let mut init_zero = false;
-                        let mut step_val = None;
-                        for &(val, pred) in incoming.iter() {
-                            if pred == *then_dest {
-                                // Expect `k_next = add k_phi, const_step`
-                                if let Value::Inst(nid) = val {
-                                    if let Some(ninst) = body.insts.get(nid) {
-                                        if let InstKind::BinOp {
-                                            op: BinOp::Add,
-                                            a,
-                                            b,
-                                            ..
-                                        } = ninst.kind
-                                        {
-                                            let s = if a == Value::Inst(iid) {
-                                                eval_const_int(parts, body, b, 16)
-                                            } else if b == Value::Inst(iid) {
-                                                eval_const_int(parts, body, a, 16)
-                                            } else {
-                                                None
-                                            };
-                                            step_val = s.and_then(|x| u32::try_from(x).ok());
-                                        }
+        };
+
+        // Locate the sole 2-way induction PHI in `bid`.
+        let mut phi_id = None;
+        let mut step_val = None;
+        for iid in blk.inst_ids() {
+            if let Some(inst) = body.insts.get(iid) {
+                if let InstKind::Phi { incoming, .. } = &inst.kind {
+                    if incoming.len() != 2 || phi_id.is_some() {
+                        return Err(Refuse::UnsupportedForm(
+                            "F2 loop header must have a single 2-way induction PHI".into(),
+                        ));
+                    }
+                    let mut init_zero = false;
+                    let mut sv = None;
+                    for &(val, pred) in incoming.iter() {
+                        if pred == latch {
+                            if let Value::Inst(nid) = val {
+                                if let Some(ninst) = body.insts.get(nid) {
+                                    if let InstKind::BinOp {
+                                        op: BinOp::Add,
+                                        a,
+                                        b,
+                                        ..
+                                    } = ninst.kind
+                                    {
+                                        let s = if a == Value::Inst(iid) {
+                                            eval_const_int(parts, body, b, 16)
+                                        } else if b == Value::Inst(iid) {
+                                            eval_const_int(parts, body, a, 16)
+                                        } else {
+                                            None
+                                        };
+                                        sv = s.and_then(|x| u32::try_from(x).ok());
                                     }
                                 }
-                            } else if eval_const_int(parts, body, val, 16) == Some(0) {
-                                init_zero = true;
                             }
+                        } else if eval_const_int(parts, body, val, 16) == Some(0) {
+                            init_zero = true;
                         }
-                        if !init_zero {
-                            return Err(Refuse::UnsupportedForm(
-                                "F2 loop induction variable must start at 0".into(),
-                            ));
-                        }
-                        phi_id = Some(iid);
-                        k_step = step_val.filter(|&s| s > 0);
+                    }
+                    if !init_zero {
+                        return Err(Refuse::UnsupportedForm(
+                            "F2 loop induction variable must start at 0".into(),
+                        ));
+                    }
+                    phi_id = Some(iid);
+                    step_val = sv.filter(|&s| s > 0);
+                }
+            }
+        }
+        let phi_id =
+            phi_id.ok_or_else(|| Refuse::UnsupportedForm("missing loop induction PHI".into()))?;
+        let step =
+            step_val.ok_or_else(|| Refuse::UnsupportedForm("non-constant loop step".into()))?;
+
+        // Validate loop condition: `icmp ult/slt phi, bound`.
+        let Value::Inst(cid) = *cond else {
+            return Err(Refuse::UnsupportedForm(
+                "loop condition must be an icmp instruction".into(),
+            ));
+        };
+        let Some(cinst) = body.insts.get(cid) else {
+            return Err(Refuse::InvalidAir("loop cond inst missing".into()));
+        };
+        let InstKind::ICmp { pred, a, b } = cinst.kind else {
+            return Err(Refuse::UnsupportedForm(
+                "loop condition is not integer comparison".into(),
+            ));
+        };
+        if !matches!(pred, IntPredicate::Ult | IntPredicate::Slt) || a != Value::Inst(phi_id) {
+            return Err(Refuse::UnsupportedForm(
+                "loop condition must be idx < bound".into(),
+            ));
+        }
+
+        if is_coop_num_elements(parts, body, b) {
+            if step != 1 {
+                return Err(Refuse::UnsupportedForm(
+                    "epilogue loop step must be 1".into(),
+                ));
+            }
+            if work_block != *then_dest {
+                if let Some(InstKind::CondBr { c: gcond, .. }) = block_term(body, *then_dest) {
+                    if !is_coop_valid_elem(parts, body, *gcond, phi_id) {
+                        return Err(Refuse::UnsupportedForm(
+                            "epilogue loop guard must be cooperative_tensor_is_valid_element"
+                                .into(),
+                        ));
                     }
                 }
             }
-            let k_phi = phi_id
-                .ok_or_else(|| Refuse::UnsupportedForm("missing K induction PHI".into()))?;
-            let k_step = k_step
-                .ok_or_else(|| Refuse::UnsupportedForm("non-constant K loop step".into()))?;
-
-            // Validate loop exit condition: `icmp ult/slt k_phi, bound`.
-            let Value::Inst(cid) = *cond else {
+            if ep_loop.is_some() {
                 return Err(Refuse::UnsupportedForm(
-                    "loop condition must be an icmp instruction".into(),
+                    "multiple epilogue loops in matmul2d kernel".into(),
                 ));
-            };
-            let Some(cinst) = body.insts.get(cid) else {
-                return Err(Refuse::InvalidAir("loop cond inst missing".into()));
-            };
-            let InstKind::ICmp { pred, a, b } = cinst.kind else {
+            }
+            ep_loop = Some(EpilogueLoopInfo {
+                header: bid,
+                body: *then_dest,
+                work_block,
+                latch,
+                exit: *else_dest,
+                i_phi: phi_id,
+            });
+        } else {
+            if work_block != *then_dest {
                 return Err(Refuse::UnsupportedForm(
-                    "loop condition is not integer comparison".into(),
-                ));
-            };
-            if !matches!(pred, IntPredicate::Ult | IntPredicate::Slt) || a != Value::Inst(k_phi) {
-                return Err(Refuse::UnsupportedForm(
-                    "loop condition must be k < bound".into(),
+                    "K-loop cannot contain inner conditional branches".into(),
                 ));
             }
             let k_bound = if let Some(c) = eval_const_int(parts, body, b, 16) {
@@ -949,30 +1059,73 @@ fn detect_f2_loop(
                 KDim::Dynamic
             } else {
                 return Err(Refuse::UnsupportedForm(
-                    "F2 loop K bound must be a constant or A/B tensor extent".into(),
+                    "F2 loop bound must be constant, A/B tensor extent, or coop num_elements"
+                        .into(),
                 ));
             };
-
-            if loop_info.is_some() {
+            if k_loop.is_some() {
                 return Err(Refuse::UnsupportedForm(
-                    "multiple loops in matmul2d kernel".into(),
+                    "multiple K-loops in matmul2d kernel".into(),
                 ));
             }
-            loop_info = Some(LoopInfo {
+            k_loop = Some(LoopInfo {
+                header: bid,
                 body: *then_dest,
                 exit: *else_dest,
-                k_phi,
-                k_step,
+                k_phi: phi_id,
+                k_step: step,
                 k_bound,
             });
         }
     }
-    if loop_info.is_none() {
+
+    // Verify no stray guard blocks exist outside the recognized epilogue loop.
+    for gb in guard_blocks {
+        if ep_loop.is_none_or(|e| e.body != gb || e.work_block == e.body) {
+            return Err(Refuse::UnsupportedForm(
+                "unrecognized conditional branch in matmul2d kernel".into(),
+            ));
+        }
+    }
+
+    // Verify exact expected block count and sequential chaining if both loops exist.
+    let mut allowed: HashSet<BlockId> = HashSet::new();
+    allowed.insert(BlockId::new(0));
+    if let Some(kl) = k_loop {
+        allowed.insert(kl.header);
+        allowed.insert(kl.body);
+        allowed.insert(kl.exit);
+    }
+    if let Some(el) = ep_loop {
+        allowed.insert(el.header);
+        allowed.insert(el.body);
+        allowed.insert(el.work_block);
+        allowed.insert(el.latch);
+        allowed.insert(el.exit);
+    }
+    if let (Some(kl), Some(el)) = (k_loop, ep_loop) {
+        // K-loop exit must feed directly into epilogue header.
+        if kl.exit != el.header
+            && !matches!(block_term(body, kl.exit), Some(InstKind::Br { dest, .. }) if *dest == el.header)
+        {
+            return Err(Refuse::UnsupportedForm(
+                "K-loop exit does not feed directly into epilogue loop".into(),
+            ));
+        }
+    }
+    if body.blocks.len() != allowed.len() {
+        return Err(Refuse::UnsupportedForm(format!(
+            "unexpected CFG with {} blocks (expected {})",
+            body.blocks.len(),
+            allowed.len()
+        )));
+    }
+    if k_loop.is_none() && ep_loop.is_none() {
         return Err(Refuse::UnsupportedForm(
-            "multi-block kernel without canonical F2 K-loop".into(),
+            "multi-block kernel without canonical F2 loop".into(),
         ));
     }
-    Ok(loop_info)
+    Ok((k_loop, ep_loop))
 }
 
 fn is_tensor_extent_call(
@@ -1008,10 +1161,16 @@ fn analyze_body(
         ArgIdx::new(meta.tensors[1].param_idx),
         ArgIdx::new(meta.tensors[2].param_idx),
     ];
-    let loop_info = detect_f2_loop(parts, body, tensor_args)?;
+    let bias_arg = meta.bias.as_ref().map(|b| ArgIdx::new(b.param_idx));
+    let (loop_info, ep_loop) = detect_f2_loops(parts, body, tensor_args)?;
     let loop_k_phi = loop_info.map(|l| l.k_phi);
+    if ep_loop.is_none() && meta.bias.is_some() {
+        return Err(Refuse::UnsupportedForm(
+            "4th bias parameter without cooperative-tensor epilogue loop".into(),
+        ));
+    }
 
-    // Track stack allocas: tensor views, descriptor copies, cooperative storage.
+    // Track stack allocas: tensor views, descriptor copies, cooperative storage, epilogue coords.
     let mut aliases: HashMap<InstId, InstId> = HashMap::new();
     let mut views: HashMap<InstId, TensorView> = HashMap::new();
     let mut view_geps: HashMap<InstId, (InstId, Option<usize>)> = HashMap::new();
@@ -1019,18 +1178,32 @@ fn analyze_body(
     let mut coop_storage_alloca: Option<InstId> = None;
     let mut coop_elem_ptr: Option<InstId> = None;
 
-    let mut f1_run: Option<(RunForm, RawDesc, u32, [Value; 3], [DescriptorType; 3])> = None;
-    let mut f2_init = false;
-    let mut f2_loaded = false;
-    let mut f2_stored: Option<(AirDataType, Value, DescriptorType)> = None;
-    let mut f2_run: Option<(
+    // Epilogue loop tracking state (strictly scoped to `ep_loop`).
+    let mut ep_elem_ptrs: HashSet<InstId> = HashSet::new();
+    let mut ep_coord_alloca: Option<InstId> = None;
+    let mut ep_coord_gep0: HashSet<InstId> = HashSet::new();
+    let mut ep_coord_col_load: Option<InstId> = None;
+    let mut ep_bias_ptr: Option<(InstId, Value)> = None; // (gep/data_ptr inst, index value)
+    let mut ep_bias_tensor_coord_alloca: Option<InstId> = None;
+    let mut ep_bias_tensor_coord_val: Option<Value> = None;
+    let mut ep_bias_load: Option<(InstId, Value)> = None; // (load/read inst, bias index value)
+    let mut ep_elem_load: Option<InstId> = None;
+    let mut ep_elem_store: Option<Value> = None;
+
+    type F1Run = (RunForm, RawDesc, u32, [Value; 3], [DescriptorType; 3]);
+    type F2Run = (
         BlockId,
         RunForm,
         RawDesc,
         u32,
         [Value; 2],
         [DescriptorType; 2],
-    )> = None;
+    );
+    let mut f1_run: Option<F1Run> = None;
+    let mut f2_init = false;
+    let mut f2_loaded = false;
+    let mut f2_stored: Option<(AirDataType, Value, DescriptorType)> = None;
+    let mut f2_run: Option<F2Run> = None;
 
     let resolve_ptr = |v: Value, aliases: &HashMap<InstId, InstId>| -> Option<InstId> {
         let Value::Inst(mut id) = v else {
@@ -1044,6 +1217,13 @@ fn analyze_body(
             }
         }
         Some(id)
+    };
+
+    let in_ep_work = |bid: BlockId| ep_loop.is_some_and(|e| bid == e.work_block);
+    let in_ep_region = |bid: BlockId| {
+        ep_loop.is_some_and(|e| {
+            bid == e.header || bid == e.body || bid == e.work_block || bid == e.latch
+        })
     };
 
     for (bid, blk) in body.blocks.iter() {
@@ -1065,6 +1245,15 @@ fn analyze_body(
                     }
                 }
                 InstKind::Gep { base, indices, .. } => {
+                    // Case 1: 1D device bias buffer indexing `gep bias, idx` inside epilogue work block.
+                    if in_ep_work(bid)
+                        && bias_arg.is_some_and(|ba| *base == Value::Arg(ba))
+                        && meta.bias.as_ref().is_some_and(|b| !b.is_tensor)
+                        && indices.len() == 1
+                    {
+                        ep_bias_ptr = Some((iid, indices[0]));
+                        continue;
+                    }
                     let Some(root) = resolve_ptr(*base, &aliases) else {
                         return Err(Refuse::SideEffect(
                             "GEP on non-stack pointer in matmul2d kernel".into(),
@@ -1075,18 +1264,20 @@ fn analyze_body(
                             "GEP on untracked allocation".into(),
                         ));
                     }
-                    // Extract constant GEP path to identify backing pointer vs origin[0]/origin[1].
+                    // Extract constant GEP path to identify backing pointer vs origin[0]/origin[1]
+                    // or epilogue coordinate/bias-index stack alloca element 0.
                     let idxs: Vec<Option<u64>> = indices
                         .iter()
                         .map(|&iv| eval_const_int(parts, body, iv, 8))
                         .collect();
-                    // Apple `metal::tensor` offset wrapper layout (matching 0.1.0 tensor_matrix.rs):
-                    // `[0, 1]` -> backing pointer
-                    // `[0, 0, ..., 0]` -> origin[0], `[0, 0, ..., 1]` -> origin[1]
+                    if idxs.iter().all(|x| *x == Some(0)) && !idxs.is_empty() {
+                        ep_coord_gep0.insert(iid);
+                    }
                     let field = match idxs.as_slice() {
                         [Some(0), Some(1)] => None,
                         [Some(0), Some(0), .., Some(0)] => Some(0),
                         [Some(0), Some(0), .., Some(1)] => Some(1),
+                        [Some(0), Some(0)] | [Some(0)] => Some(0),
                         _ => {
                             return Err(Refuse::NonAffineOrigin(format!(
                                 "unrecognized tensor view GEP path {idxs:?}"
@@ -1112,6 +1303,27 @@ fn analyze_body(
                             "store to non-stack pointer (device/threadgroup side effect)".into(),
                         ));
                     };
+                    // Epilogue store back to cooperative destination element pointer.
+                    if in_ep_work(bid) && ep_elem_ptrs.contains(&ptr_id) {
+                        if ep_elem_store.replace(*val).is_some() {
+                            return Err(Refuse::UnsupportedForm(
+                                "multiple element stores in epilogue loop".into(),
+                            ));
+                        }
+                        continue;
+                    }
+                    // Epilogue 1D bias tensor coordinate stack store (e.g. `coords[0] = bias_idx`).
+                    if in_ep_work(bid)
+                        && meta.bias.as_ref().is_some_and(|b| b.is_tensor)
+                        && (views.contains_key(&ptr_id) || ep_coord_gep0.contains(&ptr_id))
+                    {
+                        let root = view_geps.get(&ptr_id).map_or(ptr_id, |&(r, _)| r);
+                        if Some(root) != ep_coord_alloca && Some(root) != coop_storage_alloca {
+                            ep_bias_tensor_coord_alloca = Some(root);
+                            ep_bias_tensor_coord_val = Some(*val);
+                            continue;
+                        }
+                    }
                     let Some(&(root, field)) = view_geps.get(&ptr_id) else {
                         return Err(Refuse::SideEffect(
                             "store to untracked memory location".into(),
@@ -1143,13 +1355,51 @@ fn analyze_body(
                     }
                 }
                 InstKind::Load {
-                    volatile, atomic, ..
+                    ptr,
+                    volatile,
+                    atomic,
+                    ..
                 } => {
                     if *volatile || atomic.is_some() {
                         return Err(Refuse::SideEffect("volatile or atomic load".into()));
                     }
+                    if in_ep_work(bid) {
+                        if let Some(pid) = resolve_ptr(*ptr, &aliases) {
+                            if ep_elem_ptrs.contains(&pid) {
+                                if ep_elem_load.replace(iid).is_some() {
+                                    return Err(Refuse::UnsupportedForm(
+                                        "multiple cooperative element loads in epilogue loop"
+                                            .into(),
+                                    ));
+                                }
+                                continue;
+                            }
+                            if ep_coord_alloca.is_some_and(|ca| {
+                                pid == ca
+                                    || (ep_coord_gep0.contains(&pid)
+                                        && view_geps.get(&pid).is_some_and(|&(r, _)| r == ca))
+                            }) {
+                                if ep_coord_col_load.replace(iid).is_some() {
+                                    return Err(Refuse::UnsupportedForm(
+                                        "multiple coordinate loads in epilogue loop".into(),
+                                    ));
+                                }
+                                continue;
+                            }
+                            if let Some((bptr, bidx)) = ep_bias_ptr {
+                                if pid == bptr {
+                                    if ep_bias_load.replace((iid, bidx)).is_some() {
+                                        return Err(Refuse::UnsupportedForm(
+                                            "multiple bias loads in epilogue loop".into(),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     return Err(Refuse::SideEffect(
-                        "unexpected raw memory load in pure matmul2d kernel".into(),
+                        "unexpected raw memory load in matmul2d kernel".into(),
                     ));
                 }
                 InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } | InstKind::Fence(_) => {
@@ -1159,6 +1409,127 @@ fn analyze_body(
                     let kind = classify_call(parts, call)?;
                     match kind {
                         MmCall::SimdgroupSize | MmCall::SizeAs | MmCall::TensorExtent => {}
+                        MmCall::CoopNumElements | MmCall::CoopIsValidElement => {
+                            if !in_ep_region(bid) {
+                                return Err(Refuse::UnsupportedForm(
+                                    "cooperative num_elements/is_valid outside epilogue loop"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        MmCall::PureMath => {
+                            if !in_ep_work(bid) {
+                                return Err(Refuse::UnsupportedForm(
+                                    "math intrinsic outside epilogue loop".into(),
+                                ));
+                            }
+                        }
+                        MmCall::CoopGetCoordinate => {
+                            if !in_ep_work(bid) {
+                                return Err(Refuse::UnsupportedForm(
+                                    "get_coordinate outside epilogue loop".into(),
+                                ));
+                            }
+                            let el = ep_loop.unwrap();
+                            let op_idx = call
+                                .args
+                                .first()
+                                .and_then(|&v| eval_const_int(parts, body, v, 16))
+                                .and_then(OperandIndex::from_raw);
+                            let storage = call
+                                .args
+                                .get(8)
+                                .and_then(|&v| resolve_ptr(v, &aliases));
+                            let idx_ok = call
+                                .args
+                                .get(9)
+                                .is_some_and(|&v| is_loop_index_expr(body, v, el.i_phi));
+                            let coords = call
+                                .args
+                                .get(10)
+                                .and_then(|&v| resolve_ptr(v, &aliases))
+                                .map(|id| view_geps.get(&id).map_or(id, |&(r, _)| r));
+                            if op_idx != Some(OperandIndex::Destination)
+                                || storage != coop_storage_alloca
+                                || !idx_ok
+                            {
+                                return Err(Refuse::UnsupportedForm(
+                                    "unsupported cooperative_tensor_get_coordinate in epilogue"
+                                        .into(),
+                                ));
+                            }
+                            ep_coord_alloca = coords;
+                        }
+                        MmCall::TensorDataPtr => {
+                            if !in_ep_work(bid)
+                                || !meta.bias.as_ref().is_some_and(|b| b.is_tensor)
+                            {
+                                return Err(Refuse::UnsupportedForm(
+                                    "global tensor data pointer outside 1D bias epilogue".into(),
+                                ));
+                            }
+                            let Some(ba) = bias_arg else {
+                                return Err(Refuse::UnsupportedForm("missing bias arg".into()));
+                            };
+                            let rank = call
+                                .args
+                                .get(1)
+                                .and_then(|&v| eval_const_int(parts, body, v, 8));
+                            let coords_root = call
+                                .args
+                                .get(2)
+                                .and_then(|&v| resolve_ptr(v, &aliases))
+                                .map(|id| view_geps.get(&id).map_or(id, |&(r, _)| r));
+                            if call.args.first() != Some(&Value::Arg(ba))
+                                || rank != Some(1)
+                                || coords_root != ep_bias_tensor_coord_alloca
+                            {
+                                return Err(Refuse::UnsupportedForm(
+                                    "unsupported 1D bias tensor data pointer access".into(),
+                                ));
+                            }
+                            let bidx = ep_bias_tensor_coord_val.ok_or_else(|| {
+                                Refuse::UnsupportedForm("missing 1D bias tensor index".into())
+                            })?;
+                            ep_bias_ptr = Some((iid, bidx));
+                        }
+                        MmCall::TensorDirectRead => {
+                            if !in_ep_work(bid)
+                                || !meta.bias.as_ref().is_some_and(|b| b.is_tensor)
+                            {
+                                return Err(Refuse::UnsupportedForm(
+                                    "air.read_tensor outside 1D bias epilogue".into(),
+                                ));
+                            }
+                            let Some(ba) = bias_arg else {
+                                return Err(Refuse::UnsupportedForm("missing bias arg".into()));
+                            };
+                            let rank = call
+                                .args
+                                .get(1)
+                                .and_then(|&v| eval_const_int(parts, body, v, 8));
+                            let coords_root = call
+                                .args
+                                .get(2)
+                                .and_then(|&v| resolve_ptr(v, &aliases))
+                                .map(|id| view_geps.get(&id).map_or(id, |&(r, _)| r));
+                            if call.args.first() != Some(&Value::Arg(ba))
+                                || rank != Some(1)
+                                || coords_root != ep_bias_tensor_coord_alloca
+                            {
+                                return Err(Refuse::UnsupportedForm(
+                                    "unsupported 1D bias air.read_tensor access".into(),
+                                ));
+                            }
+                            let bidx = ep_bias_tensor_coord_val.ok_or_else(|| {
+                                Refuse::UnsupportedForm("missing 1D bias tensor index".into())
+                            })?;
+                            if ep_bias_load.replace((iid, bidx)).is_some() {
+                                return Err(Refuse::UnsupportedForm(
+                                    "multiple bias loads in epilogue loop".into(),
+                                ));
+                            }
+                        }
                         MmCall::MemcpyDesc => {
                             let dst = call
                                 .args
@@ -1226,6 +1597,11 @@ fn analyze_body(
                             f2_loaded = true;
                         }
                         MmCall::CoopGetElemPtr => {
+                            let op_idx = call
+                                .args
+                                .first()
+                                .and_then(|&v| eval_const_int(parts, body, v, 16))
+                                .and_then(OperandIndex::from_raw);
                             let storage = call
                                 .args
                                 .get(8)
@@ -1234,20 +1610,34 @@ fn analyze_body(
                                 .args
                                 .get(9)
                                 .and_then(|&v| eval_const_int(parts, body, v, 16));
-                            if storage != coop_storage_alloca
-                                || idx != Some(u64::from(RESERVED_INDEX))
+                            if op_idx == Some(OperandIndex::Destination)
+                                && storage == coop_storage_alloca
+                                && idx == Some(u64::from(RESERVED_INDEX))
                             {
+                                coop_elem_ptr = Some(iid);
+                            } else if in_ep_work(bid)
+                                && op_idx == Some(OperandIndex::Destination)
+                                && storage == coop_storage_alloca
+                                && call.args.get(9).is_some_and(|&v| {
+                                    is_loop_index_expr(body, v, ep_loop.unwrap().i_phi)
+                                })
+                            {
+                                ep_elem_ptrs.insert(iid);
+                            } else {
                                 return Err(Refuse::UnsupportedForm(
                                     "unsupported cooperative_tensor_get_element_pointer".into(),
                                 ));
                             }
-                            coop_elem_ptr = Some(iid);
                         }
                         MmCall::CoopStoreDv(dt) => {
-                            if let Some(li) = loop_info {
-                                if bid != li.exit {
+                            let expected_exit = ep_loop
+                                .map(|e| e.exit)
+                                .or_else(|| loop_info.map(|l| l.exit));
+                            if let Some(exit_bid) = expected_exit {
+                                if bid != exit_bid {
                                     return Err(Refuse::UnsupportedForm(
-                                        "F2 cooperative store must occur in loop exit block".into(),
+                                        "F2 cooperative store must occur in final exit block"
+                                            .into(),
                                     ));
                                 }
                             }
@@ -1365,7 +1755,11 @@ fn analyze_body(
 
                             if !rf.destination.is_cooperative() {
                                 // Form F1: device tensor destination
-                                if loop_info.is_some() || f1_run.is_some() || f2_run.is_some() {
+                                if loop_info.is_some()
+                                    || ep_loop.is_some()
+                                    || f1_run.is_some()
+                                    || f2_run.is_some()
+                                {
                                     return Err(Refuse::UnsupportedForm(
                                         "F1 must have a single top-level matmul2d run".into(),
                                     ));
@@ -1440,6 +1834,7 @@ fn analyze_body(
                 | InstKind::Br { .. }
                 | InstKind::CondBr { .. }
                 | InstKind::Ret(None) => {}
+                InstKind::FNeg { .. } | InstKind::FCmp { .. } if in_ep_work(bid) => {}
                 other => {
                     return Err(Refuse::UnsupportedForm(format!(
                         "unsupported instruction in matmul2d kernel: {other:?}"
@@ -1506,12 +1901,18 @@ fn analyze_body(
                 "mixed F1 and cooperative tensor calls".into(),
             ));
         }
-        let tile = select_tile(desc.m, desc.n, simdgroups)?;
         let ty = build_and_check_type(
             rf.left.elem(),
             rf.right.elem(),
             rf.destination.elem(),
             &meta.tensors,
+        )?;
+        let tile = select_tile_for_matmul(
+            desc.m,
+            desc.n,
+            simdgroups,
+            ty.elem_bytes(),
+            (desc.transpose_left, desc.transpose_right),
         )?;
         let bm = i64::from(desc.m);
         let bn = i64::from(desc.n);
@@ -1538,7 +1939,7 @@ fn analyze_body(
             tgid_y_bm,
         )?;
 
-        let swizzle_group_m = if tile.bm >= 64 { 4 } else { 0 };
+        let swizzle_group_m = if tile.bm >= 64 { 8 } else { 0 };
         return Ok(MatchedKernel {
             form: MatchedForm::F1TensorDest,
             spec: KernelSpec {
@@ -1552,6 +1953,8 @@ fn analyze_body(
                     slots: [meta.tensors[0].slot, meta.tensors[1].slot, meta.tensors[2].slot],
                 },
                 swizzle_group_m,
+                epilogue: Vec::new(),
+                use_split_barrier: false,
             },
         });
     }
@@ -1567,12 +1970,18 @@ fn analyze_body(
                 "F2 missing init or store type mismatch".into(),
             ));
         }
-        let tile = select_tile(desc.m, desc.n, simdgroups)?;
         let ty = build_and_check_type(
             rf.left.elem(),
             rf.right.elem(),
             rf.destination.elem(),
             &meta.tensors,
+        )?;
+        let tile = select_tile_for_matmul(
+            desc.m,
+            desc.n,
+            simdgroups,
+            ty.elem_bytes(),
+            (desc.transpose_left, desc.transpose_right),
         )?;
         let bm = i64::from(desc.m);
         let bn = i64::from(desc.n);
@@ -1620,21 +2029,83 @@ fn analyze_body(
         check_operand(op_vals[1], op_dtypes[1], tensor_args[1], b_o0, b_o1)?;
         check_operand(store_view, store_dtype, tensor_args[2], tgid_x_bn, tgid_y_bm)?;
 
-        let swizzle_group_m = if tile.bm >= 64 { 4 } else { 0 };
+        // Decode optional fused VGPR elementwise epilogue loop.
+        let mut epilogue = Vec::new();
+        if ep_loop.is_some() {
+            let load_id = ep_elem_load.ok_or_else(|| {
+                Refuse::UnsupportedForm("epilogue loop missing cooperative element load".into())
+            })?;
+            let store_val = ep_elem_store.ok_or_else(|| {
+                Refuse::UnsupportedForm("epilogue loop missing cooperative element store".into())
+            })?;
+            let bias_ctx = match (&meta.bias, ep_bias_load) {
+                (Some(bp), Some((bload, bidx))) => {
+                    if !elem_name_matches_out(&bp.elem_name, ty.out) {
+                        return Err(Refuse::UnsupportedType(format!(
+                            "bias element type '{}' does not match output {}",
+                            bp.elem_name, ty.out
+                        )));
+                    }
+                    let coord_col = ep_coord_col_load.ok_or_else(|| {
+                        Refuse::UnsupportedForm(
+                            "1D bias load in epilogue missing get_coordinate column read".into(),
+                        )
+                    })?;
+                    verify_bias_col_index(parts, body, bidx, tgid_arg, bn, coord_col)?;
+                    Some((
+                        bload,
+                        BiasBinding {
+                            slot: bp.slot,
+                            is_tensor: bp.is_tensor,
+                        },
+                    ))
+                }
+                (None, None) => None,
+                (Some(_), None) => {
+                    return Err(Refuse::UnsupportedForm(
+                        "unused 4th bias parameter in epilogue kernel".into(),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(Refuse::UnsupportedForm(
+                        "unexpected bias load without 4th bias parameter".into(),
+                    ));
+                }
+            };
+            epilogue = match_epilogue_expr(parts, body, store_val, load_id, bias_ctx, ty.out)?;
+            if epilogue.is_empty() {
+                return Err(Refuse::UnsupportedForm(
+                    "epilogue loop performs no recognized post-op".into(),
+                ));
+            }
+            if meta.bias.is_some()
+                && !epilogue.iter().any(|op| matches!(op, EpilogueOp::Bias1D(_)))
+            {
+                return Err(Refuse::UnsupportedForm(
+                    "bias load was not consumed as a fused Bias1D add".into(),
+                ));
+            }
+        }
+
+        let swizzle_group_m = if tile.bm >= 64 { 8 } else { 0 };
+        let spec = KernelSpec {
+            ty,
+            tile,
+            k: final_k,
+            transpose: (desc.transpose_left, desc.transpose_right),
+            mode: final_mode,
+            iface: Interface::GarnetTensorV1 {
+                entry: meta.entry_name.clone(),
+                slots: [meta.tensors[0].slot, meta.tensors[1].slot, meta.tensors[2].slot],
+            },
+            swizzle_group_m,
+            epilogue,
+            use_split_barrier: false,
+        };
+        spec.validate_epilogue()?;
         return Ok(MatchedKernel {
             form: MatchedForm::F2CoopLoop,
-            spec: KernelSpec {
-                ty,
-                tile,
-                k: final_k,
-                transpose: (desc.transpose_left, desc.transpose_right),
-                mode: final_mode,
-                iface: Interface::GarnetTensorV1 {
-                    entry: meta.entry_name.clone(),
-                    slots: [meta.tensors[0].slot, meta.tensors[1].slot, meta.tensors[2].slot],
-                },
-                swizzle_group_m,
-            },
+            spec,
         });
     }
 
@@ -1672,883 +2143,4 @@ fn build_and_check_type(
     let ty = MmaType { a, b, acc, out };
     ty.validate()?;
     Ok(ty)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use metal2vulkan_air::intrinsics::{Elem, SimdgroupSize};
-    use metal2vulkan_air::ir::build::{FunctionBuilder, ModuleBuilder};
-    use metal2vulkan_air::ir::{CallAttrs, FastMath, Global, IntFlags, Linkage, TailKind};
-
-    /// Build a synthetic AIR module representing an F1 tensor-destination `matmul2d` kernel.
-    #[allow(clippy::too_many_arguments)]
-    fn build_f1_module(
-        entry: &str,
-        desc_fields: [u64; 7],
-        sg: u32,
-        run_symbol: &str,
-        arg_types: [&str; 3],
-        origin_scale_m: u64,
-        origin_scale_n: u64,
-        extra_side_effect: bool,
-    ) -> ModuleParts {
-        let mut mb = ModuleBuilder::new();
-        let void = mb.void();
-        let i8t = mb.int(8);
-        let i32t = mb.int(32);
-        let i64t = mb.int(64);
-        let v2i32 = mb.vector(i32t, 2);
-        let p_dev = mb.ptr(AddrSpace::Device);
-        let p_th = mb.ptr(AddrSpace::Thread);
-        let p_const = mb.ptr(AddrSpace::Constant);
-
-        // Descriptor struct type & constant global.
-        let desc_ty = mb.struct_ty(&[i32t, i32t, i32t, i8t, i8t, i8t, i32t]);
-        let f_consts = [
-            mb.constant(i32t, Const::Int(desc_fields[0])),
-            mb.constant(i32t, Const::Int(desc_fields[1])),
-            mb.constant(i32t, Const::Int(desc_fields[2])),
-            mb.constant(i8t, Const::Int(desc_fields[3])),
-            mb.constant(i8t, Const::Int(desc_fields[4])),
-            mb.constant(i8t, Const::Int(desc_fields[5])),
-            mb.constant(i32t, Const::Int(desc_fields[6])),
-        ];
-        let desc_init = mb.constant(desc_ty, Const::Aggregate(f_consts.into()));
-        let g_name = mb.sym("desc_const");
-        let desc_global = mb.global(Global {
-            name: g_name,
-            value_ty: desc_ty,
-            space: AddrSpace::Constant,
-            constant: true,
-            init: Some(desc_init),
-            externally_initialized: false,
-            linkage: Linkage::Internal,
-            visibility: Default::default(),
-            unnamed_addr: Default::default(),
-            align: None,
-            section: None,
-        });
-        let desc_addr = mb.global_addr(desc_global);
-
-        // Tensor view wrapper struct: { [2 x i32], ptr addrspace(1) }
-        let arr2 = mb.array(i32t, 2);
-        let view_ty = mb.struct_ty(&[arr2, p_dev]);
-
-        // Declarations: air.get_simdgroup_size.i32 and matmul2d run.
-        let sg_fn_ty = mb.fn_ty(i32t, &[]);
-        let sg_decl = mb.declare("air.get_simdgroup_size.i32", sg_fn_ty);
-
-        let run_fn_ty = mb.fn_ty(void, &[p_const, p_th, i32t, p_th, i32t, p_th, i32t, i32t]);
-        let run_decl = mb.declare(run_symbol, run_fn_ty);
-        let sec_sym = mb.sym("air.externally_defined");
-        mb.func_mut(run_decl).unwrap().section = Some(Section::Other(sec_sym));
-
-        let extra_decl = if extra_side_effect {
-            let et = mb.fn_ty(void, &[]);
-            Some(mb.declare("unknown_side_effect", et))
-        } else {
-            None
-        };
-
-        // Define entry function.
-        let k_fn_ty = mb.fn_ty(void, &[p_dev, p_dev, p_dev, v2i32]);
-        let c0 = mb.const_int(i32t, 0);
-        let c1 = mb.const_int(i32t, 1);
-        let c0_64 = mb.const_int(i64t, 0);
-        let c1_64 = mb.const_int(i64t, 1);
-        let c_sm = mb.const_int(i32t, origin_scale_m);
-        let c_sn = mb.const_int(i32t, origin_scale_n);
-        let c_sg = mb.const_int(i32t, u64::from(sg));
-        let c_off = mb.const_int(i32t, 1); // DescriptorType::Offset
-
-        let mut fb = mb.define(entry, k_fn_ty);
-        let k_id = fb.id();
-        let a_arg = fb.arg(0);
-        let b_arg = fb.arg(1);
-        let c_arg = fb.arg(2);
-        let tgid = fb.arg(3);
-
-        let tgid_x = fb.push(
-            i32t,
-            InstKind::ExtractElement {
-                vec: tgid,
-                idx: c0,
-            },
-        );
-        let tgid_y = fb.push(
-            i32t,
-            InstKind::ExtractElement {
-                vec: tgid,
-                idx: c1,
-            },
-        );
-        let gx = fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Mul,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: tgid_x,
-                b: c_sn,
-            },
-        );
-        let gy = fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Mul,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: tgid_y,
-                b: c_sm,
-            },
-        );
-
-        let tl = desc_fields[3] != 0;
-        let tr = desc_fields[4] != 0;
-        let make_view = |fb: &mut FunctionBuilder<'_>,
-                         backing: Value,
-                         o0: Value,
-                         o1: Value| {
-            let v = fb.push(
-                p_th,
-                InstKind::Alloca {
-                    ty: view_ty,
-                    count: c1,
-                    align: None,
-                },
-            );
-            let p_back = fb.push(
-                p_th,
-                InstKind::Gep {
-                    src_ty: view_ty,
-                    base: v,
-                    indices: [c0_64, c1].into(),
-                    inbounds: true,
-                },
-            );
-            fb.push(
-                void,
-                InstKind::Store {
-                    val: backing,
-                    ptr: p_back,
-                    align: None,
-                    volatile: false,
-                    atomic: None,
-                },
-            );
-            let p_o0 = fb.push(
-                p_th,
-                InstKind::Gep {
-                    src_ty: view_ty,
-                    base: v,
-                    indices: [c0_64, c0, c0_64].into(),
-                    inbounds: true,
-                },
-            );
-            fb.push(
-                void,
-                InstKind::Store {
-                    val: o0,
-                    ptr: p_o0,
-                    align: None,
-                    volatile: false,
-                    atomic: None,
-                },
-            );
-            let p_o1 = fb.push(
-                p_th,
-                InstKind::Gep {
-                    src_ty: view_ty,
-                    base: v,
-                    indices: [c0_64, c0, c1_64].into(),
-                    inbounds: true,
-                },
-            );
-            fb.push(
-                void,
-                InstKind::Store {
-                    val: o1,
-                    ptr: p_o1,
-                    align: None,
-                    volatile: false,
-                    atomic: None,
-                },
-            );
-            v
-        };
-
-        let va = make_view(&mut fb, a_arg, if tl { gy } else { c0 }, if tl { c0 } else { gy });
-        let vb = make_view(&mut fb, b_arg, if tr { c0 } else { gx }, if tr { gx } else { c0 });
-        let vc = make_view(&mut fb, c_arg, gx, gy);
-
-        let sg_sz = fb.push(
-            i32t,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Air {
-                    decl: sg_decl,
-                    op: AirIntrinsic::SimdgroupSize(SimdgroupSize { ty: Elem::I32 }),
-                },
-                args: [].into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        let threads = fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Mul,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: sg_sz,
-                b: c_sg,
-            },
-        );
-        if let Some(ed) = extra_decl {
-            fb.push(
-                void,
-                InstKind::Call(Box::new(Call {
-                    callee: Callee::Direct(ed),
-                    args: [].into(),
-                    fmf: FastMath::NONE,
-                    tail: TailKind::None,
-                    attrs: Some(Box::new(CallAttrs::default())),
-                    range: None,
-                })),
-            );
-        }
-        fb.push(
-            void,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Direct(run_decl),
-                args: [desc_addr, va, c_off, vb, c_off, vc, c_off, threads].into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        fb.push(void, InstKind::Ret(None));
-        fb.finish();
-
-        // Build !air.kernel metadata.
-        let mut input_mds = Vec::new();
-        for (idx, ty_name) in arg_types.iter().enumerate() {
-            let p_idx = mb.constant(i32t, Const::Int(idx as u64));
-            let m_idx = mb.md(Md::Value(p_idx));
-            let m_tensor = mb.md_string("air.tensor");
-            let m_loc = mb.md_string("air.location_index");
-            let slot_c = mb.constant(i32t, Const::Int(idx as u64));
-            let m_slot = mb.md(Md::Value(slot_c));
-            let one_c = mb.constant(i32t, Const::Int(1));
-            let m_one = mb.md(Md::Value(one_c));
-            let m_acc = mb.md_string(if idx == 2 { "air.read_write" } else { "air.read" });
-            let m_as = mb.md_string("air.address_space");
-            let m_tn_k = mb.md_string("air.arg_type_name");
-            let m_tn_v = mb.md_string(&format!("tensor<{ty_name}, dextents<int, 2>>"));
-            let node = mb.md_node(&[
-                Some(m_idx),
-                Some(m_tensor),
-                Some(m_loc),
-                Some(m_slot),
-                Some(m_one),
-                Some(m_acc),
-                Some(m_as),
-                Some(m_one),
-                Some(m_tn_k),
-                Some(m_tn_v),
-            ]);
-            input_mds.push(Some(node));
-        }
-        let p3 = mb.constant(i32t, Const::Int(3));
-        let m_p3 = mb.md(Md::Value(p3));
-        let m_tgid = mb.md_string("air.threadgroup_position_in_grid");
-        input_mds.push(Some(mb.md_node(&[Some(m_p3), Some(m_tgid)])));
-
-        let inputs_list = mb.md_node(&input_mds);
-        let empty_out = mb.md_node(&[]);
-        let fn_ptr = mb.ptr(AddrSpace::Generic);
-        let fn_c = mb.constant(fn_ptr, Const::FuncAddr(k_id));
-        let m_fn = mb.md(Md::Value(fn_c));
-        let k_node = mb.md_node(&[Some(m_fn), Some(empty_out), Some(inputs_list)]);
-        mb.named_md("air.kernel", &[k_node]);
-
-        mb.finish_parts().unwrap()
-    }
-
-    #[test]
-    fn f1_matches_dynamic_and_static_k_and_transposes() {
-        // Dynamic K (encoded as 0 like macOS 26), 128x64 sg=4 FP16->F32
-        let p = build_f1_module(
-            "gemm_f16",
-            [128, 64, 0, 0, 0, 0, 0],
-            4,
-            "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
-            ["half", "half", "float"],
-            128,
-            64,
-            false,
-        );
-        let m = match_module(&p, Some("gemm_f16")).expect("F1 f16 dynamic K");
-        assert_eq!(m.form, MatchedForm::F1TensorDest);
-        assert_eq!(m.spec.ty, MmaType::F16_F32);
-        assert_eq!(m.spec.tile.bm, 128);
-        assert_eq!(m.spec.tile.bn, 64);
-        assert_eq!(m.spec.tile.simdgroups, 4);
-        assert_eq!(m.spec.k, KDim::Dynamic);
-        assert_eq!(m.spec.swizzle_group_m, 4);
-
-        // Static K, NT transpose, uchar -> int (u8_i32)
-        let p_u8 = build_f1_module(
-            "gemm_u8_nt",
-            [64, 64, 256, 0, 1, 0, 1],
-            4,
-            "__tensorops_impl_matmul2d_op_run_dv_ui8_dv_ui8_dv_i32",
-            ["uchar", "uchar", "int"],
-            64,
-            64,
-            false,
-        );
-        let m_u8 = match_module(&p_u8, None).expect("F1 u8->i32 static K NT");
-        assert_eq!(m_u8.spec.ty, MmaType::U8_I32);
-        assert_eq!(m_u8.spec.k, KDim::Static(256));
-        assert_eq!(m_u8.spec.transpose, (false, true));
-        assert_eq!(m_u8.spec.mode, Mode::MultiplyAccumulate);
-        crate::emit(&m_u8.spec).expect("emitted matched F1 kernel");
-    }
-
-    #[test]
-    fn f2_matches_cooperative_tensor_k_loop() {
-        let mut mb = ModuleBuilder::new();
-        let void = mb.void();
-        let i8t = mb.int(8);
-        let i16t = mb.int(16);
-        let i32t = mb.int(32);
-        let i64t = mb.int(64);
-        let i1t = mb.int(1);
-        let v2i32 = mb.vector(i32t, 2);
-        let p_dev = mb.ptr(AddrSpace::Device);
-        let p_th = mb.ptr(AddrSpace::Thread);
-        let p_const = mb.ptr(AddrSpace::Constant);
-
-        let desc_ty = mb.struct_ty(&[i32t, i32t, i32t, i8t, i8t, i8t, i32t]);
-        // 64x64x32 multiply_accumulate
-        let f_consts = [
-            mb.constant(i32t, Const::Int(64)),
-            mb.constant(i32t, Const::Int(64)),
-            mb.constant(i32t, Const::Int(32)),
-            mb.constant(i8t, Const::Int(0)),
-            mb.constant(i8t, Const::Int(0)),
-            mb.constant(i8t, Const::Int(0)),
-            mb.constant(i32t, Const::Int(1)),
-        ];
-        let desc_init = mb.constant(desc_ty, Const::Aggregate(f_consts.into()));
-        let gn = mb.sym("d64");
-        let dg = mb.global(Global {
-            name: gn,
-            value_ty: desc_ty,
-            space: AddrSpace::Constant,
-            constant: true,
-            init: Some(desc_init),
-            externally_initialized: false,
-            linkage: Linkage::Internal,
-            visibility: Default::default(),
-            unnamed_addr: Default::default(),
-            align: None,
-            section: None,
-        });
-        let desc_addr = mb.global_addr(dg);
-
-        let arr2 = mb.array(i32t, 2);
-        let view_ty = mb.struct_ty(&[arr2, p_dev]);
-
-        let sec = mb.sym("air.externally_defined");
-        let sg_ty = mb.fn_ty(i32t, &[]);
-        let sg_decl = mb.declare("air.get_simdgroup_size.i32", sg_ty);
-        let ext_ty = mb.fn_ty(i32t, &[p_dev, i16t, i16t]);
-        let ext_decl = mb.declare("air.get_extent_global_tensor.i32", ext_ty);
-
-        let init_ty = mb.fn_ty(
-            void,
-            &[
-                i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i32t, i32t, i32t, i32t,
-            ],
-        );
-        let init_decl = mb.declare("__tensorops_impl_matmul2d_op_cooperative_tensor_init", init_ty);
-        mb.func_mut(init_decl).unwrap().section = Some(Section::Other(sec));
-
-        let gep_ty = mb.fn_ty(
-            p_th,
-            &[
-                i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, i16t, i32t, i32t, i32t,
-            ],
-        );
-        let gep_decl = mb.declare(
-            "__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer",
-            gep_ty,
-        );
-        mb.func_mut(gep_decl).unwrap().section = Some(Section::Other(sec));
-
-        let run_ty = mb.fn_ty(void, &[p_const, p_th, i32t, p_th, i32t, p_th, i32t]);
-        let run_decl = mb.declare(
-            "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_dv_b16_f32",
-            run_ty,
-        );
-        mb.func_mut(run_decl).unwrap().section = Some(Section::Other(sec));
-
-        let st_ty = mb.fn_ty(
-            void,
-            &[
-                i32t, i32t, i32t, i32t, i8t, i8t, i8t, i32t, p_th, p_th, i32t, i32t, i32t, i32t,
-                i32t,
-            ],
-        );
-        let st_decl = mb.declare(
-            "__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_f32",
-            st_ty,
-        );
-        mb.func_mut(st_decl).unwrap().section = Some(Section::Other(sec));
-
-        let k_fn_ty = mb.fn_ty(void, &[p_dev, p_dev, p_dev, v2i32]);
-        let c0 = mb.const_int(i32t, 0);
-        let c1 = mb.const_int(i32t, 1);
-        let c2 = mb.const_int(i32t, 2);
-        let c4 = mb.const_int(i32t, 4);
-        let c32 = mb.const_int(i32t, 32);
-        let c64 = mb.const_int(i32t, 64);
-        let c0_8 = mb.const_int(i8t, 0);
-        let c0_16 = mb.const_int(i16t, 0);
-        let c2_16 = mb.const_int(i16t, 2);
-        let c_res = mb.const_int(i16t, u64::from(RESERVED_INDEX));
-        let c0_64 = mb.const_int(i64t, 0);
-        let c1_64 = mb.const_int(i64t, 1);
-        let c_b16 = mb.const_int(i32t, u64::from(AirDataType::BFloat16.bits()));
-        let c_f32 = mb.const_int(i32t, u64::from(AirDataType::Float32.bits()));
-
-        let mut fb = mb.define("f2_bf16", k_fn_ty);
-        let k_id = fb.id();
-        let b_entry = BlockId::new(0);
-        let b_hdr = fb.block();
-        let b_body = fb.block();
-        let b_exit = fb.block();
-
-        let a_arg = fb.arg(0);
-        let b_arg = fb.arg(1);
-        let c_arg = fb.arg(2);
-        let tgid = fb.arg(3);
-
-        let tx = fb.push(i32t, InstKind::ExtractElement { vec: tgid, idx: c0 });
-        let ty = fb.push(i32t, InstKind::ExtractElement { vec: tgid, idx: c1 });
-        let gx = fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Mul,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: tx,
-                b: c64,
-            },
-        );
-        let gy = fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Mul,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: ty,
-                b: c64,
-            },
-        );
-        let sg_sz = fb.push(
-            i32t,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Air {
-                    decl: sg_decl,
-                    op: AirIntrinsic::SimdgroupSize(SimdgroupSize { ty: Elem::I32 }),
-                },
-                args: [].into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        let threads = fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Mul,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: sg_sz,
-                b: c4,
-            },
-        );
-        let k_ext = fb.push(
-            i32t,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::UnknownIntrinsic(ext_decl),
-                args: [a_arg, c2_16, c0_16].into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        let coop_buf = fb.push(
-            p_th,
-            InstKind::Alloca {
-                ty: i8t,
-                count: c64,
-                align: None,
-            },
-        );
-        fb.push(
-            void,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Direct(init_decl),
-                args: [
-                    c2, c64, c64, c32, c0_8, c0_8, c0_8, c1, coop_buf, c_b16, c_b16, c_f32, threads,
-                ]
-                .into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        let coop_ptr = fb.push(
-            p_th,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Direct(gep_decl),
-                args: [
-                    c2, c64, c64, c32, c0_8, c0_8, c0_8, c1, coop_buf, c_res, c_b16, c_b16, c_f32,
-                ]
-                .into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        fb.push(
-            void,
-            InstKind::Br {
-                dest: b_hdr,
-                hints: None,
-            },
-        );
-
-        // Header
-        fb.switch_to(b_hdr);
-        // Reserve PHI placeholder after building body or use provisional ID via known next index.
-        // Push k_next in body first so we can wire PHI cleanly.
-        fb.switch_to(b_body);
-        // Create k_phi in header first? FunctionBuilder appends per-block; compute k_phi ID by
-        // pushing PHI in header referencing k_next once we know it—actually FunctionBuilder does
-        // not allow patching, so let's test the clean loop with known provisional id:
-        // Actually in FunctionBuilder, provisional IDs are sequential `tmp.len()`!
-        // Let's switch back to header and compute exact provisional IDs:
-        fb.switch_to(b_hdr);
-        let k_phi_prov = InstId::new(11); // Wait: let's avoid brittle index math!
-        // Push a placeholder-free loop by switching to body only AFTER we know k_next's id?
-        // No: k_next depends on k_phi, k_phi depends on k_next. We can push k_next first? No,
-        // k_next needs k_phi's Value. Let's inspect `fb.push` return value!
-        // Wait: `k_phi` is the very next push, so `k_phi`'s Value is `Value::Inst(k_phi_id)`,
-        // and we can compute `k_next_id` deterministically as `k_phi_id + 3` (phi, icmp, condbr, then k_next is the first inst of b_body)!
-        let _ = k_phi_prov;
-        let phi_id_est = match fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Add,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: c0,
-                b: c0,
-            },
-        ) {
-            Value::Inst(id) => id.raw(),
-            _ => unreachable!(),
-        };
-        let k_phi_id = InstId::new(phi_id_est + 1);
-        let k_next_id = InstId::new(phi_id_est + 4);
-        let k_phi = fb.push(
-            i32t,
-            InstKind::Phi {
-                incoming: [(c0, b_entry), (Value::Inst(k_next_id), b_body)].into(),
-                fmf: FastMath::NONE,
-            },
-        );
-        assert_eq!(k_phi, Value::Inst(k_phi_id));
-        let cond = fb.push(
-            i1t,
-            InstKind::ICmp {
-                pred: IntPredicate::Ult,
-                a: k_phi,
-                b: k_ext,
-            },
-        );
-        fb.push(
-            void,
-            InstKind::CondBr {
-                c: cond,
-                t: b_body,
-                f: b_exit,
-                hints: None,
-            },
-        );
-
-        // Body
-        fb.switch_to(b_body);
-        let k_next = fb.push(
-            i32t,
-            InstKind::BinOp {
-                op: BinOp::Add,
-                flags: IntFlags::default(),
-                fmf: FastMath::NONE,
-                a: k_phi,
-                b: c32,
-            },
-        );
-        assert_eq!(k_next, Value::Inst(k_next_id));
-
-        let push_view = |fb: &mut FunctionBuilder<'_>,
-                         backing: Value,
-                         o0: Value,
-                         o1: Value| {
-            let v = fb.push(
-                p_th,
-                InstKind::Alloca {
-                    ty: view_ty,
-                    count: c1,
-                    align: None,
-                },
-            );
-            let pb = fb.push(
-                p_th,
-                InstKind::Gep {
-                    src_ty: view_ty,
-                    base: v,
-                    indices: [c0_64, c1].into(),
-                    inbounds: true,
-                },
-            );
-            fb.push(
-                void,
-                InstKind::Store {
-                    val: backing,
-                    ptr: pb,
-                    align: None,
-                    volatile: false,
-                    atomic: None,
-                },
-            );
-            let p0 = fb.push(
-                p_th,
-                InstKind::Gep {
-                    src_ty: view_ty,
-                    base: v,
-                    indices: [c0_64, c0, c0_64].into(),
-                    inbounds: true,
-                },
-            );
-            fb.push(
-                void,
-                InstKind::Store {
-                    val: o0,
-                    ptr: p0,
-                    align: None,
-                    volatile: false,
-                    atomic: None,
-                },
-            );
-            let p1 = fb.push(
-                p_th,
-                InstKind::Gep {
-                    src_ty: view_ty,
-                    base: v,
-                    indices: [c0_64, c0, c1_64].into(),
-                    inbounds: true,
-                },
-            );
-            fb.push(
-                void,
-                InstKind::Store {
-                    val: o1,
-                    ptr: p1,
-                    align: None,
-                    volatile: false,
-                    atomic: None,
-                },
-            );
-            v
-        };
-        let va = push_view(&mut fb, a_arg, k_phi, gy);
-        let vb = push_view(&mut fb, b_arg, gx, k_phi);
-        fb.push(
-            void,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Direct(run_decl),
-                args: [desc_addr, va, c1, vb, c1, coop_ptr, threads].into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        fb.push(
-            void,
-            InstKind::Br {
-                dest: b_hdr,
-                hints: None,
-            },
-        );
-
-        // Exit
-        fb.switch_to(b_exit);
-        let vc = push_view(&mut fb, c_arg, gx, gy);
-        fb.push(
-            void,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Direct(st_decl),
-                args: [
-                    c2, c64, c64, c32, c0_8, c0_8, c0_8, c1, coop_buf, vc, c1, c2, c_b16, c_b16,
-                    threads,
-                ]
-                .into(),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
-        );
-        fb.push(void, InstKind::Ret(None));
-        fb.finish();
-
-        // Metadata
-        let mut input_mds = Vec::new();
-        for (idx, ty_name) in ["bfloat", "bfloat", "float"].iter().enumerate() {
-            let p_idx = mb.constant(i32t, Const::Int(idx as u64));
-            let m_idx = mb.md(Md::Value(p_idx));
-            let m_tensor = mb.md_string("air.tensor");
-            let m_loc = mb.md_string("air.location_index");
-            let slot_c = mb.constant(i32t, Const::Int(idx as u64));
-            let m_slot = mb.md(Md::Value(slot_c));
-            let one_c = mb.constant(i32t, Const::Int(1));
-            let m_one = mb.md(Md::Value(one_c));
-            let m_acc = mb.md_string(if idx == 2 { "air.read_write" } else { "air.read" });
-            let m_as = mb.md_string("air.address_space");
-            let m_tn_k = mb.md_string("air.arg_type_name");
-            let m_tn_v = mb.md_string(&format!("tensor<{ty_name}, dextents<int, 2>>"));
-            input_mds.push(Some(mb.md_node(&[
-                Some(m_idx),
-                Some(m_tensor),
-                Some(m_loc),
-                Some(m_slot),
-                Some(m_one),
-                Some(m_acc),
-                Some(m_as),
-                Some(m_one),
-                Some(m_tn_k),
-                Some(m_tn_v),
-            ])));
-        }
-        let p3 = mb.constant(i32t, Const::Int(3));
-        let m_p3 = mb.md(Md::Value(p3));
-        let m_tgid = mb.md_string("air.threadgroup_position_in_grid");
-        input_mds.push(Some(mb.md_node(&[Some(m_p3), Some(m_tgid)])));
-
-        let inputs_list = mb.md_node(&input_mds);
-        let empty_out = mb.md_node(&[]);
-        let fn_ptr = mb.ptr(AddrSpace::Generic);
-        let fn_c = mb.constant(fn_ptr, Const::FuncAddr(k_id));
-        let m_fn = mb.md(Md::Value(fn_c));
-        let k_node = mb.md_node(&[Some(m_fn), Some(empty_out), Some(inputs_list)]);
-        mb.named_md("air.kernel", &[k_node]);
-
-        let parts = mb.finish_parts().unwrap();
-        let matched = match_module(&parts, Some("f2_bf16")).expect("F2 bf16 K-loop");
-        assert_eq!(matched.form, MatchedForm::F2CoopLoop);
-        assert_eq!(matched.spec.ty, MmaType::BF16_F32);
-        assert_eq!(matched.spec.k, KDim::Dynamic);
-        assert_eq!(matched.spec.mode, Mode::Multiply);
-        assert_eq!(matched.spec.tile.bm, 64);
-        assert_eq!(matched.spec.tile.bn, 64);
-        assert_eq!(matched.spec.tile.simdgroups, 4);
-        crate::emit(&matched.spec).expect("emit matched F2 kernel");
-    }
-
-    #[test]
-    fn air_match_fails_closed_on_negative_cases() {
-        // 1. Tile not in table (24x24)
-        let bad_tile = build_f1_module(
-            "bad_tile",
-            [24, 24, 0, 0, 0, 0, 0],
-            1,
-            "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
-            ["half", "half", "float"],
-            24,
-            24,
-            false,
-        );
-        assert!(matches!(
-            match_module(&bad_tile, None),
-            Err(Refuse::UnsupportedTile { .. })
-        ));
-
-        // 2. Unsupported element type (float x float -> float)
-        let bad_ty = build_f1_module(
-            "bad_ty",
-            [16, 16, 0, 0, 0, 0, 0],
-            1,
-            "__tensorops_impl_matmul2d_op_run_dv_f32_dv_f32_dv_f32",
-            ["float", "float", "float"],
-            16,
-            16,
-            false,
-        );
-        assert!(matches!(
-            match_module(&bad_ty, None),
-            Err(Refuse::UnsupportedType(_))
-        ));
-
-        // 3. Non-affine / mismatched slice origin scale (32 instead of 16)
-        let bad_origin = build_f1_module(
-            "bad_origin",
-            [16, 16, 0, 0, 0, 0, 0],
-            1,
-            "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
-            ["half", "half", "float"],
-            32,
-            16,
-            false,
-        );
-        assert!(matches!(
-            match_module(&bad_origin, None),
-            Err(Refuse::NonAffineOrigin(_))
-        ));
-
-        // 4. Extra side effect call
-        let side_fx = build_f1_module(
-            "side_fx",
-            [16, 16, 0, 0, 0, 0, 0],
-            1,
-            "__tensorops_impl_matmul2d_op_run_dv_f16_dv_f16_dv_f32",
-            ["half", "half", "float"],
-            16,
-            16,
-            true,
-        );
-        assert!(matches!(
-            match_module(&side_fx, None),
-            Err(Refuse::SideEffect(_))
-        ));
-
-        // 5. Malformed binary container bytes
-        assert!(matches!(
-            match_air_bytes(b"NOT_A_METALLIB", None),
-            Err(Refuse::InvalidAir(_))
-        ));
-    }
 }

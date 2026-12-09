@@ -7,7 +7,7 @@ use crate::plan::{DirectStagePlan, TransposeStagePlan};
 use crate::spirv::{
     Op, SpvBuilder, COOP_LAYOUT_COL_MAJOR, COOP_LAYOUT_ROW_MAJOR, MEM_ACCESS_ALIGNED,
 };
-use crate::tile::{LDS_ROW_UVEC2, WMMA_DIM};
+use crate::tile::WMMA_DIM;
 
 /// Register-resident prefetched global data awaiting LDS store into the next double-buffer stage.
 enum PrefetchRegs {
@@ -22,6 +22,90 @@ enum PrefetchRegs {
         plan: TransposeStagePlan,
         blocks: Vec<Vec<u32>>,
     },
+}
+
+impl PrefetchRegs {
+    fn alloc_ids(&self, spv: &mut SpvBuilder) -> Self {
+        match self {
+            PrefetchRegs::Direct { outer, vals } => PrefetchRegs::Direct {
+                outer: *outer,
+                vals: (0..vals.len()).map(|_| spv.id()).collect(),
+            },
+            PrefetchRegs::Transposed { plan, blocks } => PrefetchRegs::Transposed {
+                plan: *plan,
+                blocks: blocks
+                    .iter()
+                    .map(|blk| (0..blk.len()).map(|_| spv.id()).collect())
+                    .collect(),
+            },
+        }
+    }
+
+    fn emit_phis(
+        spv: &mut SpvBuilder,
+        init: &Self,
+        pred_init: u32,
+        next: &Self,
+        pred_next: u32,
+    ) -> Self {
+        let uvec4t = spv.uvec4_ty;
+        let uvec2t = spv.uvec2_ty;
+        match (init, next) {
+            (
+                PrefetchRegs::Direct { outer, vals: v0 },
+                PrefetchRegs::Direct { vals: v1, .. },
+            ) => PrefetchRegs::Direct {
+                outer: *outer,
+                vals: v0
+                    .iter()
+                    .zip(v1.iter())
+                    .map(|(&a, &b)| spv.result(Op::Phi, uvec4t, &[a, pred_init, b, pred_next]))
+                    .collect(),
+            },
+            (
+                PrefetchRegs::Transposed { plan, blocks: b0 },
+                PrefetchRegs::Transposed { blocks: b1, .. },
+            ) => PrefetchRegs::Transposed {
+                plan: *plan,
+                blocks: b0
+                    .iter()
+                    .zip(b1.iter())
+                    .map(|(r0, r1)| {
+                        r0.iter()
+                            .zip(r1.iter())
+                            .map(|(&a, &b)| {
+                                spv.result(Op::Phi, uvec2t, &[a, pred_init, b, pred_next])
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            },
+            _ => unreachable!("mismatched PrefetchRegs variants"),
+        }
+    }
+
+    fn copy_into(&self, spv: &mut SpvBuilder, dst: &Self) {
+        let uvec4t = spv.uvec4_ty;
+        let uvec2t = spv.uvec2_ty;
+        match (self, dst) {
+            (PrefetchRegs::Direct { vals: src, .. }, PrefetchRegs::Direct { vals: out, .. }) => {
+                for (&s, &d) in src.iter().zip(out.iter()) {
+                    spv.result_with_id(Op::CopyObject, uvec4t, d, &[s]);
+                }
+            }
+            (
+                PrefetchRegs::Transposed { blocks: src, .. },
+                PrefetchRegs::Transposed { blocks: out, .. },
+            ) => {
+                for (r_src, r_out) in src.iter().zip(out.iter()) {
+                    for (&s, &d) in r_src.iter().zip(r_out.iter()) {
+                        spv.result_with_id(Op::CopyObject, uvec2t, d, &[s]);
+                    }
+                }
+            }
+            _ => unreachable!("mismatched PrefetchRegs variants"),
+        }
+    }
 }
 
 /// Emit SPIR-V 4x4 16-bit register transpose (`4 x uvec2` -> `4 x uvec2`).
@@ -150,10 +234,10 @@ fn prefetch_tile_global(
     let eb_64 = ctx.spv.const_u64(u64::from(eb));
 
     if k_contiguous {
-        let dp = DirectStagePlan::new(outer_dim, threads);
+        let dp = DirectStagePlan::new_with_bk(outer_dim, threads, ctx.spec.tile.bk_payload_bytes);
         let c_threads = ctx.spv.const_u32(threads);
-        let c2 = ctx.spv.const_u32(2);
-        let c3 = ctx.spv.const_u32(3);
+        let c_chunk_shift = ctx.spv.const_u32(dp.chunks_per_row.trailing_zeros());
+        let c_chunk_mask = ctx.spv.const_u32(dp.chunks_per_row - 1);
         let c16_64 = ctx.spv.const_u64(16);
         let kt_64 = ctx.spv.result(Op::UConvert, u64t, &[kt]);
         let kt_bytes = ctx.spv.result(Op::IMul, u64t, &[kt_64, eb_64]);
@@ -168,8 +252,8 @@ fn prefetch_tile_global(
                 let step = ctx.spv.result(Op::IMul, u32t, &[c_it, c_threads]);
                 ctx.spv.result(Op::IAdd, u32t, &[ctx.tid, step])
             };
-            let o_loc = ctx.spv.result(Op::ShiftRightLogical, u32t, &[chunk, c2]);
-            let kc = ctx.spv.result(Op::BitwiseAnd, u32t, &[chunk, c3]);
+            let o_loc = ctx.spv.result(Op::ShiftRightLogical, u32t, &[chunk, c_chunk_shift]);
+            let kc = ctx.spv.result(Op::BitwiseAnd, u32t, &[chunk, c_chunk_mask]);
             let og = ctx.spv.result(Op::IAdd, u32t, &[outer0, o_loc]);
             let og64 = ctx.spv.result(Op::UConvert, u64t, &[og]);
             let kc64 = ctx.spv.result(Op::UConvert, u64t, &[kc]);
@@ -188,7 +272,12 @@ fn prefetch_tile_global(
             vals,
         }
     } else {
-        let tp = TransposeStagePlan::new(outer_dim, eb, threads);
+        let tp = TransposeStagePlan::new_with_bk(
+            outer_dim,
+            eb,
+            threads,
+            ctx.spec.tile.bk_payload_bytes,
+        );
         let need_guard = tp.active_waves < ctx.spec.tile.simdgroups;
         let zero_u2 = ctx.spv.decl_result(Op::ConstantNull, uvec2t, &[]);
 
@@ -308,17 +397,19 @@ fn store_prefetch_to_lds(
     regs: &PrefetchRegs,
 ) {
     let threads = ctx.spec.tile.threads();
+    let row_u2 = ctx.spec.tile.lds_row_uvec2();
+    let chunks_per_row = ctx.spec.tile.bk_payload_bytes / 16;
     let u32t = ctx.spv.u32_ty;
     let boolt = ctx.spv.bool_ty;
     let uvec2t = ctx.spv.uvec2_ty;
-    let c_stride = ctx.spv.const_u32(LDS_ROW_UVEC2);
+    let c_stride = ctx.spv.const_u32(row_u2);
     let c1 = ctx.spv.const_u32(1);
-    let c2 = ctx.spv.const_u32(2);
-    let c3 = ctx.spv.const_u32(3);
+    let c_chunk_shift = ctx.spv.const_u32(chunks_per_row.trailing_zeros());
+    let c_chunk_mask = ctx.spv.const_u32(chunks_per_row - 1);
 
     match regs {
         PrefetchRegs::Direct { outer, vals } => {
-            let c_stage_u2 = ctx.spv.const_u32(*outer * LDS_ROW_UVEC2);
+            let c_stage_u2 = ctx.spv.const_u32(*outer * row_u2);
             let stage_base = ctx.spv.result(Op::IMul, u32t, &[stage, c_stage_u2]);
             for (it, &v4) in vals.iter().enumerate() {
                 let chunk = if it == 0 {
@@ -327,8 +418,8 @@ fn store_prefetch_to_lds(
                     let c_off = ctx.spv.const_u32(it as u32 * threads);
                     ctx.spv.result(Op::IAdd, u32t, &[ctx.tid, c_off])
                 };
-                let o_loc = ctx.spv.result(Op::ShiftRightLogical, u32t, &[chunk, c2]);
-                let kc = ctx.spv.result(Op::BitwiseAnd, u32t, &[chunk, c3]);
+                let o_loc = ctx.spv.result(Op::ShiftRightLogical, u32t, &[chunk, c_chunk_shift]);
+                let kc = ctx.spv.result(Op::BitwiseAnd, u32t, &[chunk, c_chunk_mask]);
                 let row_off = ctx.spv.result(Op::IMul, u32t, &[o_loc, c_stride]);
                 let col_u2 = ctx.spv.result(Op::ShiftLeftLogical, u32t, &[kc, c1]);
                 let r_plus_c = ctx.spv.result(Op::IAdd, u32t, &[row_off, col_u2]);
@@ -366,7 +457,7 @@ fn store_prefetch_to_lds(
                 merge_after = Some(mg_blk);
             }
 
-            let c_stage_u2 = ctx.spv.const_u32(plan.outer * LDS_ROW_UVEC2);
+            let c_stage_u2 = ctx.spv.const_u32(plan.outer * row_u2);
             let stage_base = ctx.spv.result(Op::IMul, u32t, &[stage, c_stage_u2]);
             let c_ob = ctx.spv.const_u32(plan.outer_blocks);
             let c_bo = ctx.spv.const_u32(plan.blk_outer);
@@ -390,7 +481,7 @@ fn store_prefetch_to_lds(
                     let idx = if c == 0 {
                         base_k
                     } else {
-                        let c_off = ctx.spv.const_u32(c as u32 * LDS_ROW_UVEC2);
+                        let c_off = ctx.spv.const_u32(c as u32 * row_u2);
                         ctx.spv.result(Op::IAdd, u32t, &[base_k, c_off])
                     };
                     let ptr = ctx
@@ -491,8 +582,8 @@ fn stage_tile_safe_wg(
     }
 }
 
-/// Emit `BK/16` WMMA K-steps reading `lds_a[stage]` (RowMajor, stride 9 uvec2) and
-/// `lds_b[stage]` (ColumnMajor, stride 9 uvec2) -> `ds_load_b64` only.
+/// Emit `BK/16` WMMA K-steps reading `lds_a[stage]` (RowMajor) and
+/// `lds_b[stage]` (ColumnMajor) -> `ds_load_b64` only.
 fn emit_compute_lds_ab(
     ctx: &mut EmitCtx,
     stage: u32,
@@ -503,14 +594,16 @@ fn emit_compute_lds_ab(
     let bk_steps = ctx.spec.tile.bk_steps(eb);
     let wm_sub = ctx.spec.tile.wm_sub();
     let wn_sub = ctx.spec.tile.wn_sub();
+    let row_u2 = ctx.spec.tile.lds_row_uvec2();
+    let lds_a = ctx.lds_a.expect("Tier B requires lds_a");
     let lds_b = ctx.lds_b.expect("Tier B requires lds_b");
 
     let u32t = ctx.spv.u32_ty;
-    let c_stride = ctx.spv.const_u32(LDS_ROW_UVEC2);
+    let c_stride = ctx.spv.const_u32(row_u2);
     let c_row_major = ctx.spv.const_u32(COOP_LAYOUT_ROW_MAJOR);
     let c_col_major = ctx.spv.const_u32(COOP_LAYOUT_COL_MAJOR);
-    let c_a_stage = ctx.spv.const_u32(ctx.spec.tile.bm * LDS_ROW_UVEC2);
-    let c_b_stage = ctx.spv.const_u32(ctx.spec.tile.bn * LDS_ROW_UVEC2);
+    let c_a_stage = ctx.spv.const_u32(ctx.spec.tile.bm * row_u2);
+    let c_b_stage = ctx.spv.const_u32(ctx.spec.tile.bn * row_u2);
 
     let a_stage_base = ctx.spv.result(Op::IMul, u32t, &[stage, c_a_stage]);
     let b_stage_base = ctx.spv.result(Op::IMul, u32t, &[stage, c_b_stage]);
@@ -526,7 +619,7 @@ fn emit_compute_lds_ab(
         let k_u2 = ctx.spv.const_u32(kk * k_step_u2);
         let mut a_frags = Vec::with_capacity(wm_sub as usize);
         for mi in 0..wm_sub {
-            let off = ctx.spv.const_u32(mi * WMMA_DIM * LDS_ROW_UVEC2);
+            let off = ctx.spv.const_u32(mi * WMMA_DIM * row_u2);
             let row_base = if mi == 0 {
                 a_wave_base
             } else {
@@ -539,7 +632,7 @@ fn emit_compute_lds_ab(
             };
             let ptr = ctx
                 .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, idx]);
+                .result(Op::AccessChain, ctx.p_uvec2_wg, &[lds_a, idx]);
             let frag = ctx.spv.result(
                 Op::CooperativeMatrixLoadKHR,
                 ctx.mat_a,
@@ -550,7 +643,7 @@ fn emit_compute_lds_ab(
 
         let mut b_frags = Vec::with_capacity(wn_sub as usize);
         for ni in 0..wn_sub {
-            let off = ctx.spv.const_u32(ni * WMMA_DIM * LDS_ROW_UVEC2);
+            let off = ctx.spv.const_u32(ni * WMMA_DIM * row_u2);
             let row_base = if ni == 0 {
                 b_wave_base
             } else {
@@ -607,8 +700,103 @@ fn emit_compute_lds_ab(
     cur
 }
 
+/// Emit `wn_sub` direct global `CoopLoad`s for B at K offset `kt + kk * 16`.
+fn load_global_b_frags(
+    ctx: &mut EmitCtx,
+    kt: u32,
+    kk: u32,
+    b_wave_n0: u32,
+    b_layout: u32,
+) -> Vec<u32> {
+    let wn_sub = ctx.spec.tile.wn_sub();
+    let u32t = ctx.spv.u32_ty;
+    let bk_cur = if kk == 0 {
+        kt
+    } else {
+        let c_kk = ctx.spv.const_u32(kk * 16);
+        ctx.spv.result(Op::IAdd, u32t, &[kt, c_kk])
+    };
+    let mut b_frags = Vec::with_capacity(wn_sub as usize);
+    for ni in 0..wn_sub {
+        let bn = if ni == 0 {
+            b_wave_n0
+        } else {
+            let c_ni = ctx.spv.const_u32(ni * 16);
+            ctx.spv.result(Op::IAdd, u32t, &[b_wave_n0, c_ni])
+        };
+        let (row, col) = if ctx.spec.transpose.1 {
+            (bn, bk_cur)
+        } else {
+            (bk_cur, bn)
+        };
+        let addr = ctx.byte_addr(
+            ctx.args.b_addr,
+            row,
+            ctx.args.b_s1_bytes,
+            col,
+            ctx.args.b_s0_bytes,
+        );
+        let ptr = ctx.spv.result(Op::ConvertUToPtr, ctx.p_b_g, &[addr]);
+        let frag = ctx.spv.result(
+            Op::CooperativeMatrixLoadKHR,
+            ctx.mat_b,
+            &[ptr, b_layout, ctx.args.ldb_elems, MEM_ACCESS_ALIGNED, 16],
+        );
+        b_frags.push(frag);
+    }
+    b_frags
+}
+
+/// Emit `wm_sub` direct global `CoopLoad`s for A at K offset `kt + kk * 16`.
+fn load_global_a_frags(
+    ctx: &mut EmitCtx,
+    kt: u32,
+    kk: u32,
+    a_wave_m0: u32,
+    a_layout: u32,
+) -> Vec<u32> {
+    let wm_sub = ctx.spec.tile.wm_sub();
+    let u32t = ctx.spv.u32_ty;
+    let ak_cur = if kk == 0 {
+        kt
+    } else {
+        let c_kk = ctx.spv.const_u32(kk * 16);
+        ctx.spv.result(Op::IAdd, u32t, &[kt, c_kk])
+    };
+    let mut a_frags = Vec::with_capacity(wm_sub as usize);
+    for mi in 0..wm_sub {
+        let am = if mi == 0 {
+            a_wave_m0
+        } else {
+            let c_mi = ctx.spv.const_u32(mi * 16);
+            ctx.spv.result(Op::IAdd, u32t, &[a_wave_m0, c_mi])
+        };
+        let (row, col) = if ctx.spec.transpose.0 {
+            (ak_cur, am)
+        } else {
+            (am, ak_cur)
+        };
+        let addr = ctx.byte_addr(
+            ctx.args.a_addr,
+            row,
+            ctx.args.a_s1_bytes,
+            col,
+            ctx.args.a_s0_bytes,
+        );
+        let ptr = ctx.spv.result(Op::ConvertUToPtr, ctx.p_a_g, &[addr]);
+        let frag = ctx.spv.result(
+            Op::CooperativeMatrixLoadKHR,
+            ctx.mat_a,
+            &[ptr, a_layout, ctx.args.lda_elems, MEM_ACCESS_ALIGNED, 16],
+        );
+        a_frags.push(frag);
+    }
+    a_frags
+}
+
 /// Emit `BK/16` WMMA K-steps for Tier B-direct: A from `lds_a[stage]` (`ds_load_b64`),
-/// B straight from global BDA via `CoopLoad` (`global_load_tr_b128` / `_b64`).
+/// B straight from global BDA via `CoopLoad` (`global_load_tr_b128` / `_b64`), with `b_frags`
+/// double-buffered across `kk` steps so `kk + 1` global B loads overlap `kk` WMMAs.
 fn emit_compute_lds_a_global_b(
     ctx: &mut EmitCtx,
     stage: u32,
@@ -620,9 +808,11 @@ fn emit_compute_lds_a_global_b(
     let bk_steps = ctx.spec.tile.bk_steps(eb);
     let wm_sub = ctx.spec.tile.wm_sub();
     let wn_sub = ctx.spec.tile.wn_sub();
+    let row_u2 = ctx.spec.tile.lds_row_uvec2();
+    let lds_a = ctx.lds_a.expect("Tier B-direct requires lds_a");
 
     let u32t = ctx.spv.u32_ty;
-    let c_stride = ctx.spv.const_u32(LDS_ROW_UVEC2);
+    let c_stride = ctx.spv.const_u32(row_u2);
     let c_row_major = ctx.spv.const_u32(COOP_LAYOUT_ROW_MAJOR);
     let c_col_major = ctx.spv.const_u32(COOP_LAYOUT_COL_MAJOR);
     let b_layout = if ctx.spec.transpose.1 {
@@ -630,7 +820,7 @@ fn emit_compute_lds_a_global_b(
     } else {
         c_row_major
     };
-    let c_a_stage = ctx.spv.const_u32(ctx.spec.tile.bm * LDS_ROW_UVEC2);
+    let c_a_stage = ctx.spv.const_u32(ctx.spec.tile.bm * row_u2);
     let a_stage_base = ctx.spv.result(Op::IMul, u32t, &[stage, c_a_stage]);
     let a_wave_row = ctx.spv.result(Op::IMul, u32t, &[ctx.wave_m_off, c_stride]);
     let a_wave_base = ctx.spv.result(Op::IAdd, u32t, &[a_stage_base, a_wave_row]);
@@ -639,18 +829,14 @@ fn emit_compute_lds_a_global_b(
     let mut cur = accs.to_vec();
     let k_step_u2 = (WMMA_DIM * eb) / 8;
 
+    // Preload kk=0 global B fragments; subsequent kk+1 loads issue before kk WMMAs.
+    let mut b_frags_cur = load_global_b_frags(ctx, kt, 0, b_wave_n0, b_layout);
+
     for kk in 0..bk_steps {
         let k_u2 = ctx.spv.const_u32(kk * k_step_u2);
-        let c_kk = ctx.spv.const_u32(kk * 16);
-        let bk_cur = if kk == 0 {
-            kt
-        } else {
-            ctx.spv.result(Op::IAdd, u32t, &[kt, c_kk])
-        };
-
         let mut a_frags = Vec::with_capacity(wm_sub as usize);
         for mi in 0..wm_sub {
-            let off = ctx.spv.const_u32(mi * WMMA_DIM * LDS_ROW_UVEC2);
+            let off = ctx.spv.const_u32(mi * WMMA_DIM * row_u2);
             let row_base = if mi == 0 {
                 a_wave_base
             } else {
@@ -663,7 +849,7 @@ fn emit_compute_lds_a_global_b(
             };
             let ptr = ctx
                 .spv
-                .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, idx]);
+                .result(Op::AccessChain, ctx.p_uvec2_wg, &[lds_a, idx]);
             let frag = ctx.spv.result(
                 Op::CooperativeMatrixLoadKHR,
                 ctx.mat_a,
@@ -672,34 +858,12 @@ fn emit_compute_lds_a_global_b(
             a_frags.push(frag);
         }
 
-        let mut b_frags = Vec::with_capacity(wn_sub as usize);
-        for ni in 0..wn_sub {
-            let c_ni = ctx.spv.const_u32(ni * 16);
-            let bn = if ni == 0 {
-                b_wave_n0
-            } else {
-                ctx.spv.result(Op::IAdd, u32t, &[b_wave_n0, c_ni])
-            };
-            let (row, col) = if ctx.spec.transpose.1 {
-                (bn, bk_cur)
-            } else {
-                (bk_cur, bn)
-            };
-            let addr = ctx.byte_addr(
-                ctx.args.b_addr,
-                row,
-                ctx.args.b_s1_bytes,
-                col,
-                ctx.args.b_s0_bytes,
-            );
-            let ptr = ctx.spv.result(Op::ConvertUToPtr, ctx.p_b_g, &[addr]);
-            let frag = ctx.spv.result(
-                Op::CooperativeMatrixLoadKHR,
-                ctx.mat_b,
-                &[ptr, b_layout, ctx.args.ldb_elems, MEM_ACCESS_ALIGNED, 16],
-            );
-            b_frags.push(frag);
-        }
+        // Overlap next K-step's global_load_tr with the current K-step's WMMA batch.
+        let b_frags_next = if kk + 1 < bk_steps {
+            Some(load_global_b_frags(ctx, kt, kk + 1, b_wave_n0, b_layout))
+        } else {
+            None
+        };
 
         let last_kk = kk + 1 == bk_steps;
         for mi in 0..wm_sub {
@@ -713,24 +877,144 @@ fn emit_compute_lds_a_global_b(
                                 Op::CooperativeMatrixMulAddKHR,
                                 ctx.mat_c,
                                 id,
-                                &[a_frags[mi as usize], b_frags[ni as usize], cur[idx], flags],
+                                &[
+                                    a_frags[mi as usize],
+                                    b_frags_cur[ni as usize],
+                                    cur[idx],
+                                    flags,
+                                ],
                             ),
                             None => ctx.spv.result_with_id(
                                 Op::CooperativeMatrixMulAddKHR,
                                 ctx.mat_c,
                                 id,
-                                &[a_frags[mi as usize], b_frags[ni as usize], cur[idx]],
+                                &[a_frags[mi as usize], b_frags_cur[ni as usize], cur[idx]],
                             ),
                         }
                         id
                     } else {
-                        ctx.emit_mul_add(a_frags[mi as usize], b_frags[ni as usize], cur[idx])
+                        ctx.emit_mul_add(a_frags[mi as usize], b_frags_cur[ni as usize], cur[idx])
                     }
                 } else {
-                    ctx.emit_mul_add(a_frags[mi as usize], b_frags[ni as usize], cur[idx])
+                    ctx.emit_mul_add(a_frags[mi as usize], b_frags_cur[ni as usize], cur[idx])
                 };
                 cur[idx] = next_val;
             }
+        }
+        if let Some(next_b) = b_frags_next {
+            b_frags_cur = next_b;
+        }
+    }
+    cur
+}
+
+/// Emit `BK/16` WMMA K-steps for Tier A-direct: A straight from global BDA via `CoopLoad`
+/// (`global_load_tr_b128` / `_b64` on TN/TT), B from `lds_b[stage]` (`ds_load_b64`), with
+/// `a_frags` double-buffered across `kk` steps.
+fn emit_compute_global_a_lds_b(
+    ctx: &mut EmitCtx,
+    stage: u32,
+    kt: u32,
+    accs: &[u32],
+    out_ids: Option<&[u32]>,
+) -> Vec<u32> {
+    let eb = ctx.spec.ty.elem_bytes();
+    let bk_steps = ctx.spec.tile.bk_steps(eb);
+    let wm_sub = ctx.spec.tile.wm_sub();
+    let wn_sub = ctx.spec.tile.wn_sub();
+    let row_u2 = ctx.spec.tile.lds_row_uvec2();
+    let lds_b = ctx.lds_b.expect("Tier A-direct requires lds_b");
+
+    let u32t = ctx.spv.u32_ty;
+    let c_stride = ctx.spv.const_u32(row_u2);
+    let c_row_major = ctx.spv.const_u32(COOP_LAYOUT_ROW_MAJOR);
+    let c_col_major = ctx.spv.const_u32(COOP_LAYOUT_COL_MAJOR);
+    let a_layout = if ctx.spec.transpose.0 {
+        c_col_major
+    } else {
+        c_row_major
+    };
+    let c_b_stage = ctx.spv.const_u32(ctx.spec.tile.bn * row_u2);
+    let b_stage_base = ctx.spv.result(Op::IMul, u32t, &[stage, c_b_stage]);
+    let b_wave_row = ctx.spv.result(Op::IMul, u32t, &[ctx.wave_n_off, c_stride]);
+    let b_wave_base = ctx.spv.result(Op::IAdd, u32t, &[b_stage_base, b_wave_row]);
+    let a_wave_m0 = ctx.spv.result(Op::IAdd, u32t, &[ctx.m0, ctx.wave_m_off]);
+
+    let mut cur = accs.to_vec();
+    let k_step_u2 = (WMMA_DIM * eb) / 8;
+
+    let mut a_frags_cur = load_global_a_frags(ctx, kt, 0, a_wave_m0, a_layout);
+
+    for kk in 0..bk_steps {
+        let k_u2 = ctx.spv.const_u32(kk * k_step_u2);
+        let mut b_frags = Vec::with_capacity(wn_sub as usize);
+        for ni in 0..wn_sub {
+            let off = ctx.spv.const_u32(ni * WMMA_DIM * row_u2);
+            let row_base = if ni == 0 {
+                b_wave_base
+            } else {
+                ctx.spv.result(Op::IAdd, u32t, &[b_wave_base, off])
+            };
+            let idx = if kk == 0 {
+                row_base
+            } else {
+                ctx.spv.result(Op::IAdd, u32t, &[row_base, k_u2])
+            };
+            let ptr = ctx
+                .spv
+                .result(Op::AccessChain, ctx.p_uvec2_wg, &[lds_b, idx]);
+            let frag = ctx.spv.result(
+                Op::CooperativeMatrixLoadKHR,
+                ctx.mat_b,
+                &[ptr, c_col_major, c_stride],
+            );
+            b_frags.push(frag);
+        }
+
+        let a_frags_next = if kk + 1 < bk_steps {
+            Some(load_global_a_frags(ctx, kt, kk + 1, a_wave_m0, a_layout))
+        } else {
+            None
+        };
+
+        let last_kk = kk + 1 == bk_steps;
+        for mi in 0..wm_sub {
+            for ni in 0..wn_sub {
+                let idx = (mi * wn_sub + ni) as usize;
+                let next_val = if last_kk {
+                    if let Some(ids) = out_ids {
+                        let id = ids[idx];
+                        match ctx.spec.ty.mul_add_flags() {
+                            Some(flags) => ctx.spv.result_with_id(
+                                Op::CooperativeMatrixMulAddKHR,
+                                ctx.mat_c,
+                                id,
+                                &[
+                                    a_frags_cur[mi as usize],
+                                    b_frags[ni as usize],
+                                    cur[idx],
+                                    flags,
+                                ],
+                            ),
+                            None => ctx.spv.result_with_id(
+                                Op::CooperativeMatrixMulAddKHR,
+                                ctx.mat_c,
+                                id,
+                                &[a_frags_cur[mi as usize], b_frags[ni as usize], cur[idx]],
+                            ),
+                        }
+                        id
+                    } else {
+                        ctx.emit_mul_add(a_frags_cur[mi as usize], b_frags[ni as usize], cur[idx])
+                    }
+                } else {
+                    ctx.emit_mul_add(a_frags_cur[mi as usize], b_frags[ni as usize], cur[idx])
+                };
+                cur[idx] = next_val;
+            }
+        }
+        if let Some(next_a) = a_frags_next {
+            a_frags_cur = next_a;
         }
     }
     cur
@@ -744,6 +1028,8 @@ pub(crate) fn emit_tier_b(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
     let boolt = ctx.spv.bool_ty;
     let eb = ctx.spec.ty.elem_bytes();
     let bk = ctx.spec.tile.bk(eb);
+    let row_u2 = ctx.spec.tile.lds_row_uvec2();
+    let lds_a = ctx.lds_a.expect("Tier B requires lds_a");
     let lds_b = ctx.lds_b.expect("Tier B requires lds_b");
 
     let c0 = ctx.spv.const_u32(0);
@@ -788,81 +1074,223 @@ pub(crate) fn emit_tier_b(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
         c0,
         ctx.spec.transpose.1,
     );
-    store_prefetch_to_lds(ctx, ctx.lds_a, c0, &pro_a);
+    store_prefetch_to_lds(ctx, lds_a, c0, &pro_a);
     store_prefetch_to_lds(ctx, lds_b, c0, &pro_b);
-    ctx.spv.wg_barrier();
 
-    // Hot loop: iter in 0 .. (n_full - 1). Zero branches inside; strictly 1 barrier per BK.
-    let n_pipe = ctx.spv.result(Op::ISub, u32t, &[n_full, c1]);
-    let pre_hdr = ctx.cur_block;
-    let loop_hdr = ctx.spv.id();
-    let loop_body = ctx.spv.id();
-    let loop_cont = ctx.spv.id();
-    let loop_end = ctx.spv.id();
-    ctx.spv.branch(loop_hdr);
+    let (full_done_accs, pred_full_done) = if ctx.spec.use_split_barrier {
+        // Split-barrier double-buffered K-loop:
+        //   compute(stage_cur) -> store(stage_next, reg_prev) -> arrive() -> reg_next = prefetch(i+2) -> wait()
+        // so prior-iter global prefetch overlaps BOTH wait() and the entire WMMA body.
+        let c2 = ctx.spv.const_u32(2);
+        let has_two = ctx.spv.result(Op::ULessThan, boolt, &[c1, n_full]);
+        let pipe_blk = ctx.spv.id();
+        let single_blk = ctx.spv.id();
+        let full_merge = ctx.spv.id();
+        ctx.spv.selection_merge(full_merge);
+        ctx.spv.branch_cond(has_two, pipe_blk, single_blk);
 
-    ctx.set_block(loop_hdr);
-    let iter_next = ctx.spv.id();
-    let stage_next = ctx.spv.id();
-    let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
-    let stage_cur = ctx
-        .spv
-        .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
-    let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
-    let acc_phis: Vec<u32> = (0..acc_n)
-        .map(|i| {
-            ctx.spv.result(
-                Op::Phi,
-                ctx.mat_c,
-                &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
-            )
-        })
-        .collect();
-    let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe]);
-    ctx.spv.loop_merge(loop_end, loop_cont);
-    ctx.spv.branch_cond(more, loop_body, loop_end);
+        // n_full == 1: single barrier + compute block 0.
+        ctx.set_block(single_blk);
+        ctx.spv.wg_barrier();
+        let single_accs = emit_compute_lds_ab(ctx, c0, init_accs, None);
+        let pred_single = ctx.cur_block;
+        ctx.spv.branch(full_merge);
 
-    ctx.set_block(loop_body);
-    let next_iter_val = ctx.spv.result(Op::IAdd, u32t, &[iter, c1]);
-    let kt_next = ctx.spv.result(Op::IMul, u32t, &[next_iter_val, c_bk]);
-    // 1) Prefetch iter+1 from global into VGPRs while lds[cur] is ready.
-    let reg_a = prefetch_tile_global(
-        ctx,
-        ctx.args.a_addr,
-        ctx.args.a_s1_bytes,
-        ctx.spec.tile.bm,
-        ctx.m0,
-        kt_next,
-        !ctx.spec.transpose.0,
-    );
-    let reg_b = prefetch_tile_global(
-        ctx,
-        ctx.args.b_addr,
-        ctx.args.b_s1_bytes,
-        ctx.spec.tile.bn,
-        ctx.n0,
-        kt_next,
-        ctx.spec.transpose.1,
-    );
-    // 2) Compute WMMA on lds[cur] overlapping global load latency.
-    let _ = emit_compute_lds_ab(ctx, stage_cur, &acc_phis, Some(&acc_next));
-    // 3) Store prefetched regs into lds[nxt], then single barrier.
-    ctx.spv
-        .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
-    store_prefetch_to_lds(ctx, ctx.lds_a, stage_next, &reg_a);
-    store_prefetch_to_lds(ctx, lds_b, stage_next, &reg_b);
-    ctx.spv.wg_barrier();
-    ctx.spv.branch(loop_cont);
+        // n_full >= 2: split prologue barrier with block 1 prefetch, then 0..(n_full - 2) loop.
+        ctx.set_block(pipe_blk);
+        ctx.spv.wg_barrier_arrive();
+        let reg_a0 = prefetch_tile_global(
+            ctx,
+            ctx.args.a_addr,
+            ctx.args.a_s1_bytes,
+            ctx.spec.tile.bm,
+            ctx.m0,
+            c_bk,
+            !ctx.spec.transpose.0,
+        );
+        let reg_b0 = prefetch_tile_global(
+            ctx,
+            ctx.args.b_addr,
+            ctx.args.b_s1_bytes,
+            ctx.spec.tile.bn,
+            ctx.n0,
+            c_bk,
+            ctx.spec.transpose.1,
+        );
+        ctx.spv.wg_barrier_wait();
 
-    ctx.set_block(loop_cont);
-    ctx.spv
-        .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
-    ctx.spv.branch(loop_hdr);
+        let n_pipe2 = ctx.spv.result(Op::ISub, u32t, &[n_full, c2]);
+        let pre_hdr = ctx.cur_block;
+        let loop_hdr = ctx.spv.id();
+        let loop_body = ctx.spv.id();
+        let loop_cont = ctx.spv.id();
+        let loop_end = ctx.spv.id();
+        ctx.spv.branch(loop_hdr);
 
-    // Final full block (already resident in lds[stage_cur]).
-    ctx.set_block(loop_end);
-    let full_done_accs = emit_compute_lds_ab(ctx, stage_cur, &acc_phis, None);
-    let pred_full_done = ctx.cur_block;
+        ctx.set_block(loop_hdr);
+        let iter_next = ctx.spv.id();
+        let stage_next = ctx.spv.id();
+        let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
+        let stage_cur = ctx
+            .spv
+            .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
+        let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
+        let acc_phis: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
+                )
+            })
+            .collect();
+        let reg_a_next = reg_a0.alloc_ids(&mut ctx.spv);
+        let reg_b_next = reg_b0.alloc_ids(&mut ctx.spv);
+        let reg_a_phi =
+            PrefetchRegs::emit_phis(&mut ctx.spv, &reg_a0, pre_hdr, &reg_a_next, loop_cont);
+        let reg_b_phi =
+            PrefetchRegs::emit_phis(&mut ctx.spv, &reg_b0, pre_hdr, &reg_b_next, loop_cont);
+        let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe2]);
+        ctx.spv.loop_merge(loop_end, loop_cont);
+        ctx.spv.branch_cond(more, loop_body, loop_end);
+
+        ctx.set_block(loop_body);
+        // 1) Compute WMMA on lds[stage_cur] (block iter) while iter+1 global prefetch finishes.
+        let _ = emit_compute_lds_ab(ctx, stage_cur, &acc_phis, Some(&acc_next));
+        // 2) Drain prefetched block iter+1 into lds[stage_next] (all waves exited prior reads before Wait).
+        ctx.spv
+            .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_a, stage_next, &reg_a_phi);
+        store_prefetch_to_lds(ctx, lds_b, stage_next, &reg_b_phi);
+        // 3) Signal arrival, issue iter+2 global loads across barrier sync, then wait.
+        ctx.spv.wg_barrier_arrive();
+        let iter_p2 = ctx.spv.result(Op::IAdd, u32t, &[iter, c2]);
+        let kt_p2 = ctx.spv.result(Op::IMul, u32t, &[iter_p2, c_bk]);
+        let reg_a_fetched = prefetch_tile_global(
+            ctx,
+            ctx.args.a_addr,
+            ctx.args.a_s1_bytes,
+            ctx.spec.tile.bm,
+            ctx.m0,
+            kt_p2,
+            !ctx.spec.transpose.0,
+        );
+        let reg_b_fetched = prefetch_tile_global(
+            ctx,
+            ctx.args.b_addr,
+            ctx.args.b_s1_bytes,
+            ctx.spec.tile.bn,
+            ctx.n0,
+            kt_p2,
+            ctx.spec.transpose.1,
+        );
+        ctx.spv.wg_barrier_wait();
+        ctx.spv.branch(loop_cont);
+
+        ctx.set_block(loop_cont);
+        ctx.spv
+            .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
+        reg_a_fetched.copy_into(&mut ctx.spv, &reg_a_next);
+        reg_b_fetched.copy_into(&mut ctx.spv, &reg_b_next);
+        ctx.spv.branch(loop_hdr);
+
+        // Epilogue: compute n_full - 2 while final prefetch finishes, drain into stage^1, barrier, compute n_full - 1.
+        ctx.set_block(loop_end);
+        let penult_accs = emit_compute_lds_ab(ctx, stage_cur, &acc_phis, None);
+        let stage_ep = ctx.spv.result(Op::BitwiseXor, u32t, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_a, stage_ep, &reg_a_phi);
+        store_prefetch_to_lds(ctx, lds_b, stage_ep, &reg_b_phi);
+        ctx.spv.wg_barrier();
+        let pipe_accs = emit_compute_lds_ab(ctx, stage_ep, &penult_accs, None);
+        let pred_pipe = ctx.cur_block;
+        ctx.spv.branch(full_merge);
+
+        ctx.set_block(full_merge);
+        let merged: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[pipe_accs[i], pred_pipe, single_accs[i], pred_single],
+                )
+            })
+            .collect();
+        (merged, ctx.cur_block)
+    } else {
+        ctx.spv.wg_barrier();
+
+        // Hot loop: iter in 0 .. (n_full - 1). Zero branches inside; strictly 1 barrier per BK.
+        let n_pipe = ctx.spv.result(Op::ISub, u32t, &[n_full, c1]);
+        let pre_hdr = ctx.cur_block;
+        let loop_hdr = ctx.spv.id();
+        let loop_body = ctx.spv.id();
+        let loop_cont = ctx.spv.id();
+        let loop_end = ctx.spv.id();
+        ctx.spv.branch(loop_hdr);
+
+        ctx.set_block(loop_hdr);
+        let iter_next = ctx.spv.id();
+        let stage_next = ctx.spv.id();
+        let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
+        let stage_cur = ctx
+            .spv
+            .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
+        let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
+        let acc_phis: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
+                )
+            })
+            .collect();
+        let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe]);
+        ctx.spv.loop_merge(loop_end, loop_cont);
+        ctx.spv.branch_cond(more, loop_body, loop_end);
+
+        ctx.set_block(loop_body);
+        let next_iter_val = ctx.spv.result(Op::IAdd, u32t, &[iter, c1]);
+        let kt_next = ctx.spv.result(Op::IMul, u32t, &[next_iter_val, c_bk]);
+        // 1) Prefetch iter+1 from global into VGPRs while lds[cur] is ready.
+        let reg_a = prefetch_tile_global(
+            ctx,
+            ctx.args.a_addr,
+            ctx.args.a_s1_bytes,
+            ctx.spec.tile.bm,
+            ctx.m0,
+            kt_next,
+            !ctx.spec.transpose.0,
+        );
+        let reg_b = prefetch_tile_global(
+            ctx,
+            ctx.args.b_addr,
+            ctx.args.b_s1_bytes,
+            ctx.spec.tile.bn,
+            ctx.n0,
+            kt_next,
+            ctx.spec.transpose.1,
+        );
+        // 2) Compute WMMA on lds[cur] overlapping global load latency.
+        let _ = emit_compute_lds_ab(ctx, stage_cur, &acc_phis, Some(&acc_next));
+        // 3) Store prefetched regs into lds[nxt], then single barrier.
+        ctx.spv
+            .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_a, stage_next, &reg_a);
+        store_prefetch_to_lds(ctx, lds_b, stage_next, &reg_b);
+        ctx.spv.wg_barrier();
+        ctx.spv.branch(loop_cont);
+
+        ctx.set_block(loop_cont);
+        ctx.spv
+            .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
+        ctx.spv.branch(loop_hdr);
+
+        // Final full block (already resident in lds[stage_cur]).
+        ctx.set_block(loop_end);
+        let full_done_accs = emit_compute_lds_ab(ctx, stage_cur, &acc_phis, None);
+        (full_done_accs, ctx.cur_block)
+    };
     ctx.spv.branch(after_full);
 
     ctx.set_block(after_full);
@@ -888,9 +1316,9 @@ pub(crate) fn emit_tier_b(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
     ctx.spv.wg_barrier(); // finish any reads of lds[stage_cur] before overwriting stage 0
     stage_tile_safe_wg(
         ctx,
-        ctx.lds_a,
+        lds_a,
         c0,
-        LDS_ROW_UVEC2,
+        row_u2,
         ctx.spec.tile.bm,
         bk,
         ctx.args.a_addr,
@@ -907,7 +1335,7 @@ pub(crate) fn emit_tier_b(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
         ctx,
         lds_b,
         c0,
-        LDS_ROW_UVEC2,
+        row_u2,
         ctx.spec.tile.bn,
         bk,
         ctx.args.b_addr,
@@ -969,9 +1397,9 @@ pub(crate) fn emit_tier_b(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
     ctx.set_block(ebody);
     stage_tile_safe_wg(
         ctx,
-        ctx.lds_a,
+        lds_a,
         c0,
-        LDS_ROW_UVEC2,
+        row_u2,
         ctx.spec.tile.bm,
         bk,
         ctx.args.a_addr,
@@ -988,7 +1416,7 @@ pub(crate) fn emit_tier_b(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -
         ctx,
         lds_b,
         c0,
-        LDS_ROW_UVEC2,
+        row_u2,
         ctx.spec.tile.bn,
         bk,
         ctx.args.b_addr,
@@ -1034,6 +1462,7 @@ pub(crate) fn emit_tier_b_direct(ctx: &mut EmitCtx, interior: u32, init_accs: &[
     let boolt = ctx.spv.bool_ty;
     let eb = ctx.spec.ty.elem_bytes();
     let bk = ctx.spec.tile.bk(eb);
+    let lds_a = ctx.lds_a.expect("Tier B-direct requires lds_a");
 
     let c0 = ctx.spv.const_u32(0);
     let c1 = ctx.spv.const_u32(1);
@@ -1067,69 +1496,185 @@ pub(crate) fn emit_tier_b_direct(ctx: &mut EmitCtx, interior: u32, init_accs: &[
         c0,
         !ctx.spec.transpose.0,
     );
-    store_prefetch_to_lds(ctx, ctx.lds_a, c0, &pro_a);
-    ctx.spv.wg_barrier();
+    store_prefetch_to_lds(ctx, lds_a, c0, &pro_a);
 
-    let n_pipe = ctx.spv.result(Op::ISub, u32t, &[n_full, c1]);
-    let pre_hdr = ctx.cur_block;
-    let loop_hdr = ctx.spv.id();
-    let loop_body = ctx.spv.id();
-    let loop_cont = ctx.spv.id();
-    let loop_end = ctx.spv.id();
-    ctx.spv.branch(loop_hdr);
+    let (full_done_accs, pred_full_done) = if ctx.spec.use_split_barrier {
+        let c2 = ctx.spv.const_u32(2);
+        let has_two = ctx.spv.result(Op::ULessThan, boolt, &[c1, n_full]);
+        let pipe_blk = ctx.spv.id();
+        let single_blk = ctx.spv.id();
+        let full_merge = ctx.spv.id();
+        ctx.spv.selection_merge(full_merge);
+        ctx.spv.branch_cond(has_two, pipe_blk, single_blk);
 
-    ctx.set_block(loop_hdr);
-    let iter_next = ctx.spv.id();
-    let stage_next = ctx.spv.id();
-    let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
-    let stage_cur = ctx
-        .spv
-        .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
-    let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
-    let acc_phis: Vec<u32> = (0..acc_n)
-        .map(|i| {
-            ctx.spv.result(
-                Op::Phi,
-                ctx.mat_c,
-                &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
-            )
-        })
-        .collect();
-    let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe]);
-    ctx.spv.loop_merge(loop_end, loop_cont);
-    ctx.spv.branch_cond(more, loop_body, loop_end);
+        ctx.set_block(single_blk);
+        ctx.spv.wg_barrier();
+        let single_accs = emit_compute_lds_a_global_b(ctx, c0, c0, init_accs, None);
+        let pred_single = ctx.cur_block;
+        ctx.spv.branch(full_merge);
 
-    ctx.set_block(loop_body);
-    let kt_cur = ctx.spv.result(Op::IMul, u32t, &[iter, c_bk]);
-    let next_iter_val = ctx.spv.result(Op::IAdd, u32t, &[iter, c1]);
-    let kt_next = ctx.spv.result(Op::IMul, u32t, &[next_iter_val, c_bk]);
+        ctx.set_block(pipe_blk);
+        ctx.spv.wg_barrier_arrive();
+        let reg_a0 = prefetch_tile_global(
+            ctx,
+            ctx.args.a_addr,
+            ctx.args.a_s1_bytes,
+            ctx.spec.tile.bm,
+            ctx.m0,
+            c_bk,
+            !ctx.spec.transpose.0,
+        );
+        ctx.spv.wg_barrier_wait();
 
-    let reg_a = prefetch_tile_global(
-        ctx,
-        ctx.args.a_addr,
-        ctx.args.a_s1_bytes,
-        ctx.spec.tile.bm,
-        ctx.m0,
-        kt_next,
-        !ctx.spec.transpose.0,
-    );
-    let _ = emit_compute_lds_a_global_b(ctx, stage_cur, kt_cur, &acc_phis, Some(&acc_next));
-    ctx.spv
-        .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
-    store_prefetch_to_lds(ctx, ctx.lds_a, stage_next, &reg_a);
-    ctx.spv.wg_barrier();
-    ctx.spv.branch(loop_cont);
+        let n_pipe2 = ctx.spv.result(Op::ISub, u32t, &[n_full, c2]);
+        let pre_hdr = ctx.cur_block;
+        let loop_hdr = ctx.spv.id();
+        let loop_body = ctx.spv.id();
+        let loop_cont = ctx.spv.id();
+        let loop_end = ctx.spv.id();
+        ctx.spv.branch(loop_hdr);
 
-    ctx.set_block(loop_cont);
-    ctx.spv
-        .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
-    ctx.spv.branch(loop_hdr);
+        ctx.set_block(loop_hdr);
+        let iter_next = ctx.spv.id();
+        let stage_next = ctx.spv.id();
+        let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
+        let stage_cur = ctx
+            .spv
+            .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
+        let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
+        let acc_phis: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
+                )
+            })
+            .collect();
+        let reg_a_next = reg_a0.alloc_ids(&mut ctx.spv);
+        let reg_a_phi =
+            PrefetchRegs::emit_phis(&mut ctx.spv, &reg_a0, pre_hdr, &reg_a_next, loop_cont);
+        let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe2]);
+        ctx.spv.loop_merge(loop_end, loop_cont);
+        ctx.spv.branch_cond(more, loop_body, loop_end);
 
-    // Final full block at kt = n_pipe * BK
-    ctx.set_block(loop_end);
-    let kt_last = ctx.spv.result(Op::IMul, u32t, &[n_pipe, c_bk]);
-    let full_done_accs = emit_compute_lds_a_global_b(ctx, stage_cur, kt_last, &acc_phis, None);
-    let pred_full_done = ctx.cur_block;
+        ctx.set_block(loop_body);
+        let kt_cur = ctx.spv.result(Op::IMul, u32t, &[iter, c_bk]);
+        // 1) Compute WMMA on lds_a[stage_cur] + direct global B while iter+1 A prefetch completes.
+        let _ = emit_compute_lds_a_global_b(ctx, stage_cur, kt_cur, &acc_phis, Some(&acc_next));
+        // 2) Drain prefetched block iter+1 into lds_a[stage_next].
+        ctx.spv
+            .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_a, stage_next, &reg_a_phi);
+        // 3) Arrive, prefetch iter+2 across barrier latency, then wait.
+        ctx.spv.wg_barrier_arrive();
+        let iter_p2 = ctx.spv.result(Op::IAdd, u32t, &[iter, c2]);
+        let kt_p2 = ctx.spv.result(Op::IMul, u32t, &[iter_p2, c_bk]);
+        let reg_a_fetched = prefetch_tile_global(
+            ctx,
+            ctx.args.a_addr,
+            ctx.args.a_s1_bytes,
+            ctx.spec.tile.bm,
+            ctx.m0,
+            kt_p2,
+            !ctx.spec.transpose.0,
+        );
+        ctx.spv.wg_barrier_wait();
+        ctx.spv.branch(loop_cont);
+
+        ctx.set_block(loop_cont);
+        ctx.spv
+            .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
+        reg_a_fetched.copy_into(&mut ctx.spv, &reg_a_next);
+        ctx.spv.branch(loop_hdr);
+
+        ctx.set_block(loop_end);
+        let kt_penult = ctx.spv.result(Op::IMul, u32t, &[n_pipe2, c_bk]);
+        let n_pipe1 = ctx.spv.result(Op::ISub, u32t, &[n_full, c1]);
+        let kt_last = ctx.spv.result(Op::IMul, u32t, &[n_pipe1, c_bk]);
+        let penult_accs = emit_compute_lds_a_global_b(ctx, stage_cur, kt_penult, &acc_phis, None);
+        let stage_ep = ctx.spv.result(Op::BitwiseXor, u32t, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_a, stage_ep, &reg_a_phi);
+        ctx.spv.wg_barrier();
+        let pipe_accs = emit_compute_lds_a_global_b(ctx, stage_ep, kt_last, &penult_accs, None);
+        let pred_pipe = ctx.cur_block;
+        ctx.spv.branch(full_merge);
+
+        ctx.set_block(full_merge);
+        let merged: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[pipe_accs[i], pred_pipe, single_accs[i], pred_single],
+                )
+            })
+            .collect();
+        (merged, ctx.cur_block)
+    } else {
+        ctx.spv.wg_barrier();
+
+        let n_pipe = ctx.spv.result(Op::ISub, u32t, &[n_full, c1]);
+        let pre_hdr = ctx.cur_block;
+        let loop_hdr = ctx.spv.id();
+        let loop_body = ctx.spv.id();
+        let loop_cont = ctx.spv.id();
+        let loop_end = ctx.spv.id();
+        ctx.spv.branch(loop_hdr);
+
+        ctx.set_block(loop_hdr);
+        let iter_next = ctx.spv.id();
+        let stage_next = ctx.spv.id();
+        let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
+        let stage_cur = ctx
+            .spv
+            .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
+        let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
+        let acc_phis: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
+                )
+            })
+            .collect();
+        let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe]);
+        ctx.spv.loop_merge(loop_end, loop_cont);
+        ctx.spv.branch_cond(more, loop_body, loop_end);
+
+        ctx.set_block(loop_body);
+        let kt_cur = ctx.spv.result(Op::IMul, u32t, &[iter, c_bk]);
+        let next_iter_val = ctx.spv.result(Op::IAdd, u32t, &[iter, c1]);
+        let kt_next = ctx.spv.result(Op::IMul, u32t, &[next_iter_val, c_bk]);
+
+        let reg_a = prefetch_tile_global(
+            ctx,
+            ctx.args.a_addr,
+            ctx.args.a_s1_bytes,
+            ctx.spec.tile.bm,
+            ctx.m0,
+            kt_next,
+            !ctx.spec.transpose.0,
+        );
+        let _ = emit_compute_lds_a_global_b(ctx, stage_cur, kt_cur, &acc_phis, Some(&acc_next));
+        ctx.spv
+            .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_a, stage_next, &reg_a);
+        ctx.spv.wg_barrier();
+        ctx.spv.branch(loop_cont);
+
+        ctx.set_block(loop_cont);
+        ctx.spv
+            .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
+        ctx.spv.branch(loop_hdr);
+
+        // Final full block at kt = n_pipe * BK
+        ctx.set_block(loop_end);
+        let kt_last = ctx.spv.result(Op::IMul, u32t, &[n_pipe, c_bk]);
+        let full_done_accs = emit_compute_lds_a_global_b(ctx, stage_cur, kt_last, &acc_phis, None);
+        (full_done_accs, ctx.cur_block)
+    };
     ctx.spv.branch(after_full);
 
     ctx.set_block(after_full);
@@ -1153,7 +1698,7 @@ pub(crate) fn emit_tier_b_direct(ctx: &mut EmitCtx, interior: u32, init_accs: &[
 
     ctx.set_block(tail_blk);
     ctx.spv.wg_barrier();
-    let tail_accs = emit_b_direct_safe_loop(ctx, k_full, &after_full_accs);
+    let tail_accs = emit_direct_safe_loop(ctx, lds_a, k_full, &after_full_accs);
     let pred_tail = ctx.cur_block;
     ctx.spv.branch(tail_merge);
 
@@ -1172,7 +1717,7 @@ pub(crate) fn emit_tier_b_direct(ctx: &mut EmitCtx, interior: u32, init_accs: &[
 
     // ---- Edge / unaligned path ----
     ctx.set_block(edge_blk);
-    let edge_out = emit_b_direct_safe_loop(ctx, c0, init_accs);
+    let edge_out = emit_direct_safe_loop(ctx, lds_a, c0, init_accs);
     let pred_edge = ctx.cur_block;
     ctx.spv.branch(tier_merge);
 
@@ -1188,8 +1733,292 @@ pub(crate) fn emit_tier_b_direct(ctx: &mut EmitCtx, interior: u32, init_accs: &[
         .collect()
 }
 
-/// Safe single-buffered 16-wide K-loop staging both A and B inside `lds_a` (zero extra LDS).
-fn emit_b_direct_safe_loop(ctx: &mut EmitCtx, k_start: u32, init_accs: &[u32]) -> Vec<u32> {
+/// Emit Tier A-direct: double-buffered LDS for B only, direct global `CoopLoad` for A on interior
+/// tiles (triggers hardware `global_load_tr` on TN/TT), and single-buffered 16-wide A+B inside
+/// `lds_b` for K-tail and edge/unaligned tiles.
+pub(crate) fn emit_tier_a_direct(ctx: &mut EmitCtx, interior: u32, init_accs: &[u32]) -> Vec<u32> {
+    let acc_n = init_accs.len();
+    let u32t = ctx.spv.u32_ty;
+    let boolt = ctx.spv.bool_ty;
+    let eb = ctx.spec.ty.elem_bytes();
+    let bk = ctx.spec.tile.bk(eb);
+    let lds_b = ctx.lds_b.expect("Tier A-direct requires lds_b");
+
+    let c0 = ctx.spv.const_u32(0);
+    let c1 = ctx.spv.const_u32(1);
+    let c_bk = ctx.spv.const_u32(bk);
+
+    let int_blk = ctx.spv.id();
+    let edge_blk = ctx.spv.id();
+    let tier_merge = ctx.spv.id();
+    ctx.spv.selection_merge(tier_merge);
+    ctx.spv.branch_cond(interior, int_blk, edge_blk);
+
+    // ---- Interior fast path: direct global A + double-buffered B in LDS ----
+    ctx.set_block(int_blk);
+    let n_full = ctx.spv.result(Op::UDiv, u32t, &[ctx.args.k_eff, c_bk]);
+    let k_full = ctx.spv.result(Op::IMul, u32t, &[n_full, c_bk]);
+    let has_full = ctx.spv.result(Op::ULessThan, boolt, &[c0, n_full]);
+
+    let full_blk = ctx.spv.id();
+    let after_full = ctx.spv.id();
+    let pred_no_full = ctx.cur_block;
+    ctx.spv.selection_merge(after_full);
+    ctx.spv.branch_cond(has_full, full_blk, after_full);
+
+    ctx.set_block(full_blk);
+    let pro_b = prefetch_tile_global(
+        ctx,
+        ctx.args.b_addr,
+        ctx.args.b_s1_bytes,
+        ctx.spec.tile.bn,
+        ctx.n0,
+        c0,
+        ctx.spec.transpose.1,
+    );
+    store_prefetch_to_lds(ctx, lds_b, c0, &pro_b);
+
+    let (full_done_accs, pred_full_done) = if ctx.spec.use_split_barrier {
+        let c2 = ctx.spv.const_u32(2);
+        let has_two = ctx.spv.result(Op::ULessThan, boolt, &[c1, n_full]);
+        let pipe_blk = ctx.spv.id();
+        let single_blk = ctx.spv.id();
+        let full_merge = ctx.spv.id();
+        ctx.spv.selection_merge(full_merge);
+        ctx.spv.branch_cond(has_two, pipe_blk, single_blk);
+
+        ctx.set_block(single_blk);
+        ctx.spv.wg_barrier();
+        let single_accs = emit_compute_global_a_lds_b(ctx, c0, c0, init_accs, None);
+        let pred_single = ctx.cur_block;
+        ctx.spv.branch(full_merge);
+
+        ctx.set_block(pipe_blk);
+        ctx.spv.wg_barrier_arrive();
+        let reg_b0 = prefetch_tile_global(
+            ctx,
+            ctx.args.b_addr,
+            ctx.args.b_s1_bytes,
+            ctx.spec.tile.bn,
+            ctx.n0,
+            c_bk,
+            ctx.spec.transpose.1,
+        );
+        ctx.spv.wg_barrier_wait();
+
+        let n_pipe2 = ctx.spv.result(Op::ISub, u32t, &[n_full, c2]);
+        let pre_hdr = ctx.cur_block;
+        let loop_hdr = ctx.spv.id();
+        let loop_body = ctx.spv.id();
+        let loop_cont = ctx.spv.id();
+        let loop_end = ctx.spv.id();
+        ctx.spv.branch(loop_hdr);
+
+        ctx.set_block(loop_hdr);
+        let iter_next = ctx.spv.id();
+        let stage_next = ctx.spv.id();
+        let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
+        let stage_cur = ctx
+            .spv
+            .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
+        let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
+        let acc_phis: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
+                )
+            })
+            .collect();
+        let reg_b_next = reg_b0.alloc_ids(&mut ctx.spv);
+        let reg_b_phi =
+            PrefetchRegs::emit_phis(&mut ctx.spv, &reg_b0, pre_hdr, &reg_b_next, loop_cont);
+        let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe2]);
+        ctx.spv.loop_merge(loop_end, loop_cont);
+        ctx.spv.branch_cond(more, loop_body, loop_end);
+
+        ctx.set_block(loop_body);
+        let kt_cur = ctx.spv.result(Op::IMul, u32t, &[iter, c_bk]);
+        // 1) Compute WMMA on direct global A + lds_b[stage_cur] while iter+1 B prefetch completes.
+        let _ = emit_compute_global_a_lds_b(ctx, stage_cur, kt_cur, &acc_phis, Some(&acc_next));
+        // 2) Drain prefetched block iter+1 into lds_b[stage_next].
+        ctx.spv
+            .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_b, stage_next, &reg_b_phi);
+        // 3) Arrive, prefetch iter+2 across barrier latency, then wait.
+        ctx.spv.wg_barrier_arrive();
+        let iter_p2 = ctx.spv.result(Op::IAdd, u32t, &[iter, c2]);
+        let kt_p2 = ctx.spv.result(Op::IMul, u32t, &[iter_p2, c_bk]);
+        let reg_b_fetched = prefetch_tile_global(
+            ctx,
+            ctx.args.b_addr,
+            ctx.args.b_s1_bytes,
+            ctx.spec.tile.bn,
+            ctx.n0,
+            kt_p2,
+            ctx.spec.transpose.1,
+        );
+        ctx.spv.wg_barrier_wait();
+        ctx.spv.branch(loop_cont);
+
+        ctx.set_block(loop_cont);
+        ctx.spv
+            .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
+        reg_b_fetched.copy_into(&mut ctx.spv, &reg_b_next);
+        ctx.spv.branch(loop_hdr);
+
+        ctx.set_block(loop_end);
+        let kt_penult = ctx.spv.result(Op::IMul, u32t, &[n_pipe2, c_bk]);
+        let n_pipe1 = ctx.spv.result(Op::ISub, u32t, &[n_full, c1]);
+        let kt_last = ctx.spv.result(Op::IMul, u32t, &[n_pipe1, c_bk]);
+        let penult_accs = emit_compute_global_a_lds_b(ctx, stage_cur, kt_penult, &acc_phis, None);
+        let stage_ep = ctx.spv.result(Op::BitwiseXor, u32t, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_b, stage_ep, &reg_b_phi);
+        ctx.spv.wg_barrier();
+        let pipe_accs = emit_compute_global_a_lds_b(ctx, stage_ep, kt_last, &penult_accs, None);
+        let pred_pipe = ctx.cur_block;
+        ctx.spv.branch(full_merge);
+
+        ctx.set_block(full_merge);
+        let merged: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[pipe_accs[i], pred_pipe, single_accs[i], pred_single],
+                )
+            })
+            .collect();
+        (merged, ctx.cur_block)
+    } else {
+        ctx.spv.wg_barrier();
+
+        let n_pipe = ctx.spv.result(Op::ISub, u32t, &[n_full, c1]);
+        let pre_hdr = ctx.cur_block;
+        let loop_hdr = ctx.spv.id();
+        let loop_body = ctx.spv.id();
+        let loop_cont = ctx.spv.id();
+        let loop_end = ctx.spv.id();
+        ctx.spv.branch(loop_hdr);
+
+        ctx.set_block(loop_hdr);
+        let iter_next = ctx.spv.id();
+        let stage_next = ctx.spv.id();
+        let iter = ctx.spv.result(Op::Phi, u32t, &[c0, pre_hdr, iter_next, loop_cont]);
+        let stage_cur = ctx
+            .spv
+            .result(Op::Phi, u32t, &[c0, pre_hdr, stage_next, loop_cont]);
+        let acc_next: Vec<u32> = (0..acc_n).map(|_| ctx.spv.id()).collect();
+        let acc_phis: Vec<u32> = (0..acc_n)
+            .map(|i| {
+                ctx.spv.result(
+                    Op::Phi,
+                    ctx.mat_c,
+                    &[init_accs[i], pre_hdr, acc_next[i], loop_cont],
+                )
+            })
+            .collect();
+        let more = ctx.spv.result(Op::ULessThan, boolt, &[iter, n_pipe]);
+        ctx.spv.loop_merge(loop_end, loop_cont);
+        ctx.spv.branch_cond(more, loop_body, loop_end);
+
+        ctx.set_block(loop_body);
+        let kt_cur = ctx.spv.result(Op::IMul, u32t, &[iter, c_bk]);
+        let next_iter_val = ctx.spv.result(Op::IAdd, u32t, &[iter, c1]);
+        let kt_next = ctx.spv.result(Op::IMul, u32t, &[next_iter_val, c_bk]);
+
+        let reg_b = prefetch_tile_global(
+            ctx,
+            ctx.args.b_addr,
+            ctx.args.b_s1_bytes,
+            ctx.spec.tile.bn,
+            ctx.n0,
+            kt_next,
+            ctx.spec.transpose.1,
+        );
+        let _ = emit_compute_global_a_lds_b(ctx, stage_cur, kt_cur, &acc_phis, Some(&acc_next));
+        ctx.spv
+            .result_with_id(Op::BitwiseXor, u32t, stage_next, &[stage_cur, c1]);
+        store_prefetch_to_lds(ctx, lds_b, stage_next, &reg_b);
+        ctx.spv.wg_barrier();
+        ctx.spv.branch(loop_cont);
+
+        ctx.set_block(loop_cont);
+        ctx.spv
+            .result_with_id(Op::IAdd, u32t, iter_next, &[iter, c1]);
+        ctx.spv.branch(loop_hdr);
+
+        ctx.set_block(loop_end);
+        let kt_last = ctx.spv.result(Op::IMul, u32t, &[n_pipe, c_bk]);
+        let full_done_accs = emit_compute_global_a_lds_b(ctx, stage_cur, kt_last, &acc_phis, None);
+        (full_done_accs, ctx.cur_block)
+    };
+    ctx.spv.branch(after_full);
+
+    ctx.set_block(after_full);
+    let after_full_accs: Vec<u32> = (0..acc_n)
+        .map(|i| {
+            ctx.spv.result(
+                Op::Phi,
+                ctx.mat_c,
+                &[full_done_accs[i], pred_full_done, init_accs[i], pred_no_full],
+            )
+        })
+        .collect();
+
+    // K-tail via single-buffered 16-wide A+B inside lds_b.
+    let has_tail = ctx.spv.result(Op::ULessThan, boolt, &[k_full, ctx.args.k_eff]);
+    let tail_blk = ctx.spv.id();
+    let tail_merge = ctx.spv.id();
+    let pred_no_tail = ctx.cur_block;
+    ctx.spv.selection_merge(tail_merge);
+    ctx.spv.branch_cond(has_tail, tail_blk, tail_merge);
+
+    ctx.set_block(tail_blk);
+    ctx.spv.wg_barrier();
+    let tail_accs = emit_direct_safe_loop(ctx, lds_b, k_full, &after_full_accs);
+    let pred_tail = ctx.cur_block;
+    ctx.spv.branch(tail_merge);
+
+    ctx.set_block(tail_merge);
+    let int_out: Vec<u32> = (0..acc_n)
+        .map(|i| {
+            ctx.spv.result(
+                Op::Phi,
+                ctx.mat_c,
+                &[tail_accs[i], pred_tail, after_full_accs[i], pred_no_tail],
+            )
+        })
+        .collect();
+    let pred_int = ctx.cur_block;
+    ctx.spv.branch(tier_merge);
+
+    // ---- Edge / unaligned path ----
+    ctx.set_block(edge_blk);
+    let edge_out = emit_direct_safe_loop(ctx, lds_b, c0, init_accs);
+    let pred_edge = ctx.cur_block;
+    ctx.spv.branch(tier_merge);
+
+    ctx.set_block(tier_merge);
+    (0..acc_n)
+        .map(|i| {
+            ctx.spv.result(
+                Op::Phi,
+                ctx.mat_c,
+                &[int_out[i], pred_int, edge_out[i], pred_edge],
+            )
+        })
+        .collect()
+}
+
+/// Safe single-buffered 16-wide K-loop staging both A and B inside `lds_scratch` (zero extra LDS).
+fn emit_direct_safe_loop(
+    ctx: &mut EmitCtx,
+    lds_scratch: u32,
+    k_start: u32,
+    init_accs: &[u32],
+) -> Vec<u32> {
     let acc_n = init_accs.len();
     let eb = ctx.spec.ty.elem_bytes();
     let wm_sub = ctx.spec.tile.wm_sub();
@@ -1234,7 +2063,7 @@ fn emit_b_direct_safe_loop(ctx: &mut EmitCtx, k_start: u32, init_accs: &[u32]) -
     ctx.set_block(body);
     stage_tile_safe_wg(
         ctx,
-        ctx.lds_a,
+        lds_scratch,
         c0,
         row_u2,
         ctx.spec.tile.bm,
@@ -1251,7 +2080,7 @@ fn emit_b_direct_safe_loop(ctx: &mut EmitCtx, k_start: u32, init_accs: &[u32]) -
     );
     stage_tile_safe_wg(
         ctx,
-        ctx.lds_a,
+        lds_scratch,
         c_b_base,
         row_u2,
         ctx.spec.tile.bn,
@@ -1278,7 +2107,7 @@ fn emit_b_direct_safe_loop(ctx: &mut EmitCtx, k_start: u32, init_accs: &[u32]) -
         };
         let ptr = ctx
             .spv
-            .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, idx]);
+            .result(Op::AccessChain, ctx.p_uvec2_wg, &[lds_scratch, idx]);
         a_frags.push(ctx.spv.result(
             Op::CooperativeMatrixLoadKHR,
             ctx.mat_a,
@@ -1295,7 +2124,7 @@ fn emit_b_direct_safe_loop(ctx: &mut EmitCtx, k_start: u32, init_accs: &[u32]) -
         };
         let ptr = ctx
             .spv
-            .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, idx]);
+            .result(Op::AccessChain, ctx.p_uvec2_wg, &[lds_scratch, idx]);
         b_frags.push(ctx.spv.result(
             Op::CooperativeMatrixLoadKHR,
             ctx.mat_b,

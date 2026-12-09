@@ -22,6 +22,11 @@ pub(crate) struct EmitCtx {
     // Scalar / vector types
     pub u8_ty: Option<u32>,
     pub u16_ty: Option<u32>,
+    pub acc_ty: u32,
+    // Function-scope temporary cooperative matrix variables for pure VGPR elementwise epilogue
+    pub p_acc_fn: Option<u32>,
+    pub tmp_mat_var: Option<u32>,
+    pub tmp_bias_mat_var: Option<u32>,
     // PhysicalStorageBuffer pointer types
     pub p_u8_g: Option<u32>,
     pub p_u16_g: Option<u32>,
@@ -38,7 +43,7 @@ pub(crate) struct EmitCtx {
     pub mat_c_zero: u32,
     // Workgroup LDS arrays of `uvec2` (8 B each) + element pointer type
     pub p_uvec2_wg: u32,
-    pub lds_a: u32,
+    pub lds_a: Option<u32>,
     pub lds_b: Option<u32>,
     // Common workgroup / wave coordinates (populated at compute_blk entry)
     pub tid: u32,        // LocalInvocationIndex (0..32*sg-1)
@@ -52,6 +57,12 @@ pub(crate) struct EmitCtx {
 }
 
 impl EmitCtx {
+    pub fn lds_scratch(&self) -> u32 {
+        self.lds_a
+            .or(self.lds_b)
+            .expect("kernel declares at least one Workgroup LDS array")
+    }
+
     pub fn set_block(&mut self, lbl: u32) {
         self.spv.label(lbl);
         self.cur_block = lbl;
@@ -205,7 +216,7 @@ impl EmitCtx {
     }
 }
 
-fn declare_elem_type(spv: &mut SpvBuilder, ty: ElemType) -> u32 {
+pub(crate) fn declare_elem_type(spv: &mut SpvBuilder, ty: ElemType) -> u32 {
     match ty {
         ElemType::F16 => spv.declare(Op::TypeFloat, &[16]),
         ElemType::BF16 => spv.declare(Op::TypeFloat, &[16, FPEncoding::BFloat16KHR as u32]),
@@ -216,7 +227,7 @@ fn declare_elem_type(spv: &mut SpvBuilder, ty: ElemType) -> u32 {
     }
 }
 
-fn declare_acc_type(spv: &mut SpvBuilder, ty: AccType, u32_ty: u32) -> u32 {
+pub(crate) fn declare_acc_type(spv: &mut SpvBuilder, ty: AccType, u32_ty: u32) -> u32 {
     match ty {
         AccType::F32 => spv.declare(Op::TypeFloat, &[32]),
         AccType::F16 => spv.declare(Op::TypeFloat, &[16]),
@@ -226,7 +237,7 @@ fn declare_acc_type(spv: &mut SpvBuilder, ty: AccType, u32_ty: u32) -> u32 {
     }
 }
 
-fn register_capabilities(spv: &mut SpvBuilder, ty: MmaType) {
+pub(crate) fn register_capabilities(spv: &mut SpvBuilder, ty: MmaType) {
     spv.cap(Capability::Shader);
     spv.cap(Capability::GroupNonUniform);
     spv.cap(Capability::VulkanMemoryModel);
@@ -268,9 +279,15 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
     spec.ty.validate()?;
     spec.tile.validate()?;
     spec.iface.validate()?;
+    spec.validate_epilogue()?;
 
     let mut spv = SpvBuilder::new();
+    let use_split_barrier = spec.use_split_barrier && spec.tile.tier != Tier::A;
     register_capabilities(&mut spv, spec.ty);
+    if use_split_barrier {
+        spv.cap(Capability::SplitBarrierEXT);
+        spv.ext("SPV_EXT_split_barrier");
+    }
 
     // Built-in input variables
     let (wg_id_var, _) = spv.global_var(StorageClass::Input, spv.uvec3_ty);
@@ -283,8 +300,6 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
     );
     let (sg_id_var, _) = spv.global_var(StorageClass::Input, spv.u32_ty);
     spv.decorate(sg_id_var, Decoration::BuiltIn, &[BuiltIn::SubgroupId as u32]);
-
-    let decl_iface = declare_iface(&mut spv, &spec.iface);
 
     // Scalar element types (avoid duplicate identical type declarations).
     let u8_ty = if spec.ty.needs_8bit_storage() {
@@ -315,6 +330,19 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
         (AccType::F16, ElemType::F16) | (AccType::BF16, ElemType::BF16) => a_ty,
         _ => declare_acc_type(&mut spv, spv_acc, u32_ty_id),
     };
+    if spv_acc == AccType::F32 {
+        spv.set_f32_ty(acc_ty);
+    } else if spv_acc == AccType::I32 {
+        spv.set_i32_ty(acc_ty);
+    }
+
+    let decl_iface = declare_iface(
+        &mut spv,
+        &spec.iface,
+        spec.bias_binding(),
+        acc_ty,
+        spec.ty.acc_bytes(),
+    );
 
     // PhysicalStorageBuffer pointer types
     let p_u8_g = u8_ty.map(|t| spv.ptr_type(StorageClass::PhysicalStorageBuffer, t));
@@ -358,9 +386,14 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
 
     // Workgroup LDS arrays of `uvec2` (8 B each)
     let p_uvec2_wg = spv.ptr_type(StorageClass::Workgroup, spv.uvec2_ty);
-    let lds_a_len = spv.const_u32(spec.tile.lds_a_uvec2());
-    let lds_a_arr = spv.declare(Op::TypeArray, &[spv.uvec2_ty, lds_a_len]);
-    let (lds_a, _) = spv.global_var(StorageClass::Workgroup, lds_a_arr);
+    let lds_a = if spec.tile.lds_a_uvec2() > 0 {
+        let len = spv.const_u32(spec.tile.lds_a_uvec2());
+        let arr = spv.declare(Op::TypeArray, &[spv.uvec2_ty, len]);
+        let (var, _) = spv.global_var(StorageClass::Workgroup, arr);
+        Some(var)
+    } else {
+        None
+    };
     let lds_b = if spec.tile.lds_b_uvec2() > 0 {
         let len = spv.const_u32(spec.tile.lds_b_uvec2());
         let arr = spv.declare(Op::TypeArray, &[spv.uvec2_ty, len]);
@@ -370,6 +403,22 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
         None
     };
 
+    let needs_bf16_bias_loop =
+        spv_acc == AccType::BF16 && spec.bias_binding().is_some();
+    let needs_elem_epilogue = needs_bf16_bias_loop
+        || spec
+            .epilogue
+            .iter()
+            .any(|op| !matches!(op, crate::EpilogueOp::Bias1D(_)));
+    let (p_mat_c_fn, p_acc_fn) = if needs_elem_epilogue {
+        (
+            Some(spv.ptr_type(StorageClass::Function, mat_c)),
+            Some(spv.ptr_type(StorageClass::Function, acc_ty)),
+        )
+    } else {
+        (None, None)
+    };
+
     // Emit function prologue
     let entry_fn = spv.entry_fn;
     let void_ty = spv.void_ty;
@@ -377,6 +426,14 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
     spv.emit(Op::Function, &[void_ty, entry_fn, 0, fn_ty]);
     let entry_lbl = spv.id();
     spv.label(entry_lbl);
+    // SPIR-V requires Function-storage OpVariable instructions at the top of the entry block.
+    let tmp_mat_var = p_mat_c_fn
+        .map(|pty| spv.result(Op::Variable, pty, &[StorageClass::Function as u32]));
+    let tmp_bias_mat_var = if needs_bf16_bias_loop {
+        p_mat_c_fn.map(|pty| spv.result(Op::Variable, pty, &[StorageClass::Function as u32]))
+    } else {
+        None
+    };
 
     let u32t = spv.u32_ty;
     let boolt = spv.bool_ty;
@@ -489,6 +546,10 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
         cur_block: compute_lbl,
         u8_ty,
         u16_ty,
+        acc_ty,
+        p_acc_fn,
+        tmp_mat_var,
+        tmp_bias_mat_var,
         p_u8_g,
         p_u16_g,
         p_u32_g,
@@ -530,13 +591,15 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<Emitted, Refuse> {
         Tier::A => direct::emit_tier_a(&mut ctx, interior, &init_accs),
         Tier::B => tiled::emit_tier_b(&mut ctx, interior, &init_accs),
         Tier::BDirect => tiled::emit_tier_b_direct(&mut ctx, interior, &init_accs),
+        Tier::ADirect => tiled::emit_tier_a_direct(&mut ctx, interior, &init_accs),
     };
 
     // Ensure every wave finishes K-loop LDS reads before epilogue scratch reuse.
     if spec.tile.tier != Tier::A {
         ctx.spv.wg_barrier();
     }
-    epilogue::emit_store_c(&mut ctx, &final_accs);
+    let post_accs = epilogue::emit_apply_epilogue(&mut ctx, &final_accs);
+    epilogue::emit_store_c(&mut ctx, &post_accs);
 
     ctx.spv.branch(active_merge);
     ctx.set_block(active_merge);

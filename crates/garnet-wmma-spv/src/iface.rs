@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::spirv::{Decoration, Op, SpvBuilder, StorageClass};
-use crate::{KDim, KernelSpec, Refuse, WMMA_VERSION};
+use crate::{BiasBinding, KDim, KernelSpec, Refuse, WMMA_VERSION};
 
 /// Push-constant block size in bytes for `Interface::VulkanPush48`.
 pub const VULKAN_PUSH48_BYTES: u32 = 48;
@@ -51,6 +51,24 @@ impl Interface {
     }
 }
 
+/// Loaded 1D per-column bias source for `EpilogueOp::Bias1D`.
+#[derive(Clone, Copy)]
+pub enum LoadedBias {
+    /// 272-byte rank-1 `GarnetTensorV1` descriptor.
+    Tensor1D {
+        addr: u32,      // u64
+        len: u32,       // u32
+        s0_bytes: u32,  // u64
+        valid: u32,     // bool
+        aligned16: u32, // bool (valid && s0 == ab && addr % 16 == 0)
+    },
+    /// Raw 1D StorageBuffer array of `acc_ty`.
+    Buffer1D {
+        buf_var: u32,
+        p_acc_sb: u32,
+    },
+}
+
 /// SSA values loaded from either `VulkanPush48` or `GarnetTensorV1`, consumed uniformly by
 /// Tier A, Tier B, B-direct, and the epilogue.
 #[derive(Clone, Copy)]
@@ -77,6 +95,14 @@ pub struct LoadedArgs {
     pub c_valid: u32,       // bool
     pub aligned16_ab: u32,  // bool (WG-uniform: A & B valid, 16B aligned, unit dim0 stride)
     pub c_aligned16: u32,   // bool (WG-uniform: C valid, 16B aligned, unit dim0 stride)
+    pub bias: Option<LoadedBias>,
+}
+
+/// Declared optional 1D bias binding.
+#[derive(Clone, Copy)]
+pub enum DeclaredBias {
+    Tensor1D { buf_var: u32 },
+    Buffer1D { buf_var: u32, p_acc_sb: u32 },
 }
 
 /// Declared interface variables (before function body starts).
@@ -90,11 +116,18 @@ pub enum DeclaredIface {
         buffers: [u32; 3],
         p_u64: u32,
         p_u32: u32,
+        bias: Option<DeclaredBias>,
     },
 }
 
 /// Declare the push-constant or tensor-descriptor storage buffer globals.
-pub fn declare_iface(spv: &mut SpvBuilder, iface: &Interface) -> DeclaredIface {
+pub fn declare_iface(
+    spv: &mut SpvBuilder,
+    iface: &Interface,
+    bias_binding: Option<BiasBinding>,
+    acc_ty: u32,
+    acc_bytes: u32,
+) -> DeclaredIface {
     match iface {
         Interface::VulkanPush48 => {
             let u64t = spv.u64_ty;
@@ -137,10 +170,31 @@ pub fn declare_iface(spv: &mut SpvBuilder, iface: &Interface) -> DeclaredIface {
             });
             let p_u64 = spv.ptr_type(StorageClass::StorageBuffer, u64t);
             let p_u32 = spv.ptr_type(StorageClass::StorageBuffer, u32t);
+            let bias = bias_binding.map(|b| {
+                if b.is_tensor {
+                    let (buf_var, _) = spv.global_var(StorageClass::StorageBuffer, record);
+                    spv.decorate(buf_var, Decoration::DescriptorSet, &[0]);
+                    spv.decorate(buf_var, Decoration::Binding, &[b.slot]);
+                    DeclaredBias::Tensor1D { buf_var }
+                } else {
+                    let rt_arr = spv.declare(Op::TypeRuntimeArray, &[acc_ty]);
+                    spv.decorate(rt_arr, Decoration::ArrayStride, &[acc_bytes]);
+                    let blk = spv.declare(Op::TypeStruct, &[rt_arr]);
+                    spv.decorate(blk, Decoration::Block, &[]);
+                    spv.member_decorate(blk, 0, Decoration::Offset, &[0]);
+                    spv.member_decorate(blk, 0, Decoration::NonWritable, &[]);
+                    let (buf_var, _) = spv.global_var(StorageClass::StorageBuffer, blk);
+                    spv.decorate(buf_var, Decoration::DescriptorSet, &[0]);
+                    spv.decorate(buf_var, Decoration::Binding, &[b.slot]);
+                    let p_acc_sb = spv.ptr_type(StorageClass::StorageBuffer, acc_ty);
+                    DeclaredBias::Buffer1D { buf_var, p_acc_sb }
+                }
+            });
             DeclaredIface::GarnetTensorV1 {
                 buffers,
                 p_u64,
                 p_u32,
+                bias,
             }
         }
     }
@@ -240,12 +294,14 @@ pub fn load_args(
                 c_valid: c_true,
                 aligned16_ab,
                 c_aligned16,
+                bias: None,
             }
         }
         DeclaredIface::GarnetTensorV1 {
             buffers,
             p_u64,
             p_u32,
+            bias: decl_bias,
         } => {
             let c0 = spv.const_u32(0);
             let c1 = spv.const_u32(1);
@@ -369,6 +425,44 @@ pub fn load_args(
             let ct2 = spv.result(Op::LogicalAnd, boolt, &[c_ld_ok, c_al]);
             let c_aligned16 = spv.result(Op::LogicalAnd, boolt, &[ct1, ct2]);
 
+            let loaded_bias = decl_bias.map(|db| match db {
+                DeclaredBias::Tensor1D { buf_var } => {
+                    let load_field = |spv: &mut SpvBuilder, field: u32| {
+                        let ptr = spv.result(Op::AccessChain, *p_u64, &[buf_var, c0, field]);
+                        spv.result(Op::Load, u64t, &[ptr])
+                    };
+                    let addr = load_field(spv, c0);
+                    let ext0 = load_field(spv, c1);
+                    let s0 = load_field(spv, c17);
+                    let rank_ptr = spv.result(Op::AccessChain, *p_u32, &[buf_var, c1]);
+                    let size_ptr = spv.result(Op::AccessChain, *p_u32, &[buf_var, c2]);
+                    let rank = spv.result(Op::Load, u32t, &[rank_ptr]);
+                    let elem_sz = spv.result(Op::Load, u32t, &[size_ptr]);
+                    let exp_sz = spv.const_u32(ab);
+                    let rank_ok = spv.result(Op::IEqual, boolt, &[rank, c1]);
+                    let size_ok = spv.result(Op::IEqual, boolt, &[elem_sz, exp_sz]);
+                    let addr_nz = spv.result(Op::ULessThan, boolt, &[c0_64, addr]);
+                    let rs_ok = spv.result(Op::LogicalAnd, boolt, &[rank_ok, size_ok]);
+                    let valid = spv.result(Op::LogicalAnd, boolt, &[rs_ok, addr_nz]);
+                    let s0_ok = spv.result(Op::IEqual, boolt, &[s0, ab_64]);
+                    let rem = spv.result(Op::BitwiseAnd, u64t, &[addr, c15_64]);
+                    let al = spv.result(Op::IEqual, boolt, &[rem, c0_64]);
+                    let t1 = spv.result(Op::LogicalAnd, boolt, &[valid, s0_ok]);
+                    let aligned16 = spv.result(Op::LogicalAnd, boolt, &[t1, al]);
+                    let len = clamp_u32(spv, ext0);
+                    LoadedBias::Tensor1D {
+                        addr,
+                        len,
+                        s0_bytes: s0,
+                        valid,
+                        aligned16,
+                    }
+                }
+                DeclaredBias::Buffer1D { buf_var, p_acc_sb } => {
+                    LoadedBias::Buffer1D { buf_var, p_acc_sb }
+                }
+            });
+
             LoadedArgs {
                 a_addr: raw[0].addr,
                 b_addr: raw[1].addr,
@@ -392,6 +486,7 @@ pub fn load_args(
                 c_valid: raw[2].valid,
                 aligned16_ab,
                 c_aligned16,
+                bias: loaded_bias,
             }
         }
     }
@@ -403,15 +498,17 @@ pub fn build_meta_v3(spec: &KernelSpec) -> Value {
     let bk = spec.tile.bk(spec.ty.elem_bytes());
     let lds = spec.tile.lds_bytes();
     let tm_tag = spec.ty.tensor_matrix_tag().unwrap_or("custom");
+    let split_barrier = spec.use_split_barrier && spec.tile.tier != crate::tile::Tier::A;
     let wmma = json!({
         "version": WMMA_VERSION,
         "tier": spec.tile.tier.as_str(),
         "tile": [spec.tile.bm, spec.tile.bn, bk],
         "lds": lds,
+        "split_barrier": split_barrier,
     });
     match &spec.iface {
         Interface::GarnetTensorV1 { entry, slots } => {
-            let bindings: Vec<Value> = slots
+            let mut bindings: Vec<Value> = slots
                 .iter()
                 .enumerate()
                 .map(|(index, &slot)| {
@@ -429,6 +526,24 @@ pub fn build_meta_v3(spec: &KernelSpec) -> Value {
                     })
                 })
                 .collect();
+            if let Some(bias) = spec.bias_binding() {
+                bindings.push(json!({
+                    "kind": "StorageBuffer",
+                    "binding": bias.slot,
+                    "metal_index": bias.slot,
+                    "param_index": 3,
+                    "descriptor": { "set": 0, "binding": bias.slot, "count": 1 },
+                    "address_space": 1,
+                    "declared_size": if bias.is_tensor { 272 } else { spec.ty.acc_bytes() },
+                    "type_name": if bias.is_tensor {
+                        "garnet_tensor_descriptor_v1"
+                    } else {
+                        "garnet_bias_buffer_v1"
+                    },
+                    "access": "ReadOnly",
+                    "extent": "Unbounded",
+                }));
+            }
             json!({
                 "trimmed_from_reflection_version": 66,
                 "stage": "Kernel",

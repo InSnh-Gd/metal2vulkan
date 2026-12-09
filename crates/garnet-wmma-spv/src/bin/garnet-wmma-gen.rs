@@ -68,10 +68,15 @@ fn main() {
         let out_type = ty.out.name();
 
         for tile in ALL_TILES {
-            let swizzle_group_m = if tile.bm >= 64 { 4 } else { 0 };
+            let swizzle_group_m = if tile.bm >= 64 { 8 } else { 0 };
+            let bk_tag = if tile.bk_payload_bytes == garnet_wmma_spv::tile::BK_PAYLOAD_BYTES {
+                String::new()
+            } else {
+                format!("_k{}", tile.bk(ty.elem_bytes()))
+            };
             for (ta, tb, tr_tag) in transposes {
                 let name = format!(
-                    "{in_type}_{acc_type}_t{}_{}x{}_sg{}_{tr_tag}",
+                    "{in_type}_{acc_type}_t{}_{}x{}_sg{}{bk_tag}_{tr_tag}",
                     tile.tier.short_tag(),
                     tile.bm,
                     tile.bn,
@@ -86,6 +91,8 @@ fn main() {
                     mode: Mode::Multiply,
                     iface: Interface::VulkanPush48,
                     swizzle_group_m,
+                    epilogue: Vec::new(),
+                    use_split_barrier: false,
                 };
                 let emitted = match emit(&spec) {
                     Ok(e) => e,

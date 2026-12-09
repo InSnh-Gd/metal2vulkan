@@ -265,12 +265,13 @@ fn emit_tier_a_safe_loop(
     ctx.spv.branch_cond(cond, body, end);
 
     ctx.set_block(body);
+    let lds_a = ctx.lds_scratch();
     let a_lds_ptr = ctx
         .spv
-        .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, c0]);
+        .result(Op::AccessChain, ctx.p_uvec2_wg, &[lds_a, c0]);
     let b_lds_ptr = ctx
         .spv
-        .result(Op::AccessChain, ctx.p_uvec2_wg, &[ctx.lds_a, c_b_base]);
+        .result(Op::AccessChain, ctx.p_uvec2_wg, &[lds_a, c_b_base]);
 
     let row_shift = ctx.spv.const_u32(row_u2.trailing_zeros());
     let col_mask = ctx.spv.const_u32(row_u2 - 1);
@@ -296,7 +297,7 @@ fn emit_tier_a_safe_loop(
             let k_off = ctx.spv.result(Op::IMul, u32t, &[ku, c_elems_per_u2]);
             let kg = ctx.spv.result(Op::IAdd, u32t, &[kt, k_off]);
             ctx.stage_one_uvec2_safe(
-                ctx.lds_a,
+                lds_a,
                 u2i,
                 ctx.args.a_addr,
                 og,
@@ -338,7 +339,7 @@ fn emit_tier_a_safe_loop(
                 let kg = ctx.spv.result(Op::IAdd, u32t, &[kt, k_off]);
                 let dst = ctx.spv.result(Op::IAdd, u32t, &[c_b_base, u2i]);
                 ctx.stage_one_uvec2_safe(
-                    ctx.lds_a,
+                    lds_a,
                     dst,
                     ctx.args.b_addr,
                     og,

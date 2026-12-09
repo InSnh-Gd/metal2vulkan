@@ -40,10 +40,22 @@ pub const fn wave_origin(sg_id: u32, tile: TileCfg) -> (u32, u32) {
 
 /// LDS `uvec2` offset for `(stage, row, col_uvec2)` inside a double-buffered staged matrix.
 pub const fn lds_uvec2_offset(stage: u32, row: u32, col_uvec2: u32, rows_per_stage: u32) -> u32 {
-    (stage * rows_per_stage + row) * LDS_ROW_UVEC2 + col_uvec2
+    lds_uvec2_offset_stride(stage, row, col_uvec2, rows_per_stage, LDS_ROW_UVEC2)
+}
+
+/// LDS `uvec2` offset for `(stage, row, col_uvec2)` with explicit padded row stride in `uvec2`.
+pub const fn lds_uvec2_offset_stride(
+    stage: u32,
+    row: u32,
+    col_uvec2: u32,
+    rows_per_stage: u32,
+    row_stride_uvec2: u32,
+) -> u32 {
+    (stage * rows_per_stage + row) * row_stride_uvec2 + col_uvec2
 }
 
 /// Workgroup-uniform interior fast-path predicate.
+#[allow(clippy::too_many_arguments)]
 pub const fn is_interior(
     m0: u32,
     n0: u32,
@@ -73,7 +85,11 @@ pub struct DirectStagePlan {
 
 impl DirectStagePlan {
     pub const fn new(outer: u32, threads: u32) -> Self {
-        let chunks_per_row = BK_PAYLOAD_BYTES / 16; // 4
+        Self::new_with_bk(outer, threads, BK_PAYLOAD_BYTES)
+    }
+
+    pub const fn new_with_bk(outer: u32, threads: u32, bk_payload_bytes: u32) -> Self {
+        let chunks_per_row = bk_payload_bytes / 16; // 4 for 64 B, 8 for 128 B
         let total_chunks = outer * chunks_per_row;
         let iters = total_chunks / threads;
         Self {
@@ -114,7 +130,16 @@ pub struct TransposeStagePlan {
 
 impl TransposeStagePlan {
     pub const fn new(outer: u32, elem_bytes: u32, threads: u32) -> Self {
-        let bk = BK_PAYLOAD_BYTES / elem_bytes;
+        Self::new_with_bk(outer, elem_bytes, threads, BK_PAYLOAD_BYTES)
+    }
+
+    pub const fn new_with_bk(
+        outer: u32,
+        elem_bytes: u32,
+        threads: u32,
+        bk_payload_bytes: u32,
+    ) -> Self {
+        let bk = bk_payload_bytes / elem_bytes;
         let (blk_outer, blk_k) = if elem_bytes == 2 {
             (4, 4)
         } else if outer >= threads {
@@ -268,20 +293,25 @@ mod tests {
             }
             for outer in [tile.bm, tile.bn] {
                 // Direct staging
-                let dp = DirectStagePlan::new(outer, tile.threads());
+                let dp = DirectStagePlan::new_with_bk(outer, tile.threads(), tile.bk_payload_bytes);
                 let mut seen = BTreeSet::new();
                 for tid in 0..tile.threads() {
                     for it in 0..dp.iters {
                         let (r, c) = dp.coords(tid, it);
-                        assert!(r < outer && c < 4);
+                        assert!(r < outer && c < dp.chunks_per_row);
                         assert!(seen.insert((r, c)));
                     }
                 }
-                assert_eq!(seen.len(), (outer * 4) as usize);
+                assert_eq!(seen.len(), (outer * dp.chunks_per_row) as usize);
 
                 // Transposed staging for both 16-bit and 8-bit
                 for elem_bytes in [1u32, 2u32] {
-                    let tp = TransposeStagePlan::new(outer, elem_bytes, tile.threads());
+                    let tp = TransposeStagePlan::new_with_bk(
+                        outer,
+                        elem_bytes,
+                        tile.threads(),
+                        tile.bk_payload_bytes,
+                    );
                     assert!(tp.active_waves >= 1 && tp.active_waves <= tile.simdgroups);
                     assert_eq!(tp.total_blocks, tp.active_waves * 32 * tp.iters);
                     let mut seen = BTreeSet::new();
@@ -305,12 +335,9 @@ mod tests {
     #[test]
     fn bit_transposes_match_element_transpose() {
         // 4x4 u16
-        let mut mat16 = [[0u16; 4]; 4];
-        for r in 0..4 {
-            for c in 0..4 {
-                mat16[r][c] = (0x1000 + r * 0x100 + c * 0x11) as u16;
-            }
-        }
+        let mat16: [[u16; 4]; 4] = std::array::from_fn(|r| {
+            std::array::from_fn(|c| (0x1000 + r * 0x100 + c * 0x11) as u16)
+        });
         let rows16 = std::array::from_fn(|r| {
             [
                 u32::from(mat16[r][0]) | (u32::from(mat16[r][1]) << 16),
@@ -331,12 +358,8 @@ mod tests {
         }
 
         // 8x8 u8
-        let mut mat8 = [[0u8; 8]; 8];
-        for r in 0..8 {
-            for c in 0..8 {
-                mat8[r][c] = ((r * 13 + c * 7 + 1) & 0xFF) as u8;
-            }
-        }
+        let mat8: [[u8; 8]; 8] =
+            std::array::from_fn(|r| std::array::from_fn(|c| ((r * 13 + c * 7 + 1) & 0xFF) as u8));
         let rows8 = std::array::from_fn(|r| {
             [
                 u32::from_le_bytes([mat8[r][0], mat8[r][1], mat8[r][2], mat8[r][3]]),
