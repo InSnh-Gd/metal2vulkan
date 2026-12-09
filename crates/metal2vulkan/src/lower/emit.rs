@@ -1253,6 +1253,15 @@ impl<'a> Emitter<'a> {
         for (var, x) in copies {
             Self::store_var(fb, var, x)?;
         }
+        if reload {
+            let mut wmma_reads: Vec<ValueId> = Vec::new();
+            simd::wmma_coalesce::block_end_reads(&self.cx.plan.families.simd.wmma, b, |r| {
+                wmma_reads.push(r);
+            });
+            for r in wmma_reads {
+                self.ensure(fb, r)?;
+            }
+        }
         simd::wmma_coalesce::on_block_end(&mut self.cx, fb, b)?;
         Ok(())
     }
@@ -1334,6 +1343,13 @@ impl<'a> Emitter<'a> {
         for (idx, &(id, v)) in seq.iter().enumerate() {
             if reload {
                 self.ensure_operands(fb, id)?;
+                let mut wmma_reads: Vec<ValueId> = Vec::new();
+                simd::wmma_coalesce::inst_reads(&self.cx.plan.families.simd.wmma, id, |r| {
+                    wmma_reads.push(r);
+                });
+                for r in wmma_reads {
+                    self.ensure(fb, r)?;
+                }
             }
             if let simd::wmma_coalesce::WmmaEmitResult::Handled(defined) =
                 simd::wmma_coalesce::try_emit_inst(&mut self.cx, fb, id)?
@@ -1435,7 +1451,16 @@ impl<'a> Emitter<'a> {
                 .phis
                 .get(&b.raw())
                 .is_some_and(|ps| ps.iter().any(|v| vars.demoted_var(*v).is_some()));
-        if seg.is_empty() && !phis && !last {
+        let has_unpack = first
+            && self
+                .cx
+                .plan
+                .families
+                .simd
+                .wmma
+                .unpack_at_entry
+                .contains_key(&b);
+        if seg.is_empty() && !phis && !last && !has_unpack {
             return Ok(());
         }
         let mark = self.cx.mark();
@@ -1445,6 +1470,11 @@ impl<'a> Emitter<'a> {
             live,
             Box::new(move |fb, em: &mut Self| {
                 em.cx.on_spine(fb);
+                if has_unpack {
+                    for (dv, sv) in simd::wmma_coalesce::on_block_entry(&mut em.cx, fb, b)? {
+                        em.finish_value(fb, dv, sv, vars)?;
+                    }
+                }
                 if phis {
                     em.phi_loads(b, fb, vars, true)?;
                 }
@@ -1461,6 +1491,7 @@ impl<'a> Emitter<'a> {
             None,
         )?;
         self.cx.unwind(mark);
+        self.cx.wmma.open_block();
         self.cx.on_spine(fb);
         Ok(())
     }

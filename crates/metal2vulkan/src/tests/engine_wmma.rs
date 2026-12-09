@@ -1177,3 +1177,648 @@ fn wmma_mlx_fpext_widened_half_and_bfloat_direct_and_qmm_validate() {
     assert_spirv_val_vk13(&words_mix, "mlx_qmm_fpext_mixed_fallback");
     assert!(!spirv_dis(&words_mix).contains("OpCooperativeMatrixMulAddKHR"));
 }
+
+#[test]
+fn wmma_mlx_steel_predicated_epilogue_lcssa_multiblock_loop_validates() {
+    let _guard = WMMA_ENV_LOCK.read().unwrap();
+    let prof = rdna4_wmma_profile(DevicePolicy::default());
+
+    // Realistic MLX `steel_gemm_fused` kernel combining:
+    // - Guarded K-loop (`if (k_iters > 0)` -> `preheader` -> loop vs bypass to `exit`),
+    // - Multi-block K-loop body (`k_header` -> internal diamond `k_fast`/`k_safe` -> `k_mac` -> `k_latch`),
+    // - LCSSA / guarded-loop merge `Phi`s at `exit` (`[ %zero, %entry ], [ %mXX_1, %k_latch ]`),
+    // - Divergent boundary-guarded epilogue (`if (tid < edge_limit)` with `air.wg.barrier`),
+    //   which enables `plan.families.simd.predication.is_some()` for the whole kernel,
+    // - Multi-block post-loop epilogue (`epilogue_edge` & `epilogue_fast` both consuming `cXX.lcssa`).
+    let ir = format!(
+        r#"{AIR_HEADER}
+@tg_a = internal addrspace(3) global [256 x half] undef, align 16
+@tg_b = internal addrspace(3) global [256 x half] undef, align 16
+@tg_tmp = internal addrspace(3) global [32 x float] undef, align 16
+
+define void @mlx_steel_predicated(ptr addrspace(1) noundef readonly %in_a, ptr addrspace(1) noundef readonly %in_b, ptr addrspace(1) noundef writeonly %out_c, ptr addrspace(2) noundef readonly %params, i32 noundef %tid) local_unnamed_addr #0 {{
+entry:
+  %tid64 = zext i32 %tid to i64
+  %k_iters = load i32, ptr addrspace(2) %params, align 4
+  %p_edge = getelementptr inbounds i32, ptr addrspace(2) %params, i64 1
+  %edge_limit = load i32, ptr addrspace(2) %p_edge, align 4
+  %zero = tail call fast <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float 0.0) #0
+  %has_k = icmp sgt i32 %k_iters, 0
+  br i1 %has_k, label %preheader, label %exit
+
+preheader:
+  br label %k_header
+
+k_header:
+  %k = phi i32 [ 0, %preheader ], [ %k_next, %k_latch ]
+  %c00 = phi <64 x float> [ %zero, %preheader ], [ %m00_1, %k_latch ]
+  %c01 = phi <64 x float> [ %zero, %preheader ], [ %m01_1, %k_latch ]
+  %c10 = phi <64 x float> [ %zero, %preheader ], [ %m10_1, %k_latch ]
+  %c11 = phi <64 x float> [ %zero, %preheader ], [ %m11_1, %k_latch ]
+  %k_even = and i32 %k, 1
+  %is_even = icmp eq i32 %k_even, 0
+  br i1 %is_even, label %k_load_fast, label %k_load_safe
+
+k_load_fast:
+  %pa_in = getelementptr inbounds half, ptr addrspace(1) %in_a, i64 %tid64
+  %va = load half, ptr addrspace(1) %pa_in, align 2
+  %pa_tg = getelementptr inbounds [256 x half], ptr addrspace(3) @tg_a, i64 0, i64 %tid64
+  store half %va, ptr addrspace(3) %pa_tg, align 2
+  br label %k_mac
+
+k_load_safe:
+  %pb_in = getelementptr inbounds half, ptr addrspace(1) %in_b, i64 %tid64
+  %vb = load half, ptr addrspace(1) %pb_in, align 2
+  %pb_tg = getelementptr inbounds [256 x half], ptr addrspace(3) @tg_b, i64 0, i64 %tid64
+  store half %vb, ptr addrspace(3) %pb_tg, align 2
+  br label %k_mac
+
+k_mac:
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %a00 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>) #2
+  %a01 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>) #2
+  %a10 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>) #2
+  %a11 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_a, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>) #2
+
+  %b00 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>) #2
+  %b01 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>) #2
+  %b10 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>) #2
+  %b11 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) @tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>) #2
+
+  %m00_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a00, <64 x half> %b00, <64 x float> %c00) #0
+  %m00_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a01, <64 x half> %b10, <64 x float> %m00_0) #0
+  %m01_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a00, <64 x half> %b01, <64 x float> %c01) #0
+  %m01_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a01, <64 x half> %b11, <64 x float> %m01_0) #0
+  %m10_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a10, <64 x half> %b00, <64 x float> %c10) #0
+  %m10_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a11, <64 x half> %b10, <64 x float> %m10_0) #0
+  %m11_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a10, <64 x half> %b01, <64 x float> %c11) #0
+  %m11_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a11, <64 x half> %b11, <64 x float> %m11_0) #0
+  br label %k_latch
+
+k_latch:
+  %k_next = add nuw nsw i32 %k, 1
+  %cont = icmp slt i32 %k_next, %k_iters
+  br i1 %cont, label %k_header, label %exit
+
+exit:
+  %c00.lcssa = phi <64 x float> [ %zero, %entry ], [ %m00_1, %k_latch ]
+  %c01.lcssa = phi <64 x float> [ %zero, %entry ], [ %m01_1, %k_latch ]
+  %c10.lcssa = phi <64 x float> [ %zero, %entry ], [ %m10_1, %k_latch ]
+  %c11.lcssa = phi <64 x float> [ %zero, %entry ], [ %m11_1, %k_latch ]
+  ; Divergent per-thread branch with a workgroup barrier -> forces `predication.is_some()`!
+  %is_edge = icmp ult i32 %tid, %edge_limit
+  br i1 %is_edge, label %epilogue_edge, label %epilogue_fast
+
+epilogue_edge:
+  %e0 = extractelement <64 x float> %c00.lcssa, i64 0
+  %e1 = extractelement <64 x float> %c01.lcssa, i64 0
+  %s0 = fadd fast float %e0, %e1
+  %tid_m = and i32 %tid, 31
+  %tid_m64 = zext i32 %tid_m to i64
+  %ptmp = getelementptr inbounds [32 x float], ptr addrspace(3) @tg_tmp, i64 0, i64 %tid_m64
+  store float %s0, ptr addrspace(3) %ptmp, align 4
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %vtmp = load float, ptr addrspace(3) %ptmp, align 4
+  %pout0 = getelementptr inbounds float, ptr addrspace(1) %out_c, i64 %tid64
+  store float %vtmp, ptr addrspace(1) %pout0, align 4
+  br label %done
+
+epilogue_fast:
+  %f0 = extractelement <64 x float> %c10.lcssa, i64 0
+  %f1 = extractelement <64 x float> %c11.lcssa, i64 0
+  %s1 = fadd fast float %f0, %f1
+  %pout1 = getelementptr inbounds float, ptr addrspace(1) %out_c, i64 %tid64
+  store float %s1, ptr addrspace(1) %pout1, align 4
+  br label %done
+
+done:
+  ret void
+}}
+
+declare void @air.wg.barrier(i32, i32) #0
+declare <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float) #0
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3), <2 x i64>, <2 x i64>, <2 x i64>) #2
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half>, <64 x half>, <64 x float>) #0
+
+!air.kernel = !{{!10}}
+!10 = !{{ptr @mlx_steel_predicated, !11, !12}}
+!11 = !{{}}
+!12 = !{{!13, !14, !15, !16, !17}}
+!13 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"a"}}
+!14 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"b"}}
+!15 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}}
+!16 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"params"}}
+!17 = !{{i32 4, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+{AIR_FOOTER_COMMON}
+"#
+    );
+    let Some(bc) = assemble_ir(&ir) else { return };
+    let (art, plan, _) =
+        compile_kept(&bc, "mlx_steel_predicated", &prof).expect("compile mlx_steel_predicated");
+    assert!(
+        plan.families.simd.predication.is_some(),
+        "test must exercise predication.is_some() on a divergent epilogue barrier"
+    );
+    assert_eq!(
+        plan.families.simd.wmma.loop_accs.len(),
+        1,
+        "expected 1 loop_acc across guarded multi-block K-loop + LCSSA phis; plan={:#?}",
+        plan.families.simd.wmma
+    );
+    assert_eq!(plan.families.simd.wmma.quads.len(), 1);
+    let (_, words) = link_and_validate(&art, &prof).expect("link mlx_steel_predicated");
+    assert_spirv_val_vk13(&words, "mlx_steel_predicated");
+    let dis = spirv_dis(&words);
+    assert!(
+        dis.contains("OpCooperativeMatrixMulAddKHR"),
+        "expected WMMA inside uniform K-loop despite predicated epilogue:\n{dis}"
+    );
+    assert!(dis.contains("OpCooperativeMatrixLoadKHR"));
+}
+
+#[test]
+fn wmma_mlx_dynamic_threadgroup_zero_scratch_and_capped_lds_validates() {
+    let _guard = WMMA_ENV_LOCK.read().unwrap();
+    let prof = rdna4_wmma_profile(DevicePolicy::default());
+
+    // 1. Dynamic `[[threadgroup(0)]]` (`!tg.regions.is_empty()`) with zero-scratch direct loads,
+    //    guarded LCSSA K-loop, and direct device store -> MUST coalesce with 0 extra scratch!
+    let ir_dyn_tg = format!(
+        r#"{AIR_HEADER}
+define void @mlx_dyn_tg(ptr addrspace(3) noundef %tg_buf, ptr addrspace(1) noundef readonly %in_a, ptr addrspace(1) noundef writeonly %out_c, ptr addrspace(2) noundef readonly %params, i32 noundef %tid) local_unnamed_addr #0 {{
+entry:
+  %tid64 = zext i32 %tid to i64
+  %k_iters = load i32, ptr addrspace(2) %params, align 4
+  %zero = tail call fast <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float 0.0) #0
+  %tg_b = getelementptr inbounds half, ptr addrspace(3) %tg_buf, i64 256
+  %has_k = icmp sgt i32 %k_iters, 0
+  br i1 %has_k, label %k_loop, label %exit
+
+k_loop:
+  %k = phi i32 [ 0, %entry ], [ %k_next, %k_loop ]
+  %c00 = phi <64 x float> [ %zero, %entry ], [ %m00_1, %k_loop ]
+  %c01 = phi <64 x float> [ %zero, %entry ], [ %m01_1, %k_loop ]
+  %c10 = phi <64 x float> [ %zero, %entry ], [ %m10_1, %k_loop ]
+  %c11 = phi <64 x float> [ %zero, %entry ], [ %m11_1, %k_loop ]
+
+  %pa_in = getelementptr inbounds half, ptr addrspace(1) %in_a, i64 %tid64
+  %va = load half, ptr addrspace(1) %pa_in, align 2
+  %pa_tg = getelementptr inbounds half, ptr addrspace(3) %tg_buf, i64 %tid64
+  store half %va, ptr addrspace(3) %pa_tg, align 2
+  %pb_tg = getelementptr inbounds half, ptr addrspace(3) %tg_b, i64 %tid64
+  store half %va, ptr addrspace(3) %pb_tg, align 2
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+
+  %a00 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_buf, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>) #2
+  %a01 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_buf, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>) #2
+  %a10 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_buf, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>) #2
+  %a11 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_buf, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>) #2
+
+  %b00 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>) #2
+  %b01 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>) #2
+  %b10 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>) #2
+  %b11 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %tg_b, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>) #2
+
+  %m00_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a00, <64 x half> %b00, <64 x float> %c00) #0
+  %m00_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a01, <64 x half> %b10, <64 x float> %m00_0) #0
+  %m01_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a00, <64 x half> %b01, <64 x float> %c01) #0
+  %m01_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a01, <64 x half> %b11, <64 x float> %m01_0) #0
+  %m10_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a10, <64 x half> %b00, <64 x float> %c10) #0
+  %m10_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a11, <64 x half> %b10, <64 x float> %m10_0) #0
+  %m11_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a10, <64 x half> %b01, <64 x float> %c11) #0
+  %m11_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a11, <64 x half> %b11, <64 x float> %m11_0) #0
+
+  %k_next = add nuw nsw i32 %k, 1
+  %cont = icmp slt i32 %k_next, %k_iters
+  br i1 %cont, label %k_loop, label %exit
+
+exit:
+  %c00.out = phi <64 x float> [ %zero, %entry ], [ %m00_1, %k_loop ]
+  %c01.out = phi <64 x float> [ %zero, %entry ], [ %m01_1, %k_loop ]
+  %c10.out = phi <64 x float> [ %zero, %entry ], [ %m10_1, %k_loop ]
+  %c11.out = phi <64 x float> [ %zero, %entry ], [ %m11_1, %k_loop ]
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %c00.out, ptr addrspace(1) %out_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>) #1
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %c01.out, ptr addrspace(1) %out_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>) #1
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %c10.out, ptr addrspace(1) %out_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>) #1
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %c11.out, ptr addrspace(1) %out_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>) #1
+  ret void
+}}
+
+declare void @air.wg.barrier(i32, i32) #0
+declare <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float) #0
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3), <2 x i64>, <2 x i64>, <2 x i64>) #2
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half>, <64 x half>, <64 x float>) #0
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addrspace(1), <2 x i64>, <2 x i64>, <2 x i64>) #1
+
+!air.kernel = !{{!10}}
+!10 = !{{ptr @mlx_dyn_tg, !11, !12}}
+!11 = !{{}}
+!12 = !{{!13, !14, !15, !16, !17}}
+!13 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"tg_buf"}}
+!14 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"a"}}
+!15 = !{{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}}
+!16 = !{{i32 3, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"params"}}
+!17 = !{{i32 4, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+{AIR_FOOTER_COMMON}
+"#
+    );
+    let Some(bc_dyn) = assemble_ir(&ir_dyn_tg) else {
+        return;
+    };
+    let (art_dyn, plan_dyn, _) =
+        compile_kept(&bc_dyn, "mlx_dyn_tg", &prof).expect("compile dyn_tg");
+    assert_eq!(plan_dyn.families.simd.wmma.quads.len(), 1);
+    assert_eq!(plan_dyn.families.simd.wmma.loop_accs.len(), 1);
+    assert_eq!(
+        plan_dyn.families.simd.wmma.scratch_words_per_sg, 0,
+        "dynamic [[threadgroup(0)]] direct WMMA must require 0 extra scratch; plan={:#?}",
+        plan_dyn.families.simd.wmma
+    );
+    let (_, words_dyn) = link_and_validate(&art_dyn, &prof).expect("link dyn_tg");
+    assert_spirv_val_vk13(&words_dyn, "mlx_dyn_tg_zero_scratch");
+    let dis_dyn = spirv_dis(&words_dyn);
+    assert!(dis_dyn.contains("OpCooperativeMatrixMulAddKHR"));
+    assert!(dis_dyn.contains("OpCooperativeMatrixLoadKHR"));
+    assert!(dis_dyn.contains("OpCooperativeMatrixStoreKHR"));
+
+    // 2. Large static LDS (40 KiB `As`+`Bs`, NO `work_group_size` metadata -> `max_sg = 32` would
+    //    blow 64 KiB uncapped!) with register-staged `qmm` -> MUST succeed with capped-slot
+    //    scratch (`scratch_slot_cap = Some(cap)` where `40 KiB + cap * 1 KiB <= 64 KiB`)!
+    let ir_40k = make_qmm_register_ir("half", "f16", 10240); // 40,960 bytes static LDS
+    let Some(bc_40k) = assemble_ir(&ir_40k) else {
+        return;
+    };
+    let (art_40k, plan_40k, _) =
+        compile_kept(&bc_40k, "qmm_dequant", &prof).expect("compile 40k capped");
+    assert_eq!(
+        plan_40k.families.simd.wmma.quads.len(),
+        1,
+        "40 KiB static LDS + capped scratch must coalesce; plan={:#?}",
+        plan_40k.families.simd.wmma
+    );
+    assert_eq!(plan_40k.families.simd.wmma.scratch_words_per_sg, 256);
+    assert!(
+        plan_40k
+            .families
+            .simd
+            .wmma
+            .scratch_slot_cap
+            .is_some_and(|cap| (8..=24).contains(&cap)),
+        "expected capped scratch slots in 8..=24 for 40 KiB static LDS; got {:?}",
+        plan_40k.families.simd.wmma.scratch_slot_cap
+    );
+    let (_, words_40k) = link_and_validate(&art_40k, &prof).expect("link 40k capped");
+    assert_spirv_val_vk13(&words_40k, "qmm_40k_capped_lds");
+    let dis_40k = spirv_dis(&words_40k);
+    assert!(dis_40k.contains("OpCooperativeMatrixMulAddKHR"));
+    assert!(dis_40k.contains("BuiltIn SubgroupId"));
+}
+
+#[test]
+fn wmma_mlx_phi_select_tg_ptrs_and_cross_block_fpext_and_private_spill_validates() {
+    let _guard = WMMA_ENV_LOCK.read().unwrap();
+    let prof = rdna4_wmma_profile(DevicePolicy::default());
+
+    // Exercises Blocker 3:
+    // - LSR-split parallel loop-carried pointer `Phi`s (`%pa00..%pa11`) advancing by stride each iter,
+    // - Double-buffered ping-pong `Select` pointers (`%pb00..%pb11`) on the same condition `%flip`,
+    // - Cross-block `Load8x8<half>` + `fpext <64 x half> to <64 x float>` in dominating `k_load`
+    //   feeding `<64 x float>` MACs in `k_mac`,
+    // - Private stack `alloca` spill interleaved between `a00` and `a11` loads,
+    // - Un-CSE'd duplicate `Load8x8` (`%a00_dup`) sharing identical address with `%a00_16`.
+    let ir = format!(
+        r#"{AIR_HEADER}
+@tg_a = internal addrspace(3) global [512 x half] undef, align 16
+@tg_b0 = internal addrspace(3) global [256 x half] undef, align 16
+@tg_b1 = internal addrspace(3) global [256 x half] undef, align 16
+@tg_c = internal addrspace(3) global [256 x float] undef, align 16
+
+define void @mlx_phi_select_fpext(ptr addrspace(1) noundef readonly %in_a, ptr addrspace(1) noundef writeonly %out_c, i32 noundef %tid) local_unnamed_addr #0 {{
+entry:
+  %spill = alloca float, align 4
+  %tid64 = zext i32 %tid to i64
+  %pa_in = getelementptr inbounds half, ptr addrspace(1) %in_a, i64 %tid64
+  %va = load half, ptr addrspace(1) %pa_in, align 2
+  %pa_tg = getelementptr inbounds [512 x half], ptr addrspace(3) @tg_a, i64 0, i64 %tid64
+  store half %va, ptr addrspace(3) %pa_tg, align 2
+  %pb0_tg = getelementptr inbounds [256 x half], ptr addrspace(3) @tg_b0, i64 0, i64 %tid64
+  store half %va, ptr addrspace(3) %pb0_tg, align 2
+  %pb1_tg = getelementptr inbounds [256 x half], ptr addrspace(3) @tg_b1, i64 0, i64 %tid64
+  store half %va, ptr addrspace(3) %pb1_tg, align 2
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %zero = tail call fast <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float 0.0) #0
+  %pa00.init = getelementptr inbounds [512 x half], ptr addrspace(3) @tg_a, i64 0, i64 0
+  %pa01.init = getelementptr inbounds [512 x half], ptr addrspace(3) @tg_a, i64 0, i64 8
+  %pa10.init = getelementptr inbounds [512 x half], ptr addrspace(3) @tg_a, i64 0, i64 256
+  %pa11.init = getelementptr inbounds [512 x half], ptr addrspace(3) @tg_a, i64 0, i64 264
+  br label %k_load
+
+k_load:
+  %k = phi i32 [ 0, %entry ], [ %k_next, %k_mac ]
+  %c00 = phi <64 x float> [ %zero, %entry ], [ %m00_1, %k_mac ]
+  %c01 = phi <64 x float> [ %zero, %entry ], [ %m01_1, %k_mac ]
+  %c10 = phi <64 x float> [ %zero, %entry ], [ %m10_1, %k_mac ]
+  %c11 = phi <64 x float> [ %zero, %entry ], [ %m11_1, %k_mac ]
+
+  ; 4 LSR-split parallel pointer Phis into `@tg_a` (stride=32 halfs, advancing by +16 halfs/iter):
+  %pa00 = phi ptr addrspace(3) [ %pa00.init, %entry ], [ %pa00.next, %k_mac ]
+  %pa01 = phi ptr addrspace(3) [ %pa01.init, %entry ], [ %pa01.next, %k_mac ]
+  %pa10 = phi ptr addrspace(3) [ %pa10.init, %entry ], [ %pa10.next, %k_mac ]
+  %pa11 = phi ptr addrspace(3) [ %pa11.init, %entry ], [ %pa11.next, %k_mac ]
+
+  ; Double-buffered ping-pong `select` pointers for B:
+  %k_bit = and i32 %k, 1
+  %flip = icmp eq i32 %k_bit, 0
+  %pb00 = select i1 %flip, ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b0, i64 0, i64 0), ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b1, i64 0, i64 0)
+  %pb01 = select i1 %flip, ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b0, i64 0, i64 8), ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b1, i64 0, i64 8)
+  %pb10 = select i1 %flip, ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b0, i64 0, i64 128), ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b1, i64 0, i64 128)
+  %pb11 = select i1 %flip, ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b0, i64 0, i64 136), ptr addrspace(3) getelementptr inbounds ([256 x half], ptr addrspace(3) @tg_b1, i64 0, i64 136)
+
+  ; Load A + private alloca spill between loads + duplicate Load8x8 + cross-block fpext:
+  %a00_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pa00, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 32>, <2 x i64> zeroinitializer) #2
+  store float 1.0, ptr %spill, align 4
+  %a01_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pa01, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 32>, <2 x i64> zeroinitializer) #2
+  %a10_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pa10, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 32>, <2 x i64> zeroinitializer) #2
+  %a11_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pa11, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 32>, <2 x i64> zeroinitializer) #2
+
+  %a00 = fpext <64 x half> %a00_16 to <64 x float>
+  %a01 = fpext <64 x half> %a01_16 to <64 x float>
+  %a10 = fpext <64 x half> %a10_16 to <64 x float>
+  %a11 = fpext <64 x half> %a11_16 to <64 x float>
+
+  %b00_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pb00, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 16>, <2 x i64> zeroinitializer) #2
+  %b01_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pb01, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 16>, <2 x i64> zeroinitializer) #2
+  %b10_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pb10, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 16>, <2 x i64> zeroinitializer) #2
+  %b11_16 = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) %pb11, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 16>, <2 x i64> zeroinitializer) #2
+
+  %b00 = fpext <64 x half> %b00_16 to <64 x float>
+  %b01 = fpext <64 x half> %b01_16 to <64 x float>
+  %b10 = fpext <64 x half> %b10_16 to <64 x float>
+  %b11 = fpext <64 x half> %b11_16 to <64 x float>
+  br label %k_mac
+
+k_mac:
+  %m00_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a00, <64 x float> %b00, <64 x float> %c00) #0
+  %m00_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a01, <64 x float> %b10, <64 x float> %m00_0) #0
+  %m01_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a00, <64 x float> %b01, <64 x float> %c01) #0
+  %m01_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a01, <64 x float> %b11, <64 x float> %m01_0) #0
+  %m10_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a10, <64 x float> %b00, <64 x float> %c10) #0
+  %m10_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a11, <64 x float> %b10, <64 x float> %m10_0) #0
+  %m11_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a10, <64 x float> %b01, <64 x float> %c11) #0
+  %m11_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a11, <64 x float> %b11, <64 x float> %m11_0) #0
+
+  %pa00.next = getelementptr inbounds half, ptr addrspace(3) %pa00, i64 16
+  %pa01.next = getelementptr inbounds half, ptr addrspace(3) %pa01, i64 16
+  %pa10.next = getelementptr inbounds half, ptr addrspace(3) %pa10, i64 16
+  %pa11.next = getelementptr inbounds half, ptr addrspace(3) %pa11, i64 16
+  %k_next = add nuw nsw i32 %k, 1
+  %cont = icmp ult i32 %k_next, 2
+  br i1 %cont, label %k_load, label %exit
+
+exit:
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m00_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 0>) #1
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m01_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 0>) #1
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m10_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 0, i64 8>) #1
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %m11_1, ptr addrspace(3) @tg_c, <2 x i64> <i64 16, i64 16>, <2 x i64> <i64 1, i64 16>, <2 x i64> <i64 8, i64 8>) #1
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %spv = load float, ptr %spill, align 4
+  %pc_tg = getelementptr inbounds [256 x float], ptr addrspace(3) @tg_c, i64 0, i64 %tid64
+  %vc = load float, ptr addrspace(3) %pc_tg, align 4
+  %sum = fadd fast float %vc, %spv
+  %pout = getelementptr inbounds float, ptr addrspace(1) %out_c, i64 %tid64
+  store float %sum, ptr addrspace(1) %pout, align 4
+  ret void
+}}
+
+declare void @air.wg.barrier(i32, i32) #0
+declare <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float) #0
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3), <2 x i64>, <2 x i64>, <2 x i64>) #2
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float>, <64 x float>, <64 x float>) #0
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float>, ptr addrspace(3), <2 x i64>, <2 x i64>, <2 x i64>) #1
+
+!air.kernel = !{{!10}}
+!10 = !{{ptr @mlx_phi_select_fpext, !11, !12}}
+!11 = !{{}}
+!12 = !{{!13, !14, !15}}
+!13 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"a"}}
+!14 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}}
+!15 = !{{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+{AIR_FOOTER_COMMON}
+"#
+    );
+    let Some(bc) = assemble_ir(&ir) else { return };
+    let (art, plan, _) =
+        compile_kept(&bc, "mlx_phi_select_fpext", &prof).expect("compile mlx_phi_select_fpext");
+    assert_eq!(plan.families.simd.wmma.quads.len(), 1);
+    assert_eq!(plan.families.simd.wmma.loop_accs.len(), 1);
+    assert_eq!(
+        plan.families.simd.wmma.direct_loads.len(),
+        2,
+        "expected both Phi-stepped A and Select-buffered B to unwrap cross-block fpext into DirectLoad; plan={:#?}",
+        plan.families.simd.wmma
+    );
+    assert_eq!(
+        plan.families.simd.wmma.scratch_words_per_sg, 0,
+        "direct cross-block fpext + Phi/Select pointers must allocate 0 extra scratch; plan={:#?}",
+        plan.families.simd.wmma
+    );
+    let (_, words) = link_and_validate(&art, &prof).expect("link mlx_phi_select_fpext");
+    assert_spirv_val_vk13(&words, "mlx_phi_select_fpext");
+    let dis = spirv_dis(&words);
+    assert!(dis.contains("OpCooperativeMatrixMulAddKHR"));
+    assert!(dis.contains("OpCooperativeMatrixLoadKHR"));
+    assert!(dis.contains("OpCooperativeMatrixStoreKHR"));
+}
+
+/// Build an MLX `qmm4`-style kernel where activations `A` are `fpext`ed 16-bit floats and weights
+/// `B` are register-dequantized in `f32` (`uitofp(w & 15) * scale + bias` / `fma`), or a negative
+/// true-`f32` variant that MUST NOT coalesce.
+fn make_mlx_qmm4_dequant_ir(mode: &str) -> String {
+    let (extra_decls, setup_ab) = match mode {
+        "qmm4_f16" => (
+            "declare float @air.fma.f32(float, float, float) #0",
+            r#"
+  %pa = getelementptr inbounds half, ptr addrspace(1) %in_a, i64 %tid64
+  %ha0 = load half, ptr addrspace(1) %pa, align 2
+  %ha1 = fadd fast half %ha0, %ha0
+  %fa0 = fpext half %ha0 to float
+  %fa1 = fpext half %ha1 to float
+
+  %pw = getelementptr inbounds i32, ptr addrspace(1) %in_w, i64 %tid64
+  %packed = load i32, ptr addrspace(1) %pw, align 4
+  %w0_i = and i32 %packed, 15
+  %w1_s = lshr i32 %packed, 28
+  %w0_f = uitofp i32 %w0_i to float
+  %w1_f = uitofp i32 %w1_s to float
+  %ps = getelementptr inbounds half, ptr addrspace(1) %in_scales, i64 %tid64
+  %scale_h = load half, ptr addrspace(1) %ps, align 2
+  %scale_f = fpext half %scale_h to float
+  %bias_f = fpext half %ha0 to float
+  %mul0 = fmul fast float %w0_f, %scale_f
+  %fb0 = fadd fast float %mul0, %bias_f
+  %fb1 = tail call fast float @air.fma.f32(float %w1_f, float %scale_f, float %bias_f) #0
+"#,
+        ),
+        "qmm4_bf16_emulated" => (
+            "",
+            r#"
+  %pw = getelementptr inbounds i32, ptr addrspace(1) %in_w, i64 %tid64
+  %packed = load i32, ptr addrspace(1) %pw, align 4
+  ; Emulated bfloat16 activations via `shl 16` and `and 0xFFFF0000`:
+  %a_lo_i = shl i32 %packed, 16
+  %a_hi_i = and i32 %packed, -65536
+  %fa0 = bitcast i32 %a_lo_i to float
+  %fa1 = bitcast i32 %a_hi_i to float
+
+  ; 4-bit quantized weights dequantized with emulated bf16 scale + bias:
+  %w0_i = and i32 %packed, 15
+  %w1_i = lshr i32 %packed, 24
+  %w0_f = uitofp i32 %w0_i to float
+  %w1_f = uitofp i32 %w1_i to float
+  %fb0_m = fmul fast float %w0_f, %fa0
+  %fb0 = fadd fast float %fb0_m, %fa1
+  %fb1_m = fmul fast float %w1_f, %fa1
+  %fb1 = fadd fast float %fb1_m, %fa0
+"#,
+        ),
+        "true_f32_reject" => (
+            "",
+            r#"
+  %pa = getelementptr inbounds half, ptr addrspace(1) %in_a, i64 %tid64
+  %ha0 = load half, ptr addrspace(1) %pa, align 2
+  %fa0 = fpext half %ha0 to float
+  %fa1 = fpext half %ha0 to float
+
+  ; True f32 weight loaded from buffer -> MUST NOT narrow to f16 WMMA!
+  %pw_f = getelementptr inbounds float, ptr addrspace(1) %in_w, i64 %tid64
+  %wf = load float, ptr addrspace(1) %pw_f, align 4
+  %fb0 = fmul fast float %wf, %fa0
+  %fb1 = fadd fast float %wf, %fa1
+"#,
+        ),
+        "unbounded_int_reject" => (
+            "",
+            r#"
+  %pa = getelementptr inbounds half, ptr addrspace(1) %in_a, i64 %tid64
+  %ha0 = load half, ptr addrspace(1) %pa, align 2
+  %fa0 = fpext half %ha0 to float
+  %fa1 = fpext half %ha0 to float
+
+  ; Unbounded 32-bit `uitofp i32` (not <=8 bits!) -> MUST NOT narrow to f16 WMMA!
+  %pw = getelementptr inbounds i32, ptr addrspace(1) %in_w, i64 %tid64
+  %big_i = load i32, ptr addrspace(1) %pw, align 4
+  %big_f = uitofp i32 %big_i to float
+  %fb0 = fmul fast float %big_f, %fa0
+  %fb1 = fadd fast float %big_f, %fa1
+"#,
+        ),
+        _ => unreachable!(),
+    };
+
+    format!(
+        r#"{AIR_HEADER}
+define void @mlx_qmm4(ptr addrspace(1) noundef readonly %in_a, ptr addrspace(1) noundef readonly %in_w, ptr addrspace(1) noundef readonly %in_scales, ptr addrspace(1) noundef writeonly %out_c, i32 noundef %tid) local_unnamed_addr #0 {{
+  %tid64 = zext i32 %tid to i64
+{setup_ab}
+  %a00_t = insertelement <64 x float> undef, float %fa0, i64 0
+  %a00 = insertelement <64 x float> %a00_t, float %fa1, i64 1
+  %a01_t = insertelement <64 x float> undef, float %fa1, i64 0
+  %a01 = insertelement <64 x float> %a01_t, float %fa0, i64 1
+  %a10_t = insertelement <64 x float> undef, float %fa0, i64 0
+  %a10 = insertelement <64 x float> %a10_t, float 0.0, i64 1
+  %a11_t = insertelement <64 x float> undef, float %fa1, i64 0
+  %a11 = insertelement <64 x float> %a11_t, float %fa1, i64 1
+
+  %b00_t = insertelement <64 x float> undef, float %fb0, i64 0
+  %b00 = insertelement <64 x float> %b00_t, float %fb1, i64 1
+  %b01_t = insertelement <64 x float> undef, float %fb1, i64 0
+  %b01 = insertelement <64 x float> %b01_t, float %fb0, i64 1
+  %b10_t = insertelement <64 x float> undef, float %fb0, i64 0
+  %b10 = insertelement <64 x float> %b10_t, float %fb0, i64 1
+  %b11_t = insertelement <64 x float> undef, float %fb1, i64 0
+  %b11 = insertelement <64 x float> %b11_t, float %fb1, i64 1
+
+  %m00_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a00, <64 x float> %b00, <64 x float> zeroinitializer) #0
+  %m00_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a01, <64 x float> %b10, <64 x float> %m00_0) #0
+  %m01_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a00, <64 x float> %b01, <64 x float> zeroinitializer) #0
+  %m01_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a01, <64 x float> %b11, <64 x float> %m01_0) #0
+  %m10_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a10, <64 x float> %b00, <64 x float> zeroinitializer) #0
+  %m10_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a11, <64 x float> %b10, <64 x float> %m10_0) #0
+  %m11_0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a10, <64 x float> %b01, <64 x float> zeroinitializer) #0
+  %m11_1 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a11, <64 x float> %b11, <64 x float> %m11_0) #0
+
+  %e0 = extractelement <64 x float> %m00_1, i64 0
+  %e1 = extractelement <64 x float> %m01_1, i64 0
+  %e2 = extractelement <64 x float> %m10_1, i64 0
+  %e3 = extractelement <64 x float> %m11_1, i64 0
+  %s01 = fadd fast float %e0, %e1
+  %s23 = fadd fast float %e2, %e3
+  %out = fadd fast float %s01, %s23
+  %pd = getelementptr inbounds float, ptr addrspace(1) %out_c, i64 %tid64
+  store float %out, ptr addrspace(1) %pd, align 4
+  ret void
+}}
+
+{extra_decls}
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float>, <64 x float>, <64 x float>) #0
+
+!air.kernel = !{{!10}}
+!10 = !{{ptr @mlx_qmm4, !11, !12}}
+!11 = !{{}}
+!12 = !{{!13, !14, !15, !16, !17}}
+!13 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"a"}}
+!14 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"w"}}
+!15 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"scales"}}
+!16 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}}
+!17 = !{{i32 4, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+{AIR_FOOTER_COMMON}
+"#
+    )
+}
+
+#[test]
+fn wmma_mlx_qmm4_dequant_f16_bf16_and_strict_f32_reject_validate() {
+    let _guard = WMMA_ENV_LOCK.read().unwrap();
+    let prof = rdna4_wmma_profile(DevicePolicy::default());
+
+    for &(mode, expect_bf16) in &[("qmm4_f16", false), ("qmm4_bf16_emulated", true)] {
+        let ir = make_mlx_qmm4_dequant_ir(mode);
+        let Some(bc) = assemble_ir(&ir) else { return };
+        let (art, plan, _) =
+            compile_kept(&bc, "mlx_qmm4", &prof).unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(
+            plan.families.simd.wmma.quads.len(),
+            1,
+            "{mode}: expected 1 WMMA quad; plan={:#?}",
+            plan.families.simd.wmma
+        );
+        let (_, words) = link_and_validate(&art, &prof).expect("link qmm4");
+        assert_spirv_val_vk13(&words, mode);
+        let dis = spirv_dis(&words);
+        assert!(
+            dis.contains("OpCooperativeMatrixMulAddKHR"),
+            "{mode}: missing OpCooperativeMatrixMulAddKHR:\n{dis}"
+        );
+        if expect_bf16 {
+            assert!(
+                dis.contains("BFloat16CooperativeMatrixKHR"),
+                "{mode}: missing BFloat16CooperativeMatrixKHR:\n{dis}"
+            );
+        }
+    }
+
+    for &neg_mode in &["true_f32_reject", "unbounded_int_reject"] {
+        let ir = make_mlx_qmm4_dequant_ir(neg_mode);
+        let Some(bc) = assemble_ir(&ir) else { return };
+        let (art, plan, _) =
+            compile_kept(&bc, "mlx_qmm4", &prof).unwrap_or_else(|e| panic!("{neg_mode}: {e}"));
+        assert!(
+            plan.families.simd.wmma.is_empty(),
+            "{neg_mode}: MUST NOT coalesce into WMMA; plan={:#?}",
+            plan.families.simd.wmma
+        );
+        let (_, words) = link_and_validate(&art, &prof).expect("link neg");
+        assert_spirv_val_vk13(&words, neg_mode);
+        assert!(!spirv_dis(&words).contains("OpCooperativeMatrixMulAddKHR"));
+    }
+}

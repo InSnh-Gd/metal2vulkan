@@ -1231,6 +1231,18 @@ pub(super) fn local_ptr(cx: &SelectCx<'_>, v: Value, home: Home) -> Result<Local
     }
 }
 
+/// Exact byte offset in the threadgroup arena for a constant threadgroup pointer expression
+/// (global address, constant GEP, or same-space cast), if representable.
+pub(crate) fn tg_const_offset(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
+    if !matches!(v, Value::Const(_)) {
+        return None;
+    }
+    match local_ptr(cx, v, Home::Arena(Arena::Threadgroup)).ok()? {
+        LocalPtr::Offset(off) => Some(off),
+        LocalPtr::Value(_) => None,
+    }
+}
+
 /// Whether `arena` keeps its first word for the null pointer, so a pointer into it that may be
 /// null is null at offset 0 (`memory::plan::ArenaLayout::null_word`): the private arena, where
 /// some pointer into it may be null.

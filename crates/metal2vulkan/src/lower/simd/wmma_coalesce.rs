@@ -28,18 +28,22 @@ use crate::air::ir::{BlockId, Inst, InstId, InstKind, Value, ValueId};
 use crate::device::requirements::VkFeature;
 use crate::device::subgroup::Tier;
 use crate::lower::access::copy::Endpoint;
-use crate::lower::access::local::{self, LocalAccess, LocalPtr, LocalStrategy};
-use crate::lower::access::{self, Access, AccessStrategy, IndexForm, PtrOp, SlotLowering};
+use crate::lower::access::local::{self, Home, LocalAccess, LocalPtr, LocalStrategy};
+use crate::lower::access::{self, Access, AccessStrategy, IndexForm, PtrOp, PtrSide, SlotLowering};
 use crate::lower::arith::legal::{FloatFmt, Held, LoweredConst};
+use crate::lower::arith::math::{ConvertKind, FloatFn};
+use crate::lower::arith::ArithStrategy;
 use crate::lower::dispatch;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx, SlotChoice};
 use crate::lower::strategy::Strategy;
 use crate::lower::sync::barrier::{self, BarrierModel, BarrierStrategy, Origin as BarrierOrigin};
+use crate::lower::sync::memory_model::MemoryModelStrategy;
 use crate::memory::arena::Arena;
 use crate::memory::leaf::{k32, Units};
 use crate::memory::views;
 use crate::pipeline::sym::{PushField, Stage};
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{ConstId, GlobalId, TypeId, Value as SValue, VarId};
@@ -48,6 +52,7 @@ use crate::spirv::ir::{
     MemoryOrder, Scope, SpecOp, StorageClass, Type,
 };
 
+use super::divergent;
 use super::group::{bin_k, lane};
 use super::matrix::{self, Addressing, Block, Cell, Desc, Fill, Mac, MatrixStrategy};
 use super::workgroup;
@@ -194,6 +199,9 @@ pub(crate) struct DirectLoadOp {
     pub fmt: WmmaFormat,
     pub use_kind: CoopMatrixUse,
     pub mem: DirectMem,
+    /// When `true`, store into a `Function`-storage `OpVariable` so dominating cross-block or
+    /// cross-segment consumers can read it safely.
+    pub spill_to_var: bool,
 }
 
 /// Where an `A` or `B` `16×16` operand comes from when emitting a WMMA quad.
@@ -283,9 +291,12 @@ pub(crate) struct LoopAcc {
     pub fmt: WmmaFormat,
     pub pred_init: BlockId,
     pub init: AccInit,
+    pub init_vals: [ValueId; 4],
     pub header: BlockId,
+    pub loop_blocks: BTreeSet<BlockId>,
     pub phis: [ValueId; 4],
     pub back_vals: [ValueId; 4],
+    pub exit_phis: Option<[ValueId; 4]>,
     pub exit: Option<LoopExit>,
 }
 
@@ -298,6 +309,10 @@ pub(crate) struct WmmaPlan {
     pub loop_accs: Vec<LoopAcc>,
     /// Per-simdgroup `u32` scratch words: `0`, `128` (512 B/sg), or `256` (1024 B/sg).
     pub scratch_words_per_sg: u32,
+    /// Optional cap on concurrent scratch slots (`alloc_slots = min(num_sg, cap)`), keeping total
+    /// workgroup memory within `maxComputeSharedMemorySize` while running at full subgroup speed
+    /// whenever `num_sg <= cap`.
+    pub scratch_slot_cap: Option<u32>,
     pub suppressed_insts: BTreeSet<InstId>,
     pub suppressed_phis: BTreeSet<ValueId>,
     pub skip_imports: BTreeSet<(BlockId, ValueId)>,
@@ -327,6 +342,7 @@ impl WmmaPlan {
 pub(crate) struct WmmaDecl {
     pub scratch: Option<GlobalId>,
     pub subgroup_id: Option<GlobalId>,
+    pub num_sg: Option<ConstId>,
 }
 
 /// Per-function / per-block emission state carried on [`EmitCx`].
@@ -334,9 +350,11 @@ pub(crate) struct WmmaDecl {
 pub(crate) struct WmmaEmitState {
     /// Persistent `Function`-storage `OpVariable` per `LoopAcc` index.
     acc_vars: BTreeMap<usize, VarId>,
-    /// Transient `DirectLoadOp` results in the open block.
+    /// Persistent `Function`-storage `OpVariable` per cross-block/cross-segment `DirectLoadOp`.
+    load_vars: BTreeMap<usize, VarId>,
+    /// Transient `DirectLoadOp` results in the open block/segment.
     direct_loads: BTreeMap<usize, SValue>,
-    /// Transient `WmmaQuad` results in the open block.
+    /// Transient `WmmaQuad` results in the open block/segment.
     quad_results: BTreeMap<usize, SValue>,
 }
 
@@ -365,11 +383,16 @@ struct KPair {
     m1_val: ValueId,
     m1_pos: usize,
     fmt: WmmaFormat,
+    /// Effective operand `ValueId`s for grid/direct-load matching (may unwrap cross-block `fpext`).
     a: [ValueId; 2],
     b: [ValueId; 2],
+    /// Safe in-block operand `ValueId`s if falling back to `OperandSrc::StagedLds`.
+    a_staged: [ValueId; 2],
+    b_staged: [ValueId; 2],
     c_in: ValueId,
-    /// Same-block `fpext <64 x f16|bf16> to <64 x f32>` wrappers stripped from `m0`/`m1` A/B.
-    stripped_fpexts: [Option<(ValueId, InstId)>; 4],
+    /// `fpext <64 x f16|bf16> to <64 x f32>` wrappers stripped from `m0`/`m1` A/B
+    /// (`(fpext_val, fpext_inst, same_block)`).
+    stripped_fpexts: [Option<(ValueId, InstId, bool)>; 4],
 }
 
 /// Canonical pointer decomposition: `(root, dynamic_terms, const_byte_offset)`.
@@ -385,6 +408,193 @@ struct DecompPtr {
     root: PtrRoot,
     terms: BTreeMap<(ValueId, IndexForm), u32>,
     konst: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PtrDiff {
+    terms: BTreeMap<(ValueId, IndexForm), u32>,
+    konst: u32,
+}
+
+fn is_uniform_block(cx: &SelectCx<'_>, b: BlockId) -> bool {
+    cx.families
+        .simd
+        .predication
+        .as_ref()
+        .is_none_or(|p| p.is_uniform(b))
+}
+
+/// Count how many predicated `sync` instructions precede each instruction in `b` (all 0 when
+/// unpredicated).
+fn block_sync_segs(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    b: BlockId,
+) -> (BTreeMap<InstId, usize>, usize) {
+    let mut segs = BTreeMap::new();
+    let Some(pred) = cx.families.simd.predication.as_ref() else {
+        return (segs, 0);
+    };
+    let Some(blk) = cx.body.blocks.get(b) else {
+        return (segs, 0);
+    };
+    let mut cur = 0usize;
+    for id in blk.inst_ids() {
+        segs.insert(id, cur);
+        let is_sync = cx
+            .values
+            .inst(id)
+            .and_then(|v| strategy.get(v.index()))
+            .and_then(Option::as_ref)
+            .is_some_and(|s| pred.is_sync(s));
+        if is_sync {
+            cur += 1;
+        }
+    }
+    (segs, cur)
+}
+
+/// Standard iterative dominator sets (`doms[b]` = set of blocks dominating `b`).
+fn compute_doms(
+    cx: &SelectCx<'_>,
+    preds: &BTreeMap<BlockId, Vec<BlockId>>,
+) -> BTreeMap<BlockId, BTreeSet<BlockId>> {
+    let mut order: Vec<BlockId> = Vec::new();
+    let mut visited: BTreeSet<BlockId> = BTreeSet::new();
+    if let Some((entry, _)) = cx.body.blocks.iter().next() {
+        let mut stack = vec![entry];
+        while let Some(b) = stack.pop() {
+            if !visited.insert(b) {
+                continue;
+            }
+            order.push(b);
+            for s in cx.body.successors(b) {
+                if !visited.contains(&s) {
+                    stack.push(s);
+                }
+            }
+        }
+    }
+    let all: BTreeSet<BlockId> = order.iter().copied().collect();
+    let mut doms: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+    for (i, &b) in order.iter().enumerate() {
+        if i == 0 {
+            let mut s = BTreeSet::new();
+            s.insert(b);
+            doms.insert(b, s);
+        } else {
+            doms.insert(b, all.clone());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().skip(1) {
+            let Some(ps) = preds.get(&b) else {
+                continue;
+            };
+            let mut iter = ps.iter().filter_map(|p| doms.get(p));
+            let Some(first) = iter.next() else {
+                continue;
+            };
+            let mut next = first.clone();
+            for other in iter {
+                next.retain(|x| other.contains(x));
+            }
+            next.insert(b);
+            if doms.get(&b) != Some(&next) {
+                doms.insert(b, next);
+                changed = true;
+            }
+        }
+    }
+    doms
+}
+
+fn dominates(doms: &BTreeMap<BlockId, BTreeSet<BlockId>>, a: BlockId, b: BlockId) -> bool {
+    doms.get(&b).is_some_and(|s| s.contains(&a))
+}
+
+/// Natural loop blocks for backedge `latch -> header`.
+fn natural_loop(
+    header: BlockId,
+    latch: BlockId,
+    preds: &BTreeMap<BlockId, Vec<BlockId>>,
+) -> BTreeSet<BlockId> {
+    let mut loop_blocks = BTreeSet::new();
+    loop_blocks.insert(header);
+    if latch == header {
+        return loop_blocks;
+    }
+    let mut stack = vec![latch];
+    loop_blocks.insert(latch);
+    while let Some(b) = stack.pop() {
+        if let Some(ps) = preds.get(&b) {
+            for &p in ps {
+                if loop_blocks.insert(p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    loop_blocks
+}
+
+/// Verify `body_blk` cannot loop back to itself inside `loop_blocks \ {header}` (executes at most
+/// once per iteration of `header`).
+fn body_is_single_exec_per_trip(
+    cx: &SelectCx<'_>,
+    header: BlockId,
+    body_blk: BlockId,
+    loop_blocks: &BTreeSet<BlockId>,
+) -> bool {
+    if body_blk == header {
+        return true;
+    }
+    let mut seen: BTreeSet<BlockId> = BTreeSet::new();
+    let mut stack: Vec<BlockId> = Vec::new();
+    for s in cx.body.successors(body_blk) {
+        if s == body_blk {
+            return false;
+        }
+        if s != header && loop_blocks.contains(&s) && seen.insert(s) {
+            stack.push(s);
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for s in cx.body.successors(b) {
+            if s == body_blk {
+                return false;
+            }
+            if s != header && loop_blocks.contains(&s) && seen.insert(s) {
+                stack.push(s);
+            }
+        }
+    }
+    true
+}
+
+/// Verify `body_blk` cannot exit `loop_blocks` without first passing through `header`.
+fn body_cannot_exit_before_header(
+    cx: &SelectCx<'_>,
+    header: BlockId,
+    body_blk: BlockId,
+    loop_blocks: &BTreeSet<BlockId>,
+) -> bool {
+    let mut seen: BTreeSet<BlockId> = BTreeSet::new();
+    let mut stack = vec![body_blk];
+    seen.insert(body_blk);
+    while let Some(b) = stack.pop() {
+        for s in cx.body.successors(b) {
+            if !loop_blocks.contains(&s) {
+                return false;
+            }
+            if s != header && seen.insert(s) {
+                stack.push(s);
+            }
+        }
+    }
+    true
 }
 
 fn max_simdgroups(cx: &SelectCx<'_>) -> u64 {
@@ -426,49 +636,75 @@ fn matrix_strategy(strategy: &[Option<Strategy>], v: ValueId) -> Option<&MatrixS
     }
 }
 
-/// Conservative check: could `inst` mutate memory, issue a barrier/atomic, or call an opaque fn?
-fn may_interfere_memory(inst: &Inst, strategy: Option<&Strategy>) -> bool {
+/// Conservative address-space-aware check: could `inst` mutate memory aliasing `target_is_tg`,
+/// issue a barrier/atomic, or call an opaque fn?
+fn may_interfere_memory(inst: &Inst, strategy: Option<&Strategy>, target_is_tg: bool) -> bool {
     if matches!(
         inst.kind,
-        InstKind::Store { .. }
-            | InstKind::AtomicRmw { .. }
-            | InstKind::CmpXchg { .. }
-            | InstKind::Fence(_)
+        InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. }
     ) {
         return true;
     }
-    !matches!(
-        strategy,
+    match strategy {
         Some(
             Strategy::Arith(_)
-                | Strategy::Simd(
-                    SimdStrategy::Matrix(
-                        MatrixStrategy::Load(_) | MatrixStrategy::Fill(_) | MatrixStrategy::Mac(_),
-                    ) | SimdStrategy::Width(_)
-                        | SimdStrategy::VectorVote { .. }
-                        | SimdStrategy::Assumed,
+            | Strategy::MemoryModel(MemoryModelStrategy::NoFence)
+            | Strategy::Simd(
+                SimdStrategy::Matrix(
+                    MatrixStrategy::Load(_) | MatrixStrategy::Fill(_) | MatrixStrategy::Mac(_),
                 )
-                | Strategy::Access(
-                    AccessStrategy::Pointer(_)
-                        | AccessStrategy::Load(_)
-                        | AccessStrategy::Blob(_)
-                        | AccessStrategy::Table(_)
-                        | AccessStrategy::Handle(_)
-                        | AccessStrategy::Value(_)
-                        | AccessStrategy::AbsentRead(_)
-                        | AccessStrategy::Local(
-                            LocalStrategy::Alloca { .. }
-                                | LocalStrategy::Gep { .. }
-                                | LocalStrategy::Copy { .. }
-                                | LocalStrategy::Select { .. }
-                                | LocalStrategy::Compare { .. }
-                                | LocalStrategy::NullCompare { .. }
-                                | LocalStrategy::Load(_)
-                                | LocalStrategy::TypedLoad(_),
-                        ),
-                )
-        )
-    )
+                | SimdStrategy::Group(_)
+                | SimdStrategy::Width(_)
+                | SimdStrategy::VectorVote { .. }
+                | SimdStrategy::Assumed,
+            )
+            | Strategy::Access(
+                AccessStrategy::Pointer(_)
+                | AccessStrategy::Load(_)
+                | AccessStrategy::Blob(_)
+                | AccessStrategy::Table(_)
+                | AccessStrategy::Handle(_)
+                | AccessStrategy::Value(_)
+                | AccessStrategy::AbsentRead(_)
+                | AccessStrategy::Local(
+                    LocalStrategy::Alloca { .. }
+                    | LocalStrategy::Gep { .. }
+                    | LocalStrategy::Copy { .. }
+                    | LocalStrategy::Select { .. }
+                    | LocalStrategy::Compare { .. }
+                    | LocalStrategy::NullCompare { .. }
+                    | LocalStrategy::Load(_)
+                    | LocalStrategy::TypedLoad(_),
+                ),
+            ),
+        ) => false,
+        Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Store(la)))) => {
+            if la.arena == Arena::Private {
+                return false;
+            }
+            !(!target_is_tg && la.arena == Arena::Threadgroup)
+        }
+        Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::TypedStore(ta)))) => {
+            if matches!(ta.home, Home::Alloca(_)) {
+                return false;
+            }
+            !(!target_is_tg && matches!(ta.home, Home::Shared(_)))
+        }
+        Some(Strategy::Access(AccessStrategy::Store(_))) => !target_is_tg,
+        Some(Strategy::Simd(SimdStrategy::Matrix(MatrixStrategy::Store(blk)))) => match blk.end {
+            Endpoint::Buffer(_) => !target_is_tg,
+            Endpoint::Arena(LocalAccess {
+                arena: Arena::Private,
+                ..
+            }) => false,
+            Endpoint::Arena(LocalAccess {
+                arena: Arena::Threadgroup,
+                ..
+            }) => target_is_tg,
+            _ => true,
+        },
+        _ => true,
+    }
 }
 
 /// Conservative check: could `inst` read OR write memory or synchronize (for reordering stores)?
@@ -487,8 +723,10 @@ fn may_touch_memory(inst: &Inst, strategy: Option<&Strategy>) -> bool {
         strategy,
         Some(
             Strategy::Arith(_)
+                | Strategy::MemoryModel(MemoryModelStrategy::NoFence)
                 | Strategy::Simd(
                     SimdStrategy::Matrix(MatrixStrategy::Fill(_) | MatrixStrategy::Mac(_))
+                        | SimdStrategy::Group(_)
                         | SimdStrategy::Width(_)
                         | SimdStrategy::VectorVote { .. }
                         | SimdStrategy::Assumed,
@@ -510,7 +748,7 @@ fn may_touch_memory(inst: &Inst, strategy: Option<&Strategy>) -> bool {
 }
 
 /// Decompose a threadgroup `LocalPtr` into `(root, dyn_terms, const_byte_offset)`.
-fn decomp_tg_ptr(strategy: &[Option<Strategy>], p: LocalPtr) -> DecompPtr {
+fn decomp_tg_ptr(cx: &SelectCx<'_>, strategy: &[Option<Strategy>], p: LocalPtr) -> DecompPtr {
     let mut terms: BTreeMap<(ValueId, IndexForm), u32> = BTreeMap::new();
     let mut konst = 0u32;
     let mut cur = p;
@@ -523,51 +761,74 @@ fn decomp_tg_ptr(strategy: &[Option<Strategy>], p: LocalPtr) -> DecompPtr {
         match cur {
             LocalPtr::Offset(o) => {
                 konst = konst.wrapping_add(o);
+                terms.retain(|_, s| *s != 0);
                 return DecompPtr {
                     root: PtrRoot::TgConst,
                     terms,
                     konst,
                 };
             }
-            LocalPtr::Value(v) => match strategy.get(v.index()).and_then(Option::as_ref) {
-                Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Copy {
-                    of, ..
-                }))) => {
-                    cur = *of;
-                }
-                Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Gep {
-                    base,
-                    konst: k,
-                    terms: ts,
-                    ..
-                }))) => {
-                    konst = konst.wrapping_add(*k);
-                    for &(idx, stride, form) in ts {
-                        let e = terms.entry((idx, form)).or_insert(0);
-                        *e = e.wrapping_add(stride);
+            LocalPtr::Value(v) => {
+                if let Some(val @ Value::Const(_)) = value_of_id(cx, v) {
+                    if let Some(off) = local::tg_const_offset(cx, val) {
+                        konst = konst.wrapping_add(off);
+                        terms.retain(|_, s| *s != 0);
+                        return DecompPtr {
+                            root: PtrRoot::TgConst,
+                            terms,
+                            konst,
+                        };
                     }
-                    cur = *base;
                 }
-                Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Alloca {
-                    offset,
-                    ..
-                }))) => {
-                    konst = konst.wrapping_add(*offset);
-                    return DecompPtr {
-                        root: PtrRoot::TgConst,
-                        terms,
-                        konst,
-                    };
+                match strategy.get(v.index()).and_then(Option::as_ref) {
+                    Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Copy {
+                        of,
+                        ..
+                    }))) => {
+                        cur = *of;
+                    }
+                    Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Gep {
+                        base,
+                        konst: k,
+                        terms: ts,
+                        ..
+                    }))) => {
+                        konst = konst.wrapping_add(*k);
+                        for &(idx, stride, form) in ts {
+                            let e = terms.entry((idx, form)).or_insert(0);
+                            *e = e.wrapping_add(stride);
+                        }
+                        cur = *base;
+                    }
+                    Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Alloca {
+                        offset,
+                        ..
+                    }))) => {
+                        konst = konst.wrapping_add(*offset);
+                        terms.retain(|_, s| *s != 0);
+                        return DecompPtr {
+                            root: PtrRoot::TgConst,
+                            terms,
+                            konst,
+                        };
+                    }
+                    Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Select {
+                        t,
+                        f,
+                        ..
+                    }))) if t == f => {
+                        cur = *t;
+                    }
+                    _ => {
+                        terms.retain(|_, s| *s != 0);
+                        return DecompPtr {
+                            root: PtrRoot::TgVal(v),
+                            terms,
+                            konst,
+                        };
+                    }
                 }
-                _ => {
-                    terms.retain(|_, s| *s != 0);
-                    return DecompPtr {
-                        root: PtrRoot::TgVal(v),
-                        terms,
-                        konst,
-                    };
-                }
-            },
+            }
         }
     }
     terms.retain(|_, s| *s != 0);
@@ -601,6 +862,13 @@ fn decomp_buf_ptr(strategy: &[Option<Strategy>], v: ValueId) -> DecompPtr {
                 }
                 cur = g.base;
             }
+            Some(Strategy::Access(AccessStrategy::Pointer(PtrOp::Select {
+                t: PtrSide::Fat(tv),
+                f: PtrSide::Fat(fv),
+                ..
+            }))) if tv == fv => {
+                cur = *tv;
+            }
             _ => break,
         }
     }
@@ -610,6 +878,190 @@ fn decomp_buf_ptr(strategy: &[Option<Strategy>], v: ValueId) -> DecompPtr {
         terms,
         konst,
     }
+}
+
+fn sub_terms(
+    after: &BTreeMap<(ValueId, IndexForm), u32>,
+    before: &BTreeMap<(ValueId, IndexForm), u32>,
+) -> BTreeMap<(ValueId, IndexForm), u32> {
+    let mut out = after.clone();
+    for (&k, &v) in before {
+        let e = out.entry(k).or_insert(0);
+        *e = e.wrapping_sub(v);
+    }
+    out.retain(|_, s| *s != 0);
+    out
+}
+
+fn add_diffs(mut a: PtrDiff, b: &PtrDiff) -> PtrDiff {
+    a.konst = a.konst.wrapping_add(b.konst);
+    for (&k, &v) in &b.terms {
+        let e = a.terms.entry(k).or_insert(0);
+        *e = e.wrapping_add(v);
+    }
+    a.terms.retain(|_, s| *s != 0);
+    a
+}
+
+fn decomp_value(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    is_tg: bool,
+    val: Value,
+) -> Option<DecompPtr> {
+    if is_tg {
+        if let Value::Const(_) = val {
+            let off = local::tg_const_offset(cx, val)?;
+            return Some(DecompPtr {
+                root: PtrRoot::TgConst,
+                terms: BTreeMap::new(),
+                konst: off,
+            });
+        }
+        let vid = cx.values.id(val)?;
+        Some(decomp_tg_ptr(cx, strategy, LocalPtr::Value(vid)))
+    } else {
+        let vid = cx.values.id(val)?;
+        Some(decomp_buf_ptr(strategy, vid))
+    }
+}
+
+/// Compute `di - d0` when `d0` and `di` share the same root OR derive from parallel `Select`s
+/// (same condition) or parallel loop-stepped `Phi`s (same block, same induction stride, constant
+/// offset between initializers).
+fn decomp_diff(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    is_tg: bool,
+    d0: &DecompPtr,
+    di: &DecompPtr,
+    depth: u32,
+    visited_phis: &mut BTreeSet<(ValueId, ValueId)>,
+) -> Option<PtrDiff> {
+    let local_delta = PtrDiff {
+        terms: sub_terms(&di.terms, &d0.terms),
+        konst: di.konst.wrapping_sub(d0.konst),
+    };
+    if d0.root == di.root {
+        return Some(local_delta);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let (v0, vi) = match (&d0.root, &di.root) {
+        (PtrRoot::TgVal(a), PtrRoot::TgVal(b)) if is_tg => (*a, *b),
+        (PtrRoot::BufVal(a), PtrRoot::BufVal(b)) if !is_tg => (*a, *b),
+        _ => return None,
+    };
+
+    // Case 1: Parallel `Select`s with the exact same condition.
+    if is_tg {
+        if let (
+            Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Select {
+                c: c0,
+                t: t0,
+                f: f0,
+                ..
+            }))),
+            Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Select {
+                c: ci,
+                t: ti,
+                f: fi,
+                ..
+            }))),
+        ) = (
+            strategy.get(v0.index()).and_then(Option::as_ref),
+            strategy.get(vi.index()).and_then(Option::as_ref),
+        ) {
+            if c0 == ci {
+                let dt0 = decomp_tg_ptr(cx, strategy, *t0);
+                let dti = decomp_tg_ptr(cx, strategy, *ti);
+                let df0 = decomp_tg_ptr(cx, strategy, *f0);
+                let dfi = decomp_tg_ptr(cx, strategy, *fi);
+                let dt = decomp_diff(cx, strategy, true, &dt0, &dti, depth - 1, visited_phis)?;
+                let df = decomp_diff(cx, strategy, true, &df0, &dfi, depth - 1, visited_phis)?;
+                if dt == df {
+                    return Some(add_diffs(dt, &local_delta));
+                }
+            }
+        }
+    } else if let (
+        Some(Strategy::Access(AccessStrategy::Pointer(PtrOp::Select {
+            c: c0,
+            t: PtrSide::Fat(t0),
+            f: PtrSide::Fat(f0),
+        }))),
+        Some(Strategy::Access(AccessStrategy::Pointer(PtrOp::Select {
+            c: ci,
+            t: PtrSide::Fat(ti),
+            f: PtrSide::Fat(fi),
+        }))),
+    ) = (
+        strategy.get(v0.index()).and_then(Option::as_ref),
+        strategy.get(vi.index()).and_then(Option::as_ref),
+    ) {
+        if c0 == ci {
+            let dt0 = decomp_buf_ptr(strategy, *t0);
+            let dti = decomp_buf_ptr(strategy, *ti);
+            let df0 = decomp_buf_ptr(strategy, *f0);
+            let dfi = decomp_buf_ptr(strategy, *fi);
+            let dt = decomp_diff(cx, strategy, false, &dt0, &dti, depth - 1, visited_phis)?;
+            let df = decomp_diff(cx, strategy, false, &df0, &dfi, depth - 1, visited_phis)?;
+            if dt == df {
+                return Some(add_diffs(dt, &local_delta));
+            }
+        }
+    }
+
+    // Case 2: Parallel loop-stepped `Phi`s (e.g. LLVM LSR / double-buffered TG pointers).
+    let (Some(Value::Inst(id0)), Some(Value::Inst(idi))) =
+        (value_of_id(cx, v0), value_of_id(cx, vi))
+    else {
+        return None;
+    };
+    let (
+        Some(Inst {
+            kind: InstKind::Phi { incoming: inc0, .. },
+            ..
+        }),
+        Some(Inst {
+            kind: InstKind::Phi { incoming: inci, .. },
+            ..
+        }),
+    ) = (cx.body.insts.get(id0), cx.body.insts.get(idi))
+    else {
+        return None;
+    };
+    if inc0.is_empty() || inc0.len() != inci.len() {
+        return None;
+    }
+    if !visited_phis.insert((v0, vi)) {
+        return None;
+    }
+    let root_diff = (|| -> Option<PtrDiff> {
+        let mut agreed: Option<PtrDiff> = None;
+        for &(val0, from0) in inc0.iter() {
+            let &(vali, _) = inci.iter().find(|&&(_, fromi)| fromi == from0)?;
+            let e0 = decomp_value(cx, strategy, is_tg, val0)?;
+            let ei = decomp_value(cx, strategy, is_tg, vali)?;
+            if e0.root == d0.root && ei.root == di.root {
+                // Self-induction backedge: both phis must advance by the exact same step.
+                if e0.konst != ei.konst || e0.terms != ei.terms {
+                    return None;
+                }
+                continue;
+            }
+            let ed = decomp_diff(cx, strategy, is_tg, &e0, &ei, depth - 1, visited_phis)?;
+            match &agreed {
+                None => agreed = Some(ed),
+                Some(prev) if prev == &ed => {}
+                Some(_) => return None,
+            }
+        }
+        agreed
+    })();
+    visited_phis.remove(&(v0, vi));
+    root_diff.map(|rd| add_diffs(rd, &local_delta))
 }
 
 /// Prove that a threadgroup or buffer pointer `v` is a multiple of 4 bytes from its arena/slot base.
@@ -642,24 +1094,51 @@ fn is_val_aligned4(
         // Loop-carried phi self-cycle: aligned if all non-cyclic edges are aligned.
         return true;
     }
+    // Check `LocalStrategy::Select` / `PtrOp::Select` first.
+    if is_tg {
+        if let Some(Strategy::Access(AccessStrategy::Local(LocalStrategy::Select {
+            t, f, ..
+        }))) = strategy.get(v.index()).and_then(Option::as_ref)
+        {
+            let dt = decomp_tg_ptr(cx, strategy, *t);
+            let df = decomp_tg_ptr(cx, strategy, *f);
+            return is_ptr_aligned4(cx, strategy, &dt.root, &dt.terms, dt.konst, visited)
+                && is_ptr_aligned4(cx, strategy, &df.root, &df.terms, df.konst, visited);
+        }
+    } else if let Some(Strategy::Access(AccessStrategy::Pointer(PtrOp::Select { t, f, .. }))) =
+        strategy.get(v.index()).and_then(Option::as_ref)
+    {
+        let side_ok = |side: PtrSide, vis: &mut BTreeSet<ValueId>| -> bool {
+            match side {
+                PtrSide::Fat(sv) => {
+                    let ds = decomp_buf_ptr(strategy, sv);
+                    is_ptr_aligned4(cx, strategy, &ds.root, &ds.terms, ds.konst, vis)
+                }
+                PtrSide::Null => true,
+                PtrSide::Blob(_) => false,
+            }
+        };
+        return side_ok(*t, visited) && side_ok(*f, visited);
+    }
+
     // Check if `v` is a kernel parameter (`[[threadgroup(n)]]` is 16-byte aligned; `[[buffer(n)]]`
-    // base Metal offset is 0, which is 4-byte aligned).
+    // base Metal offset is 0, which is 4-byte aligned), constant, or Phi.
     if let Some(val) = value_of_id(cx, v) {
         match val {
             Value::Arg(_) => return true,
-            Value::Const(_) => return true,
+            Value::Const(_) => {
+                if is_tg {
+                    return local::tg_const_offset(cx, val).is_some_and(|o| o.is_multiple_of(4));
+                }
+                return true;
+            }
             Value::Inst(id) => {
                 if let Some(inst) = cx.body.insts.get(id) {
                     if let InstKind::Phi { incoming, .. } = &inst.kind {
                         return !incoming.is_empty()
-                            && incoming.iter().all(|(inc, _)| {
-                                let Some(inc_id) = cx.values.id(*inc) else {
+                            && incoming.iter().all(|&(inc, _)| {
+                                let Some(d) = decomp_value(cx, strategy, is_tg, inc) else {
                                     return false;
-                                };
-                                let d = if is_tg {
-                                    decomp_tg_ptr(strategy, LocalPtr::Value(inc_id))
-                                } else {
-                                    decomp_buf_ptr(strategy, inc_id)
                                 };
                                 is_ptr_aligned4(cx, strategy, &d.root, &d.terms, d.konst, visited)
                             });
@@ -811,7 +1290,7 @@ fn analyze_direct_mem(
                 };
                 *slot = ptr;
             }
-            let ds = ptrs.map(|p| decomp_tg_ptr(strategy, p));
+            let ds = ptrs.map(|p| decomp_tg_ptr(cx, strategy, p));
             (
                 DirectMemTarget::Workgroup {
                     ptr00: *ptr00,
@@ -899,6 +1378,7 @@ fn analyze_direct_mem(
         _ => return None,
     };
 
+    let is_tg = matches!(target, DirectMemTarget::Workgroup { .. });
     let needs_word_align = match target {
         DirectMemTarget::Workgroup { .. } => true,
         DirectMemTarget::View { use_u16_view, .. } => !use_u16_view,
@@ -918,12 +1398,12 @@ fn analyze_direct_mem(
                 }
                 *slot = origin;
             }
-            // All 4 must share identical root & dynamic terms.
             let [d0, d1, d2, d3] = &decomps;
-            if decomps
-                .iter()
-                .any(|d| d.root != d0.root || d.terms != d0.terms)
-            {
+            let mut vphis = BTreeSet::new();
+            let diff1 = decomp_diff(cx, strategy, is_tg, d0, d1, 8, &mut vphis)?;
+            let diff2 = decomp_diff(cx, strategy, is_tg, d0, d2, 8, &mut vphis)?;
+            let diff3 = decomp_diff(cx, strategy, is_tg, d0, d3, 8, &mut vphis)?;
+            if !diff1.terms.is_empty() || !diff2.terms.is_empty() || !diff3.terms.is_empty() {
                 return None;
             }
             let [sx, sy] = step;
@@ -947,15 +1427,13 @@ fn analyze_direct_mem(
                 };
 
             let [orig0, orig1, orig2, orig3] = origins;
-            let off = [
-                d0.konst.wrapping_add(orig0),
-                d1.konst.wrapping_add(orig1),
-                d2.konst.wrapping_add(orig2),
-                d3.konst.wrapping_add(orig3),
-            ];
-            if off[1].wrapping_sub(off[0]) != col_delta
-                || off[2].wrapping_sub(off[0]) != row_delta
-                || off[3].wrapping_sub(off[0]) != row_delta.wrapping_add(col_delta)
+            let off0 = d0.konst.wrapping_add(orig0);
+            let d1_bytes = diff1.konst.wrapping_add(orig1.wrapping_sub(orig0));
+            let d2_bytes = diff2.konst.wrapping_add(orig2.wrapping_sub(orig0));
+            let d3_bytes = diff3.konst.wrapping_add(orig3.wrapping_sub(orig0));
+            if d1_bytes != col_delta
+                || d2_bytes != row_delta
+                || d3_bytes != row_delta.wrapping_add(col_delta)
             {
                 return None;
             }
@@ -964,7 +1442,7 @@ fn analyze_direct_mem(
                     return None;
                 }
                 let mut vis = BTreeSet::new();
-                if !is_ptr_aligned4(cx, strategy, &d0.root, &d0.terms, off[0], &mut vis) {
+                if !is_ptr_aligned4(cx, strategy, &d0.root, &d0.terms, off0, &mut vis) {
                     return None;
                 }
             }
@@ -1032,8 +1510,15 @@ fn analyze_direct_mem(
             }
 
             let [d0, d1, d2, d3] = &decomps;
-            // Subcase A: identical pointers, origins at (ox, oy), (ox+8, oy), (ox, oy+8), (ox+8, oy+8).
-            let same_ptr = decomps.iter().all(|d| d == d0);
+            let mut vphis = BTreeSet::new();
+            let diff1 = decomp_diff(cx, strategy, is_tg, d0, d1, 8, &mut vphis)?;
+            let diff2 = decomp_diff(cx, strategy, is_tg, d0, d2, 8, &mut vphis)?;
+            let diff3 = decomp_diff(cx, strategy, is_tg, d0, d3, 8, &mut vphis)?;
+
+            // Subcase A: equivalent pointers, origins at (ox, oy), (ox+8, oy), (ox, oy+8), (ox+8, oy+8).
+            let same_ptr = [&diff1, &diff2, &diff3]
+                .iter()
+                .all(|d| d.konst == 0 && d.terms.is_empty());
             let [ox0, oy0] = orig_consts[0];
             let origins_form_grid = orig_consts[1] == [ox0.wrapping_add(8), oy0]
                 && orig_consts[2] == [ox0, oy0.wrapping_add(8)]
@@ -1063,30 +1548,27 @@ fn analyze_direct_mem(
                 });
             }
 
-            // Subcase B: identical origins, GEP-displaced pointers matching `8*eb` and `8*eb*ldm`.
+            // Subcase B: identical origins, GEP/Phi/Select-displaced pointers matching `8*eb` and `8*eb*ldm`.
             let same_origin = orig_consts.iter().all(|&o| o == orig_consts[0]);
-            let same_root = decomps.iter().all(|d| d.root == d0.root);
-            if same_origin && same_root {
+            if same_origin {
                 let ldm = ldm_scalar?;
                 let step8 = 8u32.checked_mul(eb)?;
-                let (d_unit, d_stride) = match layout {
-                    CoopMatrixLayout::RowMajor => (d1, d2),
-                    CoopMatrixLayout::ColumnMajor => (d2, d1),
+                let (diff_unit, diff_stride) = match layout {
+                    CoopMatrixLayout::RowMajor => (&diff1, &diff2),
+                    CoopMatrixLayout::ColumnMajor => (&diff2, &diff1),
                 };
                 // Unit-stepped neighbor: +8*eb const bytes, identical dyn terms.
-                if d_unit.terms != d0.terms || d_unit.konst.wrapping_sub(d0.konst) != step8 {
+                if !diff_unit.terms.is_empty() || diff_unit.konst != step8 {
                     return None;
                 }
-                // Stride-stepped neighbor: same const bytes, +8*eb on a term whose ValueId is `ldm`.
-                if d_stride.konst != d0.konst {
+                // Stride-stepped neighbor: 0 const bytes, +8*eb on a term whose ValueId is `ldm`.
+                if diff_stride.konst != 0 {
                     return None;
                 }
-                let matched_form =
-                    find_single_term_delta(cx, &d0.terms, &d_stride.terms, ldm, step8)?;
+                let matched_form = find_single_term_in_diff(cx, &diff_stride.terms, ldm, step8)?;
                 // Diagonal neighbor: +8*eb const bytes AND +(ldm, matched_form, 8*eb).
-                if d3.konst.wrapping_sub(d0.konst) != step8
-                    || find_single_term_delta(cx, &d0.terms, &d3.terms, ldm, step8)
-                        != Some(matched_form)
+                if diff3.konst != step8
+                    || find_single_term_in_diff(cx, &diff3.terms, ldm, step8) != Some(matched_form)
                 {
                     return None;
                 }
@@ -1184,75 +1666,90 @@ fn unfold_scaled_term(cx: &SelectCx<'_>, mut idx: ValueId, mut stride: u32) -> (
     (idx, stride)
 }
 
-/// Verify that `after` equals `before` plus `delta` on exactly one dynamic term equivalent to
-/// `(ldm, delta)` (unfolding constant `shl`/`mul` scaling such as `shl ldc, 3`).
-fn find_single_term_delta(
+/// Verify that `diff_terms` contains exactly one dynamic term equivalent to `(ldm, delta)`
+/// (unfolding constant `shl`/`mul` scaling such as `shl ldc, 3`).
+fn find_single_term_in_diff(
     cx: &SelectCx<'_>,
-    before: &BTreeMap<(ValueId, IndexForm), u32>,
-    after: &BTreeMap<(ValueId, IndexForm), u32>,
+    diff_terms: &BTreeMap<(ValueId, IndexForm), u32>,
     ldm: ValueId,
     delta: u32,
 ) -> Option<IndexForm> {
-    let mut keys: BTreeSet<(ValueId, IndexForm)> = BTreeSet::new();
-    keys.extend(before.keys().copied());
-    keys.extend(after.keys().copied());
-    let mut found: Option<IndexForm> = None;
-    for k in keys {
-        let a = before.get(&k).copied().unwrap_or(0);
-        let b = after.get(&k).copied().unwrap_or(0);
-        if a == b {
-            continue;
-        }
-        let diff = b.wrapping_sub(a);
-        let (base_v, scaled) = unfold_scaled_term(cx, k.0, diff);
-        if base_v == ldm && scaled == delta && found.is_none() {
-            found = Some(k.1);
-        } else {
-            return None;
-        }
+    if diff_terms.len() != 1 {
+        return None;
     }
-    found
+    let (&(k_val, k_form), &diff) = diff_terms.iter().next()?;
+    let (base_v, scaled) = unfold_scaled_term(cx, k_val, diff);
+    (base_v == ldm && scaled == delta).then_some(k_form)
 }
 
-/// Check if 4 `ValueId`s `[q00, q01, q10, q11]` are all `MatrixStrategy::Load` in `block`
-/// forming a direct `16×16` load with no intervening memory writes/barriers.
+/// Matched direct `16×16` load candidate (possibly in a dominating uniform block `load_blk`).
+type MatchedDirectLoad = (BlockId, [InstId; 4], InstId, DirectMem);
+
+/// Check if 4 `ValueId`s `[q00, q01, q10, q11]` are all `MatrixStrategy::Load` in a single
+/// uniform block `load_blk` (either `use_block` or a dominating block) forming a direct `16×16`
+/// load with no intervening aliasing memory writes/barriers.
+#[allow(clippy::too_many_arguments)]
 fn match_direct_load(
     cx: &SelectCx<'_>,
     strategy: &[Option<Strategy>],
     slots: &[Option<SlotChoice>],
-    block: BlockId,
-    inst_pos: &BTreeMap<InstId, usize>,
-    block_insts: &[InstId],
+    use_block: BlockId,
+    def_block: &BTreeMap<ValueId, BlockId>,
+    doms: &BTreeMap<BlockId, BTreeSet<BlockId>>,
     vals: [ValueId; 4],
-) -> Option<([InstId; 4], InstId, DirectMem)> {
+) -> Option<MatchedDirectLoad> {
     let mut ids = [InstId::new(0); 4];
     let mut blocks_ref: [Option<&Block>; 4] = [None; 4];
-    let mut min_p = usize::MAX;
-    let mut max_p = 0usize;
-    let mut emit_at = InstId::new(0);
+    let mut load_blk_opt: Option<BlockId> = None;
     for ((id_slot, blk_slot), &v) in ids.iter_mut().zip(blocks_ref.iter_mut()).zip(vals.iter()) {
         let Some(Value::Inst(id)) = value_of_id(cx, v) else {
             return None;
         };
-        let &pos = inst_pos.get(&id)?;
+        let b = *def_block.get(&v)?;
+        match load_blk_opt {
+            None => load_blk_opt = Some(b),
+            Some(prev) if prev == b => {}
+            _ => return None,
+        }
         let MatrixStrategy::Load(blk) = matrix_strategy(strategy, v)? else {
             return None;
         };
         *id_slot = id;
         *blk_slot = Some(blk);
-        min_p = min_p.min(pos);
-        if pos >= max_p {
-            max_p = pos;
-            emit_at = id;
-        }
+    }
+    let load_blk = load_blk_opt?;
+    if !is_uniform_block(cx, load_blk) {
+        return None;
+    }
+    if load_blk != use_block && !dominates(doms, load_blk, use_block) {
+        return None;
     }
     // Reject duplicate Load8x8 instructions (cannot form 4 distinct 8×8 quadrants).
     let [id0, id1, id2, id3] = ids;
     if id0 == id1 || id0 == id2 || id0 == id3 || id1 == id2 || id1 == id3 || id2 == id3 {
         return None;
     }
-    // Verify no intervening memory mutation / barrier between earliest and latest load.
-    let _ = block;
+    let blk_data = cx.body.blocks.get(load_blk)?;
+    let block_insts: Vec<InstId> = blk_data.inst_ids().collect();
+    let mut min_p = usize::MAX;
+    let mut max_p = 0usize;
+    let mut emit_at = InstId::new(0);
+    for &id in &ids {
+        let pos = block_insts.iter().position(|&x| x == id)?;
+        min_p = min_p.min(pos);
+        if pos >= max_p {
+            max_p = pos;
+            emit_at = id;
+        }
+    }
+    let target_is_tg = matches!(
+        blocks_ref[0]?.end,
+        Endpoint::Arena(LocalAccess {
+            arena: Arena::Threadgroup,
+            ..
+        })
+    );
+    // Verify no intervening aliasing memory mutation / barrier between earliest and latest load.
     for &mid_id in block_insts.get(min_p..=max_p)? {
         let mid_inst = cx.body.insts.get(mid_id)?;
         let mid_strat = cx
@@ -1260,7 +1757,7 @@ fn match_direct_load(
             .inst(mid_id)
             .and_then(|v| strategy.get(v.index()))
             .and_then(Option::as_ref);
-        if may_interfere_memory(mid_inst, mid_strat) {
+        if may_interfere_memory(mid_inst, mid_strat, target_is_tg) {
             return None;
         }
     }
@@ -1275,7 +1772,7 @@ fn match_direct_load(
             blocks_ref[3]?,
         ],
     )?;
-    Some((ids, emit_at, mem))
+    Some((load_blk, ids, emit_at, mem))
 }
 
 /// Check if 4 `ValueId`s `[d00, d01, d10, d11]` are consumed solely (excluding any promoted
@@ -1290,6 +1787,9 @@ fn match_direct_store(
     uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
     ignore_uses: Option<[(BlockId, InstId); 4]>,
 ) -> Option<([InstId; 4], InstId, DirectMem)> {
+    if !is_uniform_block(cx, block) {
+        return None;
+    }
     let mut store_ids = [InstId::new(0); 4];
     let mut store_blocks: [Option<&Block>; 4] = [None; 4];
     let igns: [Option<(BlockId, InstId)>; 4] = match ignore_uses {
@@ -1495,13 +1995,17 @@ struct RawQuad {
     k_pairs: [KPair; 4],
     a_vals: [ValueId; 4],
     b_vals: [ValueId; 4],
+    a_staged_vals: [ValueId; 4],
+    b_staged_vals: [ValueId; 4],
     c_vals: [ValueId; 4],
     d_vals: [ValueId; 4],
     emit_at: InstId,
     emit_pos: usize,
-    a_direct: Option<([InstId; 4], InstId, DirectMem)>,
-    b_direct: Option<([InstId; 4], InstId, DirectMem)>,
-    stripped_fpexts: Vec<(ValueId, InstId)>,
+    a_direct: Option<MatchedDirectLoad>,
+    b_direct: Option<MatchedDirectLoad>,
+    a_stripped_fpexts: Vec<(ValueId, InstId, bool)>,
+    b_stripped_fpexts: Vec<(ValueId, InstId, bool)>,
+    dup_load_vals: Vec<ValueId>,
 }
 
 /// Bit-exact check: is IEEE-754 binary32 bit pattern `u` representable losslessly in binary16?
@@ -1541,7 +2045,7 @@ enum PrecisionTag {
     Half,
     /// Non-constant provenance: exact `bfloat` (e.g., `fpext bfloat -> float` or `u16 << 16`).
     BFloat,
-    /// Constant exact in both `half` and `bfloat` (e.g., `0.0`, `1.0`).
+    /// Constant or small quantized integer (`u1..u8` / `i1..i8`) exact in both `half` and `bfloat`.
     ConstBoth,
     /// Constant exact in `half` only.
     ConstHalf,
@@ -1588,23 +2092,147 @@ fn fpext_src_16bit_fmt(cx: &SelectCx<'_>, src: Value) -> Option<FloatFmt> {
     }
 }
 
-/// Check if an integer value `src` is a left shift by 16 bits (`x << 16`), which guarantees zero
-/// low 16 bits when bitcast to `float` (emulated `bfloat16 -> float` widening).
-fn is_emulated_bf16_shl16(cx: &SelectCx<'_>, src: Value) -> bool {
+/// Return the integer element bitwidth of scalar or vector value `v`, if it is an integer.
+fn int_elem_bits(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
+    use crate::air::ir::Type as AirType;
+    let ty = cx.value_ty(v)?;
+    let types = cx.entry.module.types();
+    let elem = match types.get(ty)? {
+        AirType::Vector { elem, .. } => types.get(*elem)?,
+        other => other,
+    };
+    match elem {
+        AirType::Int(bits) => Some(u32::from(*bits)),
+        _ => None,
+    }
+}
+
+/// Check if constant `v` has all scalar/vector lanes matching predicate `pred`.
+fn const_int_all(cx: &SelectCx<'_>, v: Value, pred: impl Fn(u64) -> bool) -> bool {
+    match cx.constant(v) {
+        Some(LoweredConst::Scalar { bits, .. }) => pred(bits),
+        Some(LoweredConst::Vector { lanes, .. }) => {
+            !lanes.is_empty() && lanes.iter().all(|&b| pred(b))
+        }
+        _ => false,
+    }
+}
+
+/// Check if an integer value `src` guarantees zero low 16 bits when bitcast to `float`
+/// (emulated `bfloat16 -> float` via `x << 16` or `x & 0xFFFF_0000`, scalar or vector).
+fn is_emulated_bf16_bits(cx: &SelectCx<'_>, src: Value, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
     let Value::Inst(id) = src else {
         return false;
     };
     let Some(inst) = cx.body.insts.get(id) else {
         return false;
     };
-    matches!(
-        &inst.kind,
+    match &inst.kind {
         InstKind::BinOp {
             op: crate::air::ir::BinOp::Shl,
             b,
             ..
-        } if matches!(cx.constant(*b), Some(LoweredConst::Scalar { bits: 16, .. }))
-    )
+        } => const_int_all(cx, *b, |bits| bits == 16),
+        InstKind::BinOp {
+            op: crate::air::ir::BinOp::And,
+            a,
+            b,
+            ..
+        } => {
+            const_int_all(cx, *a, |bits| (bits as u32) == 0xFFFF_0000)
+                || const_int_all(cx, *b, |bits| (bits as u32) == 0xFFFF_0000)
+        }
+        InstKind::ExtractElement { vec, .. } => is_emulated_bf16_bits(cx, *vec, depth - 1),
+        _ => false,
+    }
+}
+
+/// Prove whether an integer value `v` (scalar or vector) is bounded to `<= 8`-bit quantized values
+/// (`0..=255` unsigned or `-128..=127` signed), which are exact in both `half` and `bfloat`.
+fn is_small_quant_int(cx: &SelectCx<'_>, v: Value, signed: bool, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    if let Some(bits) = int_elem_bits(cx, v) {
+        if bits <= 8 {
+            return true;
+        }
+    }
+    match v {
+        Value::Const(_) => const_int_all(cx, v, |b| {
+            if signed {
+                let s = b as i32;
+                (-128..=127).contains(&s)
+            } else {
+                b <= 255
+            }
+        }),
+        Value::Arg(_) => false,
+        Value::Inst(id) => {
+            let Some(inst) = cx.body.insts.get(id) else {
+                return false;
+            };
+            match &inst.kind {
+                InstKind::Cast {
+                    op:
+                        crate::air::ir::CastOp::ZExt
+                        | crate::air::ir::CastOp::SExt
+                        | crate::air::ir::CastOp::Trunc,
+                    v: src,
+                } => is_small_quant_int(cx, *src, signed, depth - 1),
+                InstKind::BinOp {
+                    op: crate::air::ir::BinOp::And,
+                    a,
+                    b,
+                    ..
+                } => {
+                    let max_mask = if signed { 127 } else { 255 };
+                    const_int_all(cx, *a, |m| m <= max_mask)
+                        || const_int_all(cx, *b, |m| m <= max_mask)
+                }
+                InstKind::BinOp {
+                    op: crate::air::ir::BinOp::LShr,
+                    a,
+                    b,
+                    ..
+                } => {
+                    let Some(w) = int_elem_bits(cx, *a) else {
+                        return false;
+                    };
+                    let max_rem = if signed { 7 } else { 8 };
+                    const_int_all(cx, *b, |sh| {
+                        u32::try_from(sh)
+                            .ok()
+                            .is_some_and(|s| s < w && w - s <= max_rem)
+                    })
+                }
+                InstKind::BinOp {
+                    op: crate::air::ir::BinOp::AShr,
+                    a,
+                    b,
+                    ..
+                } => {
+                    let Some(w) = int_elem_bits(cx, *a) else {
+                        return false;
+                    };
+                    const_int_all(cx, *b, |sh| {
+                        u32::try_from(sh).ok().is_some_and(|s| s < w && w - s <= 8)
+                    })
+                }
+                InstKind::ExtractElement { vec, .. } => {
+                    is_small_quant_int(cx, *vec, signed, depth - 1)
+                }
+                InstKind::Select { t, f, .. } => {
+                    is_small_quant_int(cx, *t, signed, depth - 1)
+                        && is_small_quant_int(cx, *f, signed, depth - 1)
+                }
+                _ => false,
+            }
+        }
+    }
 }
 
 /// Extract the scalar `Value` at constant vector lane `target_lane` by walking `insertelement`
@@ -1657,14 +2285,46 @@ fn extract_vec_lane(
     None
 }
 
-/// Prove whether a scalar `float` value `v` (or a constant vector whose `lane_hint` is read) is
-/// losslessly representable in `half` or `bfloat` (e.g. `fpext half|bfloat -> float`, vectorized
-/// `extractelement(fpext)`, `fneg`, `select`, `phi`, or emulated `bfloat` `(u16 << 16)` bitcast).
+/// Extract an aggregate member at `target_indices` by walking `insertvalue` chains.
+fn extract_agg_value(
+    cx: &SelectCx<'_>,
+    mut agg: Value,
+    target_indices: &[u32],
+    depth: u32,
+) -> Option<Value> {
+    for _ in 0..depth {
+        let Value::Inst(id) = agg else {
+            return None;
+        };
+        let inst = cx.body.insts.get(id)?;
+        match &inst.kind {
+            InstKind::InsertValue {
+                agg: prev,
+                val,
+                indices,
+            } => {
+                if indices.as_ref() == target_indices {
+                    return Some(*val);
+                }
+                agg = *prev;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Prove whether a scalar or vector `float` value `v` (reading `lane_hint` if vector) has exact
+/// `half` / `bfloat` provenance OR is a bounded `qmm` dequantization (`UIToFP`/`SIToFP` of a
+/// `<= 8`-bit quantized integer combined via `FMul`/`FAdd`/`FSub`/`FMA` with `half`/`bfloat`
+/// scale+bias). Strictly returns `None` for arbitrary `f32` loads/args!
 fn classify_scalar_f32(
     cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
     v: Value,
     lane_hint: Option<u32>,
     depth: u32,
+    arith_budget: u8,
     visited: &mut BTreeSet<InstId>,
 ) -> Option<PrecisionTag> {
     if depth == 0 {
@@ -1698,57 +2358,194 @@ fn classify_scalar_f32(
                         _ => None,
                     },
                     InstKind::Cast {
+                        op: crate::air::ir::CastOp::UIToFP,
+                        v: src,
+                    } if is_small_quant_int(cx, *src, false, 6) => Some(PrecisionTag::ConstBoth),
+                    InstKind::Cast {
+                        op: crate::air::ir::CastOp::SIToFP,
+                        v: src,
+                    } if is_small_quant_int(cx, *src, true, 6) => Some(PrecisionTag::ConstBoth),
+                    InstKind::Cast {
                         op: crate::air::ir::CastOp::Bitcast,
                         v: src,
-                    } if is_emulated_bf16_shl16(cx, *src) => Some(PrecisionTag::BFloat),
-                    InstKind::FNeg { v: src, .. } => {
-                        classify_scalar_f32(cx, *src, lane_hint, depth - 1, visited)
+                    } if is_emulated_bf16_bits(cx, *src, 4) => Some(PrecisionTag::BFloat),
+                    InstKind::FNeg { v: src, .. } => classify_scalar_f32(
+                        cx,
+                        strategy,
+                        *src,
+                        lane_hint,
+                        depth - 1,
+                        arith_budget,
+                        visited,
+                    ),
+                    InstKind::BinOp {
+                        op:
+                            crate::air::ir::BinOp::FMul
+                            | crate::air::ir::BinOp::FAdd
+                            | crate::air::ir::BinOp::FSub,
+                        a,
+                        b,
+                        ..
+                    } if arith_budget > 0 => {
+                        let ta = classify_scalar_f32(
+                            cx,
+                            strategy,
+                            *a,
+                            lane_hint,
+                            depth - 1,
+                            arith_budget - 1,
+                            visited,
+                        )?;
+                        let tb = classify_scalar_f32(
+                            cx,
+                            strategy,
+                            *b,
+                            lane_hint,
+                            depth - 1,
+                            arith_budget - 1,
+                            visited,
+                        )?;
+                        merge_precision_tag(ta, tb)
+                    }
+                    InstKind::Call(call) => {
+                        let vid = cx.values.inst(id)?;
+                        match strategy.get(vid.index()).and_then(Option::as_ref) {
+                            Some(Strategy::Arith(
+                                ArithStrategy::Fma(_)
+                                | ArithStrategy::FloatFn {
+                                    f: FloatFn::Fma, ..
+                                },
+                            )) if arith_budget > 0 => {
+                                let [a0, a1, a2] = &*call.args else {
+                                    return None;
+                                };
+                                let t0 = classify_scalar_f32(
+                                    cx,
+                                    strategy,
+                                    *a0,
+                                    lane_hint,
+                                    depth - 1,
+                                    arith_budget - 1,
+                                    visited,
+                                )?;
+                                let t1 = classify_scalar_f32(
+                                    cx,
+                                    strategy,
+                                    *a1,
+                                    lane_hint,
+                                    depth - 1,
+                                    arith_budget - 1,
+                                    visited,
+                                )?;
+                                let t2 = classify_scalar_f32(
+                                    cx,
+                                    strategy,
+                                    *a2,
+                                    lane_hint,
+                                    depth - 1,
+                                    arith_budget - 1,
+                                    visited,
+                                )?;
+                                let t01 = merge_precision_tag(t0, t1)?;
+                                merge_precision_tag(t01, t2)
+                            }
+                            Some(Strategy::Arith(ArithStrategy::Convert {
+                                kind: ConvertKind::Float,
+                                from,
+                                ..
+                            })) => match from.held {
+                                Held::Float(FloatFmt::Half) => Some(PrecisionTag::Half),
+                                Held::Float(FloatFmt::BFloat) => Some(PrecisionTag::BFloat),
+                                _ => None,
+                            },
+                            Some(Strategy::Arith(ArithStrategy::Convert {
+                                kind: ConvertKind::ToFloat { signed, .. },
+                                ..
+                            })) if call
+                                .args
+                                .first()
+                                .is_some_and(|&a0| is_small_quant_int(cx, a0, *signed, 6)) =>
+                            {
+                                Some(PrecisionTag::ConstBoth)
+                            }
+                            _ => None,
+                        }
                     }
                     InstKind::Select { t, f, .. } => {
-                        let a = classify_scalar_f32(cx, *t, lane_hint, depth - 1, visited)?;
-                        let b = classify_scalar_f32(cx, *f, lane_hint, depth - 1, visited)?;
+                        let a = classify_scalar_f32(
+                            cx,
+                            strategy,
+                            *t,
+                            lane_hint,
+                            depth - 1,
+                            arith_budget,
+                            visited,
+                        )?;
+                        let b = classify_scalar_f32(
+                            cx,
+                            strategy,
+                            *f,
+                            lane_hint,
+                            depth - 1,
+                            arith_budget,
+                            visited,
+                        )?;
                         merge_precision_tag(a, b)
                     }
+                    InstKind::InsertElement { .. } | InstKind::ShuffleVector { .. } => {
+                        let lane = lane_hint?;
+                        let extracted = extract_vec_lane(cx, v, lane, depth - 1)?;
+                        classify_scalar_f32(
+                            cx,
+                            strategy,
+                            extracted,
+                            Some(lane),
+                            depth - 1,
+                            arith_budget,
+                            visited,
+                        )
+                    }
                     InstKind::ExtractElement { vec, idx } => {
-                        if let Value::Inst(vid) = *vec {
-                            if let Some(vinst) = cx.body.insts.get(vid) {
-                                match &vinst.kind {
-                                    InstKind::Cast {
-                                        op: crate::air::ir::CastOp::FPExt,
-                                        v: src,
-                                    } => {
-                                        return match fpext_src_16bit_fmt(cx, *src)? {
-                                            FloatFmt::Half => Some(PrecisionTag::Half),
-                                            FloatFmt::BFloat => Some(PrecisionTag::BFloat),
-                                            _ => None,
-                                        };
-                                    }
-                                    InstKind::FNeg {
-                                        v: Value::Inst(iid),
-                                        ..
-                                    } => {
-                                        if let Some(InstKind::Cast {
-                                            op: crate::air::ir::CastOp::FPExt,
-                                            v: src,
-                                        }) = cx.body.insts.get(*iid).map(|i| &i.kind)
-                                        {
-                                            return match fpext_src_16bit_fmt(cx, *src)? {
-                                                FloatFmt::Half => Some(PrecisionTag::Half),
-                                                FloatFmt::BFloat => Some(PrecisionTag::BFloat),
-                                                _ => None,
-                                            };
-                                        }
-                                    }
-                                    _ => {}
+                        let lane = match cx.constant(*idx) {
+                            Some(LoweredConst::Scalar { bits, .. }) => u32::try_from(bits).ok(),
+                            _ => None,
+                        };
+                        if let Some(l) = lane {
+                            if let Some(extracted) = extract_vec_lane(cx, *vec, l, depth - 1) {
+                                if let Some(t) = classify_scalar_f32(
+                                    cx,
+                                    strategy,
+                                    extracted,
+                                    Some(l),
+                                    depth - 1,
+                                    arith_budget,
+                                    visited,
+                                ) {
+                                    return Some(t);
                                 }
                             }
                         }
-                        let Some(LoweredConst::Scalar { bits, .. }) = cx.constant(*idx) else {
-                            return None;
-                        };
-                        let lane = u32::try_from(bits).ok()?;
-                        let extracted = extract_vec_lane(cx, *vec, lane, depth - 1)?;
-                        classify_scalar_f32(cx, extracted, Some(lane), depth - 1, visited)
+                        classify_scalar_f32(
+                            cx,
+                            strategy,
+                            *vec,
+                            lane,
+                            depth - 1,
+                            arith_budget,
+                            visited,
+                        )
+                    }
+                    InstKind::ExtractValue { agg, indices } => {
+                        let inner = extract_agg_value(cx, *agg, indices, depth - 1)?;
+                        classify_scalar_f32(
+                            cx,
+                            strategy,
+                            inner,
+                            lane_hint,
+                            depth - 1,
+                            arith_budget,
+                            visited,
+                        )
                     }
                     InstKind::Phi { incoming, .. } => {
                         if incoming.is_empty() {
@@ -1756,7 +2553,15 @@ fn classify_scalar_f32(
                         }
                         let mut acc = PrecisionTag::ConstBoth;
                         for &(inc, _) in incoming.iter() {
-                            let t = classify_scalar_f32(cx, inc, lane_hint, depth - 1, visited)?;
+                            let t = classify_scalar_f32(
+                                cx,
+                                strategy,
+                                inc,
+                                lane_hint,
+                                depth - 1,
+                                arith_budget,
+                                visited,
+                            )?;
                             acc = merge_precision_tag(acc, t)?;
                         }
                         Some(acc)
@@ -1770,8 +2575,19 @@ fn classify_scalar_f32(
     }
 }
 
-/// Classify an `f32` `<64 x float>` matrix operand `v`, returning `(tag, effective_val,
-/// optional_same_block_fpext_to_strip)`.
+/// Classification result for one `<64 x float>` matrix operand.
+#[derive(Clone, Copy, Debug)]
+struct ClassifiedOperand {
+    tag: PrecisionTag,
+    /// Value to use when matching direct `16×16` loads (unwraps both same-block & cross-block `fpext`).
+    load_val: ValueId,
+    /// Value guaranteed available in the MAC's block if falling back to `OperandSrc::StagedLds`.
+    staged_val: ValueId,
+    /// Optional `fpext` wrapper `(val, inst, same_block)` that may be stripped when `load_val` is used.
+    stripped_fpext: Option<(ValueId, InstId, bool)>,
+}
+
+/// Classify an `f32` `<64 x float>` matrix operand `v`.
 fn classify_f32_mat_operand(
     cx: &SelectCx<'_>,
     strategy: &[Option<Strategy>],
@@ -1779,19 +2595,29 @@ fn classify_f32_mat_operand(
     v: ValueId,
     depth: u32,
     visited: &mut BTreeSet<ValueId>,
-) -> Option<(PrecisionTag, ValueId, Option<(ValueId, InstId)>)> {
+) -> Option<ClassifiedOperand> {
     if depth == 0 {
         return None;
     }
     if !visited.insert(v) {
-        return Some((PrecisionTag::ConstBoth, v, None));
+        return Some(ClassifiedOperand {
+            tag: PrecisionTag::ConstBoth,
+            load_val: v,
+            staged_val: v,
+            stripped_fpext: None,
+        });
     }
-    let res = (|| -> Option<(PrecisionTag, ValueId, Option<(ValueId, InstId)>)> {
+    let res = (|| -> Option<ClassifiedOperand> {
         if let Some(val) = const_value_of_id(cx, v) {
             if let Some(LoweredConst::Vector { lanes, .. }) = cx.constant(val) {
                 let l0 = classify_f32_const_bits(*lanes.first()? as u32)?;
                 let l1 = classify_f32_const_bits(*lanes.get(1)? as u32)?;
-                return Some((merge_precision_tag(l0, l1)?, v, None));
+                return Some(ClassifiedOperand {
+                    tag: merge_precision_tag(l0, l1)?,
+                    load_val: v,
+                    staged_val: v,
+                    stripped_fpext: None,
+                });
             }
             return None;
         }
@@ -1801,15 +2627,21 @@ fn classify_f32_mat_operand(
         {
             let sv = value_of_id(cx, *value)?;
             let mut svis = BTreeSet::new();
-            let tag = classify_scalar_f32(cx, sv, None, 12, &mut svis)?;
-            return Some((tag, v, None));
+            let tag = classify_scalar_f32(cx, strategy, sv, None, 12, 2, &mut svis)?;
+            return Some(ClassifiedOperand {
+                tag,
+                load_val: v,
+                staged_val: v,
+                stripped_fpext: None,
+            });
         }
         let Value::Inst(id) = value_of_id(cx, v)? else {
             return None;
         };
         let inst = cx.body.insts.get(id)?;
         match &inst.kind {
-            // Pattern A: vector `fpext <64 x half|bfloat> %src to <64 x float>`.
+            // Pattern A: vector `fpext <64 x half|bfloat> %src to <64 x float>` (same-block OR
+            // dominating cross-block!).
             InstKind::Cast {
                 op: crate::air::ir::CastOp::FPExt,
                 v: src,
@@ -1819,29 +2651,44 @@ fn classify_f32_mat_operand(
                     FloatFmt::BFloat => PrecisionTag::BFloat,
                     _ => return None,
                 };
-                // Only unwrap to `%src` when the `fpext` lives in the same block so we never
-                // reference an unimported dominating SSA value across block boundaries.
-                if inst_pos.contains_key(&id) {
-                    if let Some(src_id) = cx.values.id(*src) {
-                        return Some((tag, src_id, Some((v, id))));
-                    }
+                if let Some(src_id) = cx.values.id(*src) {
+                    let same_block = inst_pos.contains_key(&id);
+                    return Some(ClassifiedOperand {
+                        tag,
+                        load_val: src_id,
+                        staged_val: if same_block { src_id } else { v },
+                        stripped_fpext: Some((v, id, same_block)),
+                    });
                 }
-                Some((tag, v, None))
+                Some(ClassifiedOperand {
+                    tag,
+                    load_val: v,
+                    staged_val: v,
+                    stripped_fpext: None,
+                })
             }
             InstKind::FNeg { v: src, .. } => {
                 let src_id = cx.values.id(*src)?;
-                let (tag, _, _) =
+                let c =
                     classify_f32_mat_operand(cx, strategy, inst_pos, src_id, depth - 1, visited)?;
-                Some((tag, v, None))
+                Some(ClassifiedOperand {
+                    tag: c.tag,
+                    load_val: v,
+                    staged_val: v,
+                    stripped_fpext: None,
+                })
             }
             InstKind::Select { t, f, .. } => {
                 let tid = cx.values.id(*t)?;
                 let fid = cx.values.id(*f)?;
-                let (ta, _, _) =
-                    classify_f32_mat_operand(cx, strategy, inst_pos, tid, depth - 1, visited)?;
-                let (tb, _, _) =
-                    classify_f32_mat_operand(cx, strategy, inst_pos, fid, depth - 1, visited)?;
-                Some((merge_precision_tag(ta, tb)?, v, None))
+                let ca = classify_f32_mat_operand(cx, strategy, inst_pos, tid, depth - 1, visited)?;
+                let cb = classify_f32_mat_operand(cx, strategy, inst_pos, fid, depth - 1, visited)?;
+                Some(ClassifiedOperand {
+                    tag: merge_precision_tag(ca.tag, cb.tag)?,
+                    load_val: v,
+                    staged_val: v,
+                    stripped_fpext: None,
+                })
             }
             InstKind::Phi { incoming, .. } => {
                 if incoming.is_empty() {
@@ -1850,7 +2697,7 @@ fn classify_f32_mat_operand(
                 let mut acc = PrecisionTag::ConstBoth;
                 for &(inc, _) in incoming.iter() {
                     let inc_id = cx.values.id(inc)?;
-                    let (t, _, _) = classify_f32_mat_operand(
+                    let c = classify_f32_mat_operand(
                         cx,
                         strategy,
                         inst_pos,
@@ -1858,20 +2705,30 @@ fn classify_f32_mat_operand(
                         depth - 1,
                         visited,
                     )?;
-                    acc = merge_precision_tag(acc, t)?;
+                    acc = merge_precision_tag(acc, c.tag)?;
                 }
-                Some((acc, v, None))
+                Some(ClassifiedOperand {
+                    tag: acc,
+                    load_val: v,
+                    staged_val: v,
+                    stripped_fpext: None,
+                })
             }
             // Pattern B: lane-built `<64 x float>` (`insertelement` / `shufflevector`) whose
-            // active `agx2` cells (lanes 0 and 1) are provably `fpext`ed from `half` or `bfloat`.
+            // active `agx2` cells (lanes 0 and 1) are provably `fpext`ed / `qmm`-dequantized.
             InstKind::InsertElement { .. } | InstKind::ShuffleVector { .. } => {
                 let l0 = extract_vec_lane(cx, Value::Inst(id), 0, 12)?;
                 let l1 = extract_vec_lane(cx, Value::Inst(id), 1, 12)?;
                 let mut svis0 = BTreeSet::new();
-                let t0 = classify_scalar_f32(cx, l0, Some(0), 12, &mut svis0)?;
+                let t0 = classify_scalar_f32(cx, strategy, l0, Some(0), 12, 2, &mut svis0)?;
                 let mut svis1 = BTreeSet::new();
-                let t1 = classify_scalar_f32(cx, l1, Some(1), 12, &mut svis1)?;
-                Some((merge_precision_tag(t0, t1)?, v, None))
+                let t1 = classify_scalar_f32(cx, strategy, l1, Some(1), 12, 2, &mut svis1)?;
+                Some(ClassifiedOperand {
+                    tag: merge_precision_tag(t0, t1)?,
+                    load_val: v,
+                    staged_val: v,
+                    stripped_fpext: None,
+                })
             }
             _ => None,
         }
@@ -1881,13 +2738,16 @@ fn classify_f32_mat_operand(
 }
 
 /// Effective WMMA classification for one `MatrixStrategy::Mac` (native 16-bit OR `fpext`-widened
-/// `half`/`bfloat` -> `float` operands, preserving strict scalar fallback for true `f32` MACs).
+/// / `qmm`-dequantized `half`/`bfloat` -> `float` operands, preserving strict scalar fallback for
+/// true `f32` MACs).
 #[derive(Clone, Copy, Debug)]
 struct ResolvedMac {
     fmt: WmmaFormat,
     eff_a: ValueId,
     eff_b: ValueId,
-    stripped_fpexts: [Option<(ValueId, InstId)>; 2],
+    staged_a: ValueId,
+    staged_b: ValueId,
+    stripped_fpexts: [Option<(ValueId, InstId, bool)>; 2],
 }
 
 fn resolve_wmma_mac(
@@ -1902,6 +2762,8 @@ fn resolve_wmma_mac(
             fmt,
             eff_a: m.operands[0],
             eff_b: m.operands[1],
+            staged_a: m.operands[0],
+            staged_b: m.operands[1],
             stripped_fpexts: [None, None],
         });
     }
@@ -1911,12 +2773,20 @@ fn resolve_wmma_mac(
     if cc != m.result {
         return None;
     }
-    let resolve_side = |cell: FloatFmt,
-                        op: ValueId|
-     -> Option<(PrecisionTag, ValueId, Option<(ValueId, InstId)>)> {
+    let resolve_side = |cell: FloatFmt, op: ValueId| -> Option<ClassifiedOperand> {
         match cell {
-            FloatFmt::Half => Some((PrecisionTag::Half, op, None)),
-            FloatFmt::BFloat => Some((PrecisionTag::BFloat, op, None)),
+            FloatFmt::Half => Some(ClassifiedOperand {
+                tag: PrecisionTag::Half,
+                load_val: op,
+                staged_val: op,
+                stripped_fpext: None,
+            }),
+            FloatFmt::BFloat => Some(ClassifiedOperand {
+                tag: PrecisionTag::BFloat,
+                load_val: op,
+                staged_val: op,
+                stripped_fpext: None,
+            }),
             FloatFmt::F32 => {
                 let mut vis = BTreeSet::new();
                 classify_f32_mat_operand(cx, strategy, inst_pos, op, 8, &mut vis)
@@ -1924,13 +2794,13 @@ fn resolve_wmma_mac(
             FloatFmt::F64 => None,
         }
     };
-    let (ta, eff_a, strip_a) = resolve_side(ac, m.operands[0])?;
-    let (tb, eff_b, strip_b) = resolve_side(bc, m.operands[1])?;
-    let unified = merge_precision_tag(ta, tb)?;
+    let ca = resolve_side(ac, m.operands[0])?;
+    let cb = resolve_side(bc, m.operands[1])?;
+    let unified = merge_precision_tag(ca.tag, cb.tag)?;
     let ab_fmt = match unified {
         PrecisionTag::Half => FloatFmt::Half,
         PrecisionTag::BFloat => FloatFmt::BFloat,
-        // Require at least one real 16-bit / `fpext` provenance (never guess on pure constants).
+        // Require at least one real 16-bit / `fpext` provenance (never guess on pure constants/ints).
         PrecisionTag::ConstBoth | PrecisionTag::ConstHalf | PrecisionTag::ConstBFloat => {
             return None;
         }
@@ -1944,21 +2814,85 @@ fn resolve_wmma_mac(
     };
     fmt.supported_by(features).then_some(ResolvedMac {
         fmt,
-        eff_a,
-        eff_b,
-        stripped_fpexts: [strip_a, strip_b],
+        eff_a: ca.load_val,
+        eff_b: cb.load_val,
+        staged_a: ca.staged_val,
+        staged_b: cb.staged_val,
+        stripped_fpexts: [ca.stripped_fpext, cb.stripped_fpext],
     })
 }
 
-/// Match `2×2` grids of `KPair`s inside one basic block `block`, preferring geometrically
+/// Canonicalize duplicate identical `MatrixStrategy::Load` instructions inside the same block
+/// (when no aliasing memory write/barrier intervenes between them) so un-CSE'd duplicate tile
+/// loads still form clean `2×2` grids.
+fn canonicalize_block_loads(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    b_insts: &[InstId],
+) -> BTreeMap<ValueId, ValueId> {
+    let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut seen: Vec<(usize, ValueId, &Block)> = Vec::new();
+    for (pos, &id) in b_insts.iter().enumerate() {
+        let Some(v) = cx.values.inst(id) else {
+            continue;
+        };
+        let Some(MatrixStrategy::Load(blk)) = matrix_strategy(strategy, v) else {
+            continue;
+        };
+        let target_is_tg = matches!(
+            blk.end,
+            Endpoint::Arena(LocalAccess {
+                arena: Arena::Threadgroup,
+                ..
+            })
+        );
+        let mut matched_prev = None;
+        for &(prev_pos, prev_v, prev_blk) in seen.iter().rev() {
+            if prev_blk != blk {
+                continue;
+            }
+            let interfered = b_insts.get((prev_pos + 1)..pos).is_none_or(|slice| {
+                slice.iter().any(|&mid_id| {
+                    let Some(mid_inst) = cx.body.insts.get(mid_id) else {
+                        return true;
+                    };
+                    let mid_strat = cx
+                        .values
+                        .inst(mid_id)
+                        .and_then(|mv| strategy.get(mv.index()))
+                        .and_then(Option::as_ref);
+                    may_interfere_memory(mid_inst, mid_strat, target_is_tg)
+                })
+            });
+            if !interfered {
+                matched_prev = Some(prev_v);
+                break;
+            }
+        }
+        if let Some(canon) = matched_prev {
+            map.insert(v, canon);
+        } else {
+            seen.push((pos, v, blk));
+        }
+    }
+    map
+}
+
+/// Match `2×2` grids of `KPair`s inside one uniform basic block `block`, preferring geometrically
 /// contiguous direct-load row/column pairs (`TM=2,4,...`, `TN=2,4,...`, `TK=2,4,...`).
+#[allow(clippy::too_many_arguments)]
 fn extract_block_quads(
     cx: &SelectCx<'_>,
     strategy: &[Option<Strategy>],
     slots: &[Option<SlotChoice>],
     block: BlockId,
     uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
+    def_block: &BTreeMap<ValueId, BlockId>,
+    doms: &BTreeMap<BlockId, BTreeSet<BlockId>>,
 ) -> Vec<RawQuad> {
+    if !is_uniform_block(cx, block) {
+        return Vec::new();
+    }
     let features = &cx.profile.fields().enabled.features;
     let Some(blk_data) = cx.body.blocks.get(block) else {
         return Vec::new();
@@ -1968,6 +2902,9 @@ fn extract_block_quads(
     for (pos, &id) in b_insts.iter().enumerate() {
         inst_pos.insert(id, pos);
     }
+    let (sync_segs, _) = block_sync_segs(cx, strategy, block);
+    let canon_loads = canonicalize_block_loads(cx, strategy, &b_insts);
+    let canon_of = |v: ValueId| -> ValueId { canon_loads.get(&v).copied().unwrap_or(v) };
 
     // Step 1: Collect all uniform, WMMA-eligible `MatrixStrategy::Mac` instructions in `block`.
     let mut mac_map: BTreeMap<ValueId, (InstId, usize, ResolvedMac, Mac)> = BTreeMap::new();
@@ -2012,6 +2949,10 @@ fn extract_block_quads(
         if res0.fmt != res1.fmt {
             continue;
         }
+        // Under predication, keep paired MACs in the same segment (no intervening WorkgroupBarrier).
+        if sync_segs.get(&id0) != sync_segs.get(&id1) {
+            continue;
+        }
         // `m0`'s intermediate result must ONLY feed `m1`.
         let Some(u0) = uses.get(&v0) else {
             continue;
@@ -2027,8 +2968,10 @@ fn extract_block_quads(
             m1_val: v1,
             m1_pos: pos1,
             fmt: res1.fmt,
-            a: [res0.eff_a, res1.eff_a],
-            b: [res0.eff_b, res1.eff_b],
+            a: [canon_of(res0.eff_a), canon_of(res1.eff_a)],
+            b: [canon_of(res0.eff_b), canon_of(res1.eff_b)],
+            a_staged: [res0.staged_a, res1.staged_a],
+            b_staged: [res0.staged_b, res1.staged_b],
             c_in: m0.operands[2],
             stripped_fpexts: [
                 res0.stripped_fpexts[0],
@@ -2098,13 +3041,13 @@ fn extract_block_quads(
         let a_pairs = pair_strips(&a_strips, |s0, s1| {
             let order01 = [s0[0], s0[1], s1[0], s1[1]];
             if let Some(dl) =
-                match_direct_load(cx, strategy, slots, block, &inst_pos, &b_insts, order01)
+                match_direct_load(cx, strategy, slots, block, def_block, doms, order01)
             {
                 return Some((false, dl));
             }
             let order10 = [s1[0], s1[1], s0[0], s0[1]];
             if let Some(dl) =
-                match_direct_load(cx, strategy, slots, block, &inst_pos, &b_insts, order10)
+                match_direct_load(cx, strategy, slots, block, def_block, doms, order10)
             {
                 return Some((true, dl));
             }
@@ -2115,13 +3058,13 @@ fn extract_block_quads(
         let b_pairs = pair_strips(&b_strips, |s0, s1| {
             let order01 = [s0[0], s1[0], s0[1], s1[1]];
             if let Some(dl) =
-                match_direct_load(cx, strategy, slots, block, &inst_pos, &b_insts, order01)
+                match_direct_load(cx, strategy, slots, block, def_block, doms, order01)
             {
                 return Some((false, dl));
             }
             let order10 = [s1[0], s0[0], s1[1], s0[1]];
             if let Some(dl) =
-                match_direct_load(cx, strategy, slots, block, &inst_pos, &b_insts, order10)
+                match_direct_load(cx, strategy, slots, block, def_block, doms, order10)
             {
                 return Some((true, dl));
             }
@@ -2171,6 +3114,14 @@ fn extract_block_quads(
                 else {
                     continue;
                 };
+                // Under predication, all 4 K-pairs in one quad must live in the same segment.
+                let emit_seg = sync_segs.get(&emit_at).copied();
+                if q_kps
+                    .iter()
+                    .any(|kp| sync_segs.get(&kp.m0_inst).copied() != emit_seg)
+                {
+                    continue;
+                }
 
                 // Scheduling safety: no non-Phi instruction in `block` at or before `emit_pos` may
                 // consume any `d_vals[q]` (a `Phi` in `block` reads on the loop backedge at block
@@ -2210,13 +3161,43 @@ fn extract_block_quads(
                 }
                 let a_vals = [ar0[0], ar0[1], ar1[0], ar1[1]];
                 let b_vals = [bc0[0], bc1[0], bc0[1], bc1[1]];
+                let a_staged_vals = [
+                    kp00.a_staged[0],
+                    kp00.a_staged[1],
+                    kp10.a_staged[0],
+                    kp10.a_staged[1],
+                ];
+                let b_staged_vals = [
+                    kp00.b_staged[0],
+                    kp01.b_staged[0],
+                    kp00.b_staged[1],
+                    kp01.b_staged[1],
+                ];
                 let c_vals = q_kps.map(|kp| kp.c_in);
-                let mut stripped_fpexts = Vec::new();
+                let mut a_stripped_fpexts = Vec::new();
+                let mut b_stripped_fpexts = Vec::new();
                 for kp in &q_kps {
-                    for item in kp.stripped_fpexts.into_iter().flatten() {
-                        if !stripped_fpexts.contains(&item) {
-                            stripped_fpexts.push(item);
+                    for item in [kp.stripped_fpexts[0], kp.stripped_fpexts[2]]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if !a_stripped_fpexts.contains(&item) {
+                            a_stripped_fpexts.push(item);
                         }
+                    }
+                    for item in [kp.stripped_fpexts[1], kp.stripped_fpexts[3]]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if !b_stripped_fpexts.contains(&item) {
+                            b_stripped_fpexts.push(item);
+                        }
+                    }
+                }
+                let mut dup_load_vals = Vec::new();
+                for (&dup, &canon) in &canon_loads {
+                    if a_vals.contains(&canon) || b_vals.contains(&canon) {
+                        dup_load_vals.push(dup);
                     }
                 }
                 quads.push(RawQuad {
@@ -2225,13 +3206,17 @@ fn extract_block_quads(
                     k_pairs: q_kps,
                     a_vals,
                     b_vals,
+                    a_staged_vals,
+                    b_staged_vals,
                     c_vals,
                     d_vals,
                     emit_at,
                     emit_pos,
                     a_direct: *a_dl,
                     b_direct: *b_dl,
-                    stripped_fpexts,
+                    a_stripped_fpexts,
+                    b_stripped_fpexts,
+                    dup_load_vals,
                 });
             }
         }
@@ -2242,17 +3227,13 @@ fn extract_block_quads(
 }
 
 /// Pair strips into 2-element groups, prioritizing pairs whose 4 quadrants form a direct `16×16`
-/// memory load (returning `(first, second, Option<DirectLoad>)` in geometric order).
+/// memory load (returning `(first, second, Option<MatchedDirectLoad>)` in geometric order).
 fn pair_strips<F>(
     strips: &[[ValueId; 2]],
     mut check_direct: F,
-) -> Vec<(
-    [ValueId; 2],
-    [ValueId; 2],
-    Option<([InstId; 4], InstId, DirectMem)>,
-)>
+) -> Vec<([ValueId; 2], [ValueId; 2], Option<MatchedDirectLoad>)>
 where
-    F: FnMut([ValueId; 2], [ValueId; 2]) -> Option<(bool, ([InstId; 4], InstId, DirectMem))>,
+    F: FnMut([ValueId; 2], [ValueId; 2]) -> Option<(bool, MatchedDirectLoad)>,
 {
     let n = strips.len();
     let mut matched = vec![false; n];
@@ -2300,7 +3281,9 @@ pub(crate) fn plan(
     slots: &[Option<SlotChoice>],
     tier: Tier,
 ) {
-    // 1. Capability, kill-switch, tier, uniformity, and VMM gates.
+    // 1. Capability, kill-switch, tier, partial-group, and VMM gates.
+    //    Note: `predication.is_some()` is scoped per block/chain (uniform K-loops still coalesce
+    //    even when a boundary-guarded epilogue or conditional barrier enables predication).
     if crate::env_vars::simd_wmma_disabled() {
         return;
     }
@@ -2310,11 +3293,18 @@ pub(crate) fn plan(
     if cx.inputs.partial_threadgroups || cx.inputs.flat_grid {
         return;
     }
-    if cx.families.simd.predication.is_some() {
+    if cx
+        .families
+        .simd
+        .predication
+        .as_ref()
+        .is_some_and(|p| p.partial_groups)
+    {
         return;
     }
     let features = &cx.profile.fields().enabled.features;
-    if !features.contains(&VkFeature::CooperativeMatrix)
+    if !cx.profile.fields().vulkan_memory_model
+        || !features.contains(&VkFeature::CooperativeMatrix)
         || !features.contains(&VkFeature::VulkanMemoryModel)
         || !features.contains(&VkFeature::VulkanMemoryModelDeviceScope)
     {
@@ -2329,20 +3319,53 @@ pub(crate) fn plan(
         return;
     }
 
-    // 2. Collect use-def & CFG maps and extract candidate `2×2` quads per block.
+    // 2. Collect use-def, CFG, and dominator maps, and extract candidate `2×2` quads per uniform
+    //    block.
     let (uses, def_block) = collect_uses(cx);
     let preds = collect_preds(cx);
+    let doms = compute_doms(cx, &preds);
 
     let mut raw_quads: Vec<RawQuad> = Vec::new();
     for (b, _) in cx.body.blocks.iter() {
-        raw_quads.extend(extract_block_quads(cx, strategy, slots, b, &uses));
+        raw_quads.extend(extract_block_quads(
+            cx, strategy, slots, b, &uses, &def_block, &doms,
+        ));
     }
     if raw_quads.is_empty() {
         return;
     }
 
-    // 3. Chain consecutive quads within the same block (`Q_prev.d_vals == Q_next.c_vals` and
-    //    `Q_prev.d_vals` have no other uses).
+    // Cache per-block predicated sync segment maps for fast cross-segment checks.
+    let is_predicated = cx.families.simd.predication.is_some();
+    let mut seg_cache: BTreeMap<BlockId, (BTreeMap<InstId, usize>, usize)> = BTreeMap::new();
+    let same_segment = |cache: &mut BTreeMap<BlockId, (BTreeMap<InstId, usize>, usize)>,
+                        b: BlockId,
+                        i0: InstId,
+                        i1: InstId|
+     -> bool {
+        if !is_predicated {
+            return true;
+        }
+        let (segs, _) = cache
+            .entry(b)
+            .or_insert_with(|| block_sync_segs(cx, strategy, b));
+        segs.get(&i0) == segs.get(&i1)
+    };
+    let in_last_segment = |cache: &mut BTreeMap<BlockId, (BTreeMap<InstId, usize>, usize)>,
+                           b: BlockId,
+                           inst: InstId|
+     -> bool {
+        if !is_predicated {
+            return true;
+        }
+        let (segs, last) = cache
+            .entry(b)
+            .or_insert_with(|| block_sync_segs(cx, strategy, b));
+        segs.get(&inst).copied() == Some(*last)
+    };
+
+    // 3. Chain consecutive quads within the same block & predicated segment
+    //    (`Q_prev.d_vals == Q_next.c_vals` and `Q_prev.d_vals` have no other uses).
     let nq = raw_quads.len();
     let mut prev_quad: Vec<Option<usize>> = vec![None; nq];
     let mut next_quad: Vec<Option<usize>> = vec![None; nq];
@@ -2350,7 +3373,10 @@ pub(crate) fn plan(
     for (i, q) in raw_quads.iter().enumerate() {
         if let Some(&p) = by_dvals.get(&(q.block, q.c_vals)) {
             if let Some(pq) = raw_quads.get(p) {
-                if pq.fmt == q.fmt && next_quad.get(p).copied().flatten().is_none() {
+                if pq.fmt == q.fmt
+                    && next_quad.get(p).copied().flatten().is_none()
+                    && same_segment(&mut seg_cache, q.block, pq.emit_at, q.emit_at)
+                {
                     // Verify every `d_vals[k]` of `p` is used ONLY by `q.k_pairs[k].m0_inst`.
                     let only_q = pq.d_vals.iter().zip(q.k_pairs.iter()).all(|(dv, kp)| {
                         uses.get(dv)
@@ -2386,8 +3412,27 @@ pub(crate) fn plan(
     }
 
     // 4. Determine LDS budget limits.
+    //    - Zero-scratch direct chains (`DirectLoad` + loop-promoted accumulator + `DirectStore`)
+    //      allocate 0 bytes of scratch and are NEVER blocked by dynamic `[[threadgroup(n)]]` or
+    //      large static threadgroup arrays.
+    //    - Staged chains use full per-simdgroup scratch when `static_tg + max_sg * slot <= limit`,
+    //      or capped-slot scratch (`alloc_slots = min(num_sg, cap)` with `cap >= 8`) when large
+    //      static LDS (e.g. MLX 32-48 KiB `As`+`Bs`) + worst-case 32 simdgroups would otherwise
+    //      exceed 64 KiB.
     let limit = u64::from(cx.profile.fields().limits.max_compute_shared_memory_size);
-    let static_tg = workgroup::arena_bytes(access::local::static_workgroup_bytes(cx), 0);
+    let vote_bytes = if cx
+        .families
+        .simd
+        .predication
+        .as_ref()
+        .is_some_and(|p| p.vote_word)
+    {
+        u64::from(divergent::VOTE_BYTES)
+    } else {
+        0
+    };
+    let static_tg = workgroup::arena_bytes(access::local::static_workgroup_bytes(cx), 0)
+        .saturating_add(vote_bytes);
     let has_dynamic_tg = cx
         .families
         .access
@@ -2396,19 +3441,30 @@ pub(crate) fn plan(
         .as_ref()
         .is_some_and(|tg| !tg.regions.is_empty() || tg.imageblock.is_some());
     let max_sg = max_simdgroups(cx);
-    let fits_words = |words_per_sg: u32| -> bool {
+    const MIN_CAPPED_SLOTS: u64 = 8;
+    let scratch_mode_for = |words_per_sg: u32| -> Option<Option<u32>> {
         if words_per_sg == 0 {
-            return true;
+            return Some(None);
         }
         if has_dynamic_tg {
-            return false;
+            return None;
         }
-        let scratch = max_sg.saturating_mul(u64::from(words_per_sg) * 4);
-        static_tg.saturating_add(scratch) <= limit
+        let slot_bytes = u64::from(words_per_sg) * 4;
+        let full = max_sg.saturating_mul(slot_bytes);
+        if static_tg.saturating_add(full) <= limit {
+            return Some(None);
+        }
+        let free = limit.saturating_sub(static_tg);
+        let cap = (free / slot_bytes).min(max_sg);
+        if cap >= MIN_CAPPED_SLOTS {
+            Some(Some(u32::try_from(cap).unwrap_or(u32::MAX)))
+        } else {
+            None
+        }
     };
-    let max_allowed_scratch: u32 = if fits_words(256) {
+    let max_allowed_scratch: u32 = if scratch_mode_for(256).is_some() {
         256
-    } else if fits_words(128) {
+    } else if scratch_mode_for(128).is_some() {
         128
     } else {
         0
@@ -2420,29 +3476,37 @@ pub(crate) fn plan(
     let mut direct_load_dedup: BTreeMap<(BlockId, [InstId; 4], WmmaFormat, CoopMatrixUse), usize> =
         BTreeMap::new();
 
-    // Helper: intern a DirectLoadOp into `plan.direct_loads`.
+    // Helper: intern a DirectLoadOp into `plan.direct_loads`, promoting `spill_to_var` if any
+    // consumer lives in a different block or predicated segment.
     let intern_direct_load =
         |plan: &mut WmmaPlan,
          dedup: &mut BTreeMap<(BlockId, [InstId; 4], WmmaFormat, CoopMatrixUse), usize>,
-         block: BlockId,
          vals: [ValueId; 4],
          fmt: WmmaFormat,
          use_kind: CoopMatrixUse,
-         dl: ([InstId; 4], InstId, DirectMem)|
+         dl: MatchedDirectLoad,
+         spill_to_var: bool|
          -> usize {
-            let key = (block, dl.0, fmt, use_kind);
+            let (load_blk, insts, emit_at, mem) = dl;
+            let key = (load_blk, insts, fmt, use_kind);
             if let Some(&idx) = dedup.get(&key) {
+                if spill_to_var {
+                    if let Some(existing) = plan.direct_loads.get_mut(idx) {
+                        existing.spill_to_var = true;
+                    }
+                }
                 return idx;
             }
             let idx = plan.direct_loads.len();
             plan.direct_loads.push(DirectLoadOp {
-                block,
-                emit_at: dl.1,
-                insts: dl.0,
+                block: load_blk,
+                emit_at,
+                insts,
                 vals,
                 fmt,
                 use_kind,
-                mem: dl.2,
+                mem,
+                spill_to_var,
             });
             dedup.insert(key, idx);
             idx
@@ -2465,8 +3529,9 @@ pub(crate) fn plan(
         let fmt = head.fmt;
 
         // Try persistent loop-carried accumulator promotion first.
-        let loop_cand =
-            try_match_loop_acc(cx, strategy, slots, head, tail, &uses, &def_block, &preds);
+        let loop_cand = try_match_loop_acc(
+            cx, strategy, slots, head, tail, &uses, &def_block, &preds, &doms,
+        );
 
         // Compute minimum scratch words required for this entire chain.
         let mut chain_req_words: u32 = 0;
@@ -2488,7 +3553,10 @@ pub(crate) fn plan(
             Loop {
                 pred_init: BlockId,
                 header: BlockId,
+                loop_blocks: BTreeSet<BlockId>,
                 phis: [ValueId; 4],
+                init_vals: [ValueId; 4],
+                exit_phis: Option<[ValueId; 4]>,
                 init_kind: LoopInitPlan,
                 exit_plan: Option<LoopExitPlan>,
             },
@@ -2500,7 +3568,7 @@ pub(crate) fn plan(
         enum LoopInitPlan {
             Zero,
             Splat(ValueId),
-            DirectLoad([ValueId; 4], ([InstId; 4], InstId, DirectMem)),
+            DirectLoad([ValueId; 4], MatchedDirectLoad),
             StagedLds([ValueId; 4]),
         }
         enum LoopExitPlan {
@@ -2517,7 +3585,7 @@ pub(crate) fn plan(
         enum StraightInitPlan {
             Zero,
             Splat(ValueId),
-            DirectLoad([ValueId; 4], ([InstId; 4], InstId, DirectMem)),
+            DirectLoad([ValueId; 4], MatchedDirectLoad),
             StagedLds([ValueId; 4]),
         }
 
@@ -2536,16 +3604,26 @@ pub(crate) fn plan(
             };
             let exit_plan = match lc.exit {
                 None => None,
-                Some((exit_blk, exit_vals, ign)) => {
-                    if let Some(st) = match_direct_store(
-                        cx,
-                        strategy,
-                        slots,
-                        exit_blk,
-                        exit_vals,
-                        &uses,
-                        Some(ign),
-                    ) {
+                Some(LoopExitCand {
+                    block: exit_blk,
+                    vals: exit_vals,
+                    ignore_uses,
+                    allow_direct_store,
+                }) => {
+                    let st = if allow_direct_store {
+                        match_direct_store(
+                            cx,
+                            strategy,
+                            slots,
+                            exit_blk,
+                            exit_vals,
+                            &uses,
+                            ignore_uses,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(st) = st {
                         Some(LoopExitPlan::DirectStore {
                             block: exit_blk,
                             vals: exit_vals,
@@ -2564,20 +3642,15 @@ pub(crate) fn plan(
             ChainMode::Loop {
                 pred_init: lc.pred_init,
                 header: lc.header,
+                loop_blocks: lc.loop_blocks,
                 phis: lc.phis,
+                init_vals: lc.init_vals,
+                exit_phis: lc.exit_phis,
                 init_kind,
                 exit_plan,
             }
         } else {
             // Straight-line chain in `block`.
-            let Some(blk_data) = cx.body.blocks.get(block) else {
-                continue;
-            };
-            let b_insts: Vec<InstId> = blk_data.inst_ids().collect();
-            let mut inst_pos = BTreeMap::new();
-            for (pos, &id) in b_insts.iter().enumerate() {
-                inst_pos.insert(id, pos);
-            }
             let init_kind = if let Some(fill_init) =
                 match_uniform_fill(cx, strategy, block, head.c_vals, &def_block)
             {
@@ -2587,7 +3660,7 @@ pub(crate) fn plan(
                     _ => unreachable!(),
                 }
             } else if let Some(dl) =
-                match_direct_load(cx, strategy, slots, block, &inst_pos, &b_insts, head.c_vals)
+                match_direct_load(cx, strategy, slots, block, &def_block, &doms, head.c_vals)
             {
                 StraightInitPlan::DirectLoad(head.c_vals, dl)
             } else {
@@ -2596,7 +3669,8 @@ pub(crate) fn plan(
                 StraightInitPlan::StagedLds(head.c_vals)
             };
             let store_plan =
-                match_direct_store(cx, strategy, slots, block, tail.d_vals, &uses, None);
+                match_direct_store(cx, strategy, slots, block, tail.d_vals, &uses, None)
+                    .filter(|st| same_segment(&mut seg_cache, block, tail.emit_at, st.1));
             if store_plan.is_none() {
                 chain_req_words = chain_req_words.max(fmt.cd_scratch_words());
                 chain_pref_words = chain_pref_words.max(fmt.cd_scratch_words());
@@ -2612,7 +3686,10 @@ pub(crate) fn plan(
         if chain_req_words > max_allowed_scratch {
             continue;
         }
-        let chosen_words = if chain_pref_words <= max_allowed_scratch {
+        let chosen_words = if chain_pref_words <= max_allowed_scratch
+            && (scratch_mode_for(chain_pref_words) == Some(None)
+                || scratch_mode_for(chain_req_words) != Some(None))
+        {
             chain_pref_words
         } else {
             chain_req_words
@@ -2626,19 +3703,22 @@ pub(crate) fn plan(
             ChainMode::Loop {
                 pred_init,
                 header,
+                loop_blocks,
                 phis,
+                init_vals,
+                exit_phis,
                 init_kind,
                 exit_plan,
             } => {
                 let acc_init = match init_kind {
                     LoopInitPlan::Zero => {
-                        for &iv in &head_init_vals_for_loop(cx, header, phis, pred_init) {
+                        for &iv in &init_vals {
                             planned_fill_vals.insert(iv);
                         }
                         AccInit::Zero
                     }
                     LoopInitPlan::Splat(s) => {
-                        for &iv in &head_init_vals_for_loop(cx, header, phis, pred_init) {
+                        for &iv in &init_vals {
                             planned_fill_vals.insert(iv);
                         }
                         AccInit::Splat(s)
@@ -2647,14 +3727,16 @@ pub(crate) fn plan(
                         for &v in &ivs {
                             planned_direct_load_vals.insert(v);
                         }
+                        let spill =
+                            dl.0 != pred_init || !in_last_segment(&mut seg_cache, pred_init, dl.2);
                         let dl_idx = intern_direct_load(
                             &mut plan,
                             &mut direct_load_dedup,
-                            pred_init,
                             ivs,
                             fmt,
                             CoopMatrixUse::MatrixAccumulator,
                             dl,
+                            spill,
                         );
                         AccInit::DirectLoad(dl_idx)
                     }
@@ -2679,9 +3761,12 @@ pub(crate) fn plan(
                     fmt,
                     pred_init,
                     init: acc_init,
+                    init_vals,
                     header,
+                    loop_blocks,
                     phis,
                     back_vals: tail.d_vals,
+                    exit_phis,
                     exit,
                 });
                 (QuadAccIn::LoopVar(acc_id), QuadAccOut::StoreLoopVar(acc_id))
@@ -2707,14 +3792,16 @@ pub(crate) fn plan(
                         for &v in &cvs {
                             planned_direct_load_vals.insert(v);
                         }
+                        let spill = dl.0 != block
+                            || !same_segment(&mut seg_cache, block, dl.2, head.emit_at);
                         let dl_idx = intern_direct_load(
                             &mut plan,
                             &mut direct_load_dedup,
-                            block,
                             cvs,
                             fmt,
                             CoopMatrixUse::MatrixAccumulator,
                             dl,
+                            spill,
                         );
                         AccInit::DirectLoad(dl_idx)
                     }
@@ -2736,42 +3823,66 @@ pub(crate) fn plan(
             let Some(q) = raw_quads.get(qi) else {
                 continue;
             };
-            planned_stripped_fpexts.extend(q.stripped_fpexts.iter().copied());
+            planned_direct_load_vals.extend(q.dup_load_vals.iter().copied());
             let a_src = match q.a_direct {
                 Some(dl) => {
+                    for &(fv, fid, _) in &q.a_stripped_fpexts {
+                        planned_stripped_fpexts.insert((fv, fid));
+                    }
                     for &v in &q.a_vals {
                         planned_direct_load_vals.insert(v);
                     }
+                    let spill =
+                        dl.0 != q.block || !same_segment(&mut seg_cache, q.block, dl.2, q.emit_at);
                     let idx = intern_direct_load(
                         &mut plan,
                         &mut direct_load_dedup,
-                        q.block,
                         q.a_vals,
                         fmt,
                         CoopMatrixUse::MatrixA,
                         dl,
+                        spill,
                     );
                     OperandSrc::Direct(idx)
                 }
-                None => OperandSrc::StagedLds(q.a_vals),
+                None => {
+                    for &(fv, fid, same_block) in &q.a_stripped_fpexts {
+                        if same_block {
+                            planned_stripped_fpexts.insert((fv, fid));
+                        }
+                    }
+                    OperandSrc::StagedLds(q.a_staged_vals)
+                }
             };
             let b_src = match q.b_direct {
                 Some(dl) => {
+                    for &(fv, fid, _) in &q.b_stripped_fpexts {
+                        planned_stripped_fpexts.insert((fv, fid));
+                    }
                     for &v in &q.b_vals {
                         planned_direct_load_vals.insert(v);
                     }
+                    let spill =
+                        dl.0 != q.block || !same_segment(&mut seg_cache, q.block, dl.2, q.emit_at);
                     let idx = intern_direct_load(
                         &mut plan,
                         &mut direct_load_dedup,
-                        q.block,
                         q.b_vals,
                         fmt,
                         CoopMatrixUse::MatrixB,
                         dl,
+                        spill,
                     );
                     OperandSrc::Direct(idx)
                 }
-                None => OperandSrc::StagedLds(q.b_vals),
+                None => {
+                    for &(fv, fid, same_block) in &q.b_stripped_fpexts {
+                        if same_block {
+                            planned_stripped_fpexts.insert((fv, fid));
+                        }
+                    }
+                    OperandSrc::StagedLds(q.b_staged_vals)
+                }
             };
             let c_in = match prev_emitted_idx {
                 None => head_acc_in,
@@ -2823,6 +3934,8 @@ pub(crate) fn plan(
         return;
     }
 
+    plan.scratch_slot_cap = scratch_mode_for(plan.scratch_words_per_sg).flatten();
+
     // 6. Request `u16` narrow views on any `DirectMemTarget::View { use_u16_view: true }` slot so
     //    `access::declare` emits the `StorageBuffer { u16[] }` descriptor view we address.
     for mem in plan
@@ -2852,6 +3965,7 @@ pub(crate) fn plan(
         cx,
         &mut plan,
         &uses,
+        &def_block,
         &planned_direct_load_vals,
         &planned_fill_vals,
         &planned_stripped_fpexts,
@@ -2862,45 +3976,31 @@ pub(crate) fn plan(
     cx.families.simd.wmma = plan;
 }
 
+/// Candidate loop exit handling.
+struct LoopExitCand {
+    block: BlockId,
+    vals: [ValueId; 4],
+    ignore_uses: Option<[(BlockId, InstId); 4]>,
+    allow_direct_store: bool,
+}
+
 /// Candidate loop-carried accumulator match.
 struct LoopAccCand {
     pred_init: BlockId,
     header: BlockId,
+    loop_blocks: BTreeSet<BlockId>,
     phis: [ValueId; 4],
     init_vals: [ValueId; 4],
     init_fill: Option<AccInit>,
-    init_direct: Option<([InstId; 4], InstId, DirectMem)>,
-    exit: Option<(BlockId, [ValueId; 4], [(BlockId, InstId); 4])>,
+    init_direct: Option<MatchedDirectLoad>,
+    exit_phis: Option<[ValueId; 4]>,
+    exit: Option<LoopExitCand>,
 }
 
-fn head_init_vals_for_loop(
-    cx: &SelectCx<'_>,
-    header: BlockId,
-    phis: [ValueId; 4],
-    pred_init: BlockId,
-) -> [ValueId; 4] {
-    let mut out = phis;
-    let _ = header;
-    for (slot, &pv) in out.iter_mut().zip(phis.iter()) {
-        if let Some(Value::Inst(pid)) = value_of_id(cx, pv) {
-            if let Some(Inst {
-                kind: InstKind::Phi { incoming, .. },
-                ..
-            }) = cx.body.insts.get(pid)
-            {
-                if let Some((val, _)) = incoming.iter().find(|(_, from)| *from == pred_init) {
-                    if let Some(iv) = cx.values.id(*val) {
-                        *slot = iv;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Attempt to match `head`..`tail` in block `B` against a loop-carried 2×2 phi accumulator.
-/// Supports both `do-while` (`header == B == latch`) and `for`-loop (`header -> B == latch -> header`).
+/// Attempt to match `head`..`tail` in block `body_blk` against a loop-carried 2×2 phi accumulator.
+/// Supports `do-while`, `for`-loops, multi-block K-loops (internal prefetch/guard diamonds and
+/// separate latches), LCSSA / guarded-loop merge exit phis (`if (k_tiles > 0)`), and multi-block
+/// post-loop epilogues (`store_fast` / `store_safe`).
 #[allow(clippy::too_many_arguments)]
 fn try_match_loop_acc(
     cx: &SelectCx<'_>,
@@ -2911,8 +4011,12 @@ fn try_match_loop_acc(
     uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
     def_block: &BTreeMap<ValueId, BlockId>,
     preds: &BTreeMap<BlockId, Vec<BlockId>>,
+    doms: &BTreeMap<BlockId, BTreeSet<BlockId>>,
 ) -> Option<LoopAccCand> {
     let body_blk = head.block;
+    if !is_uniform_block(cx, body_blk) {
+        return None;
+    }
     let phis = head.c_vals;
     // All 4 `c_vals` must be distinct Phi instructions in the same header block `H`.
     let [p0, p1, p2, p3] = phis;
@@ -2921,11 +4025,14 @@ fn try_match_loop_acc(
     }
     let mut header_opt: Option<BlockId> = None;
     let mut pred_init_opt: Option<BlockId> = None;
+    let mut latch_opt: Option<BlockId> = None;
     let mut init_vals = [phis[0]; 4];
-    for ((&pv, &back_v), iv_slot) in phis
+    let mut phi_inst_ids = [InstId::new(0); 4];
+    for (((&pv, &back_v), iv_slot), pid_slot) in phis
         .iter()
         .zip(tail.d_vals.iter())
         .zip(init_vals.iter_mut())
+        .zip(phi_inst_ids.iter_mut())
     {
         let h = *def_block.get(&pv)?;
         match header_opt {
@@ -2936,25 +4043,29 @@ fn try_match_loop_acc(
         let Some(Value::Inst(pid)) = value_of_id(cx, pv) else {
             return None;
         };
+        *pid_slot = pid;
         let InstKind::Phi { incoming, .. } = &cx.body.insts.get(pid)?.kind else {
             return None;
         };
         if incoming.len() != 2 {
             return None;
         }
-        // One incoming edge must be `(tail.d_vals[i], body_blk)`.
-        let mut found_back = false;
+        // One incoming edge must carry `tail.d_vals[i]` from a latch block dominated by `body_blk`.
+        let mut found_back: Option<BlockId> = None;
         let mut found_init: Option<(ValueId, BlockId)> = None;
         for &(val, from) in incoming.iter() {
             let vid = cx.values.id(val)?;
-            if from == body_blk && vid == back_v {
-                found_back = true;
+            if vid == back_v && dominates(doms, body_blk, from) && found_back.is_none() {
+                found_back = Some(from);
             } else {
                 found_init = Some((vid, from));
             }
         }
-        if !found_back {
-            return None;
+        let l_blk = found_back?;
+        match latch_opt {
+            None => latch_opt = Some(l_blk),
+            Some(prev) if prev == l_blk => {}
+            _ => return None,
         }
         let (iv, p_init) = found_init?;
         match pred_init_opt {
@@ -2966,142 +4077,262 @@ fn try_match_loop_acc(
     }
     let header = header_opt?;
     let pred_init = pred_init_opt?;
-    if pred_init == body_blk || pred_init == header {
+    let latch = latch_opt?;
+    if !is_uniform_block(cx, header) {
+        return None;
+    }
+    let loop_blocks = natural_loop(header, latch, preds);
+    if !loop_blocks.contains(&body_blk) || loop_blocks.contains(&pred_init) {
+        return None;
+    }
+    if !dominates(doms, header, body_blk) || !dominates(doms, body_blk, latch) {
+        return None;
+    }
+    if !body_is_single_exec_per_trip(cx, header, body_blk, &loop_blocks) {
         return None;
     }
 
-    // Verify exact CFG structure:
-    // - `do-while`: `header == body_blk`, `body_blk` branches back to `header`.
-    // - `for`-loop: `header` branches to `body_blk`, `body_blk` has single predecessor `header`
-    //   and single successor `header`.
-    if header != body_blk {
-        let b_preds = preds.get(&body_blk)?;
-        if b_preds.as_slice() != [header] {
-            return None;
-        }
-        let b_succs: Vec<BlockId> = cx.body.successors(body_blk).collect();
-        if b_succs.as_slice() != [header] {
-            return None;
-        }
-    }
-
-    // Classify all uses of `phis` and `tail.d_vals` outside the loop update itself.
-    let mut exit_from_phi: Option<BlockId> = None;
-    for (&pv, kp) in phis.iter().zip(head.k_pairs.iter()) {
+    // Classify all uses of `phis` and `tail.d_vals` inside vs outside `loop_blocks`.
+    let mut ext_phi_uses: [Vec<(BlockId, InstId)>; 4] = Default::default();
+    for (slot, (&pv, kp)) in ext_phi_uses
+        .iter_mut()
+        .zip(phis.iter().zip(head.k_pairs.iter()))
+    {
         let u = uses.get(&pv)?;
         for &(ub, uid) in u {
             if ub == body_blk && uid == kp.m0_inst {
                 continue;
             }
-            if ub == body_blk || ub == header {
+            if loop_blocks.contains(&ub) {
                 return None;
             }
-            match exit_from_phi {
-                None => exit_from_phi = Some(ub),
-                Some(prev) if prev == ub => {}
-                _ => return None,
-            }
+            slot.push((ub, uid));
         }
     }
 
-    let mut exit_from_back: Option<BlockId> = None;
-    for (&dv, &pv) in tail.d_vals.iter().zip(phis.iter()) {
+    let mut ext_back_uses: [Vec<(BlockId, InstId)>; 4] = Default::default();
+    for (slot, (&dv, &pid)) in ext_back_uses
+        .iter_mut()
+        .zip(tail.d_vals.iter().zip(phi_inst_ids.iter()))
+    {
         let u = uses.get(&dv)?;
-        let Some(Value::Inst(pid)) = value_of_id(cx, pv) else {
-            return None;
-        };
         for &(ub, uid) in u {
             if ub == header && uid == pid {
                 continue;
             }
-            if ub == body_blk || ub == header {
+            if loop_blocks.contains(&ub) {
                 return None;
             }
-            match exit_from_back {
-                None => exit_from_back = Some(ub),
-                Some(prev) if prev == ub => {}
-                _ => return None,
+            slot.push((ub, uid));
+        }
+    }
+
+    let has_phi_ext = ext_phi_uses.iter().any(|v| !v.is_empty());
+    let has_back_ext = ext_back_uses.iter().any(|v| !v.is_empty());
+    if has_phi_ext && has_back_ext {
+        return None;
+    }
+
+    let mut init_blk = pred_init;
+    let mut exit_phis_opt: Option<[ValueId; 4]> = None;
+    let exit = if !has_phi_ext && !has_back_ext {
+        None
+    } else {
+        if has_phi_ext && !body_cannot_exit_before_header(cx, header, body_blk, &loop_blocks) {
+            return None;
+        }
+        let (src_vals, ext_uses, loop_ign) = if has_phi_ext {
+            (
+                phis,
+                &ext_phi_uses,
+                head.k_pairs.map(|kp| (body_blk, kp.m0_inst)),
+            )
+        } else {
+            (
+                tail.d_vals,
+                &ext_back_uses,
+                phi_inst_ids.map(|pid| (header, pid)),
+            )
+        };
+
+        // Collect all exit blocks reachable from `loop_blocks`.
+        let mut loop_exits: BTreeSet<BlockId> = BTreeSet::new();
+        for &lb in &loop_blocks {
+            for succ in cx.body.successors(lb) {
+                if !loop_blocks.contains(&succ) {
+                    loop_exits.insert(succ);
+                }
+            }
+        }
+        if loop_exits.len() != 1 {
+            return None;
+        }
+        let eb = *loop_exits.iter().next()?;
+        if !is_uniform_block(cx, eb) {
+            return None;
+        }
+
+        // Check if every external use of `src_vals[i]` is a single distinct LCSSA/merge `Phi` in `eb`.
+        let maybe_exit_phis: Option<[ValueId; 4]> = (|| {
+            let mut eps = [phis[0]; 4];
+            for (ep_dst, eu) in eps.iter_mut().zip(ext_uses.iter()) {
+                let &[(ub, uid)] = eu.as_slice() else {
+                    return None;
+                };
+                if ub != eb {
+                    return None;
+                }
+                if !matches!(
+                    cx.body.insts.get(uid).map(|n| &n.kind),
+                    Some(InstKind::Phi { .. })
+                ) {
+                    return None;
+                }
+                *ep_dst = cx.values.inst(uid)?;
+            }
+            if eps[0] == eps[1]
+                || eps[0] == eps[2]
+                || eps[0] == eps[3]
+                || eps[1] == eps[2]
+                || eps[1] == eps[3]
+                || eps[2] == eps[3]
+            {
+                return None;
+            }
+            Some(eps)
+        })();
+
+        if let Some(eps) = maybe_exit_phis {
+            // Validate every incoming edge of each exit phi `eps[i]`:
+            // - From inside `loop_blocks`: MUST carry `src_vals[i]`.
+            // - From outside `loop_blocks`: MUST carry `init_vals[i]` (guarded-loop bypass!).
+            let mut bypass_preds: BTreeSet<BlockId> = BTreeSet::new();
+            for ((&ep, &sv), &iv) in eps.iter().zip(src_vals.iter()).zip(init_vals.iter()) {
+                let Some(Value::Inst(epid)) = value_of_id(cx, ep) else {
+                    return None;
+                };
+                let InstKind::Phi { incoming, .. } = &cx.body.insts.get(epid)?.kind else {
+                    return None;
+                };
+                if incoming.is_empty() {
+                    return None;
+                }
+                let mut saw_loop_edge = false;
+                for &(val, from) in incoming.iter() {
+                    let vid = cx.values.id(val)?;
+                    if loop_blocks.contains(&from) {
+                        if vid != sv {
+                            return None;
+                        }
+                        saw_loop_edge = true;
+                    } else {
+                        if vid != iv {
+                            return None;
+                        }
+                        bypass_preds.insert(from);
+                    }
+                }
+                if !saw_loop_edge {
+                    return None;
+                }
+            }
+
+            if !bypass_preds.is_empty() {
+                // Find a single uniform dominator block for both `pred_init` and all `bypass_preds`.
+                if bypass_preds
+                    .iter()
+                    .all(|&bp| dominates(doms, pred_init, bp))
+                {
+                    init_blk = pred_init;
+                } else if let Some(&[guard_blk]) = preds.get(&pred_init).map(Vec::as_slice) {
+                    if !loop_blocks.contains(&guard_blk)
+                        && bypass_preds
+                            .iter()
+                            .all(|&bp| dominates(doms, guard_blk, bp))
+                    {
+                        init_blk = guard_blk;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            exit_phis_opt = Some(eps);
+            let all_ep_in_eb = eps.iter().all(|ep| {
+                uses.get(ep)
+                    .is_some_and(|u| u.iter().all(|&(ub, _)| ub == eb))
+            });
+            Some(LoopExitCand {
+                block: eb,
+                vals: eps,
+                ignore_uses: None,
+                allow_direct_store: all_ep_in_eb,
+            })
+        } else {
+            // Direct uses of `src_vals` (no exit phis): `eb` must be entered ONLY from `loop_blocks`
+            // and must dominate every external use (supporting multi-block epilogues!).
+            let e_preds = preds.get(&eb)?;
+            if e_preds.iter().any(|p| !loop_blocks.contains(p)) {
+                return None;
+            }
+            for eu in ext_uses {
+                for &(ub, uid) in eu {
+                    if !dominates(doms, eb, ub) {
+                        return None;
+                    }
+                    if matches!(
+                        cx.body.insts.get(uid).map(|n| &n.kind),
+                        Some(InstKind::Phi { .. })
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            let all_in_eb = ext_uses
+                .iter()
+                .all(|eu| !eu.is_empty() && eu.iter().all(|&(ub, _)| ub == eb));
+            Some(LoopExitCand {
+                block: eb,
+                vals: src_vals,
+                ignore_uses: Some(loop_ign),
+                allow_direct_store: all_in_eb,
+            })
+        }
+    };
+
+    if !is_uniform_block(cx, init_blk) {
+        return None;
+    }
+
+    // Analyze `init_vals` in `init_blk`.
+    let init_fill = match_uniform_fill(cx, strategy, init_blk, init_vals, def_block);
+    let init_direct = if init_fill.is_none() && init_blk == pred_init {
+        match_direct_load(cx, strategy, slots, init_blk, def_block, doms, init_vals)
+    } else {
+        None
+    };
+    // If `init_blk` was promoted to a guard block (not `pred_init`) and needs `StagedLds`, ensure
+    // every `init_vals[i]` is available in `init_blk` (const/arg or defined in a block dominating `init_blk`).
+    if init_blk != pred_init && init_fill.is_none() && init_direct.is_none() {
+        for &iv in &init_vals {
+            if let Some(&db) = def_block.get(&iv) {
+                if !dominates(doms, db, init_blk) {
+                    return None;
+                }
             }
         }
     }
 
-    let exit = match (exit_from_phi, exit_from_back) {
-        (Some(_), Some(_)) => return None,
-        (Some(eb), None) => {
-            // Exit reads `phis`: verify `eb` is only entered from `header` (so `acc_var` is live).
-            let e_preds = preds.get(&eb)?;
-            if e_preds.iter().any(|&p| p != header && p != body_blk) {
-                return None;
-            }
-            // Reject if any exit use is itself a Phi (keeps exit handling simple & sound).
-            for &pv in &phis {
-                if let Some(u) = uses.get(&pv) {
-                    for &(ub, uid) in u {
-                        if ub == eb
-                            && matches!(
-                                cx.body.insts.get(uid).map(|n| &n.kind),
-                                Some(InstKind::Phi { .. })
-                            )
-                        {
-                            return None;
-                        }
-                    }
-                }
-            }
-            Some((eb, phis, head.k_pairs.map(|kp| (body_blk, kp.m0_inst))))
-        }
-        (None, Some(eb)) => {
-            let e_preds = preds.get(&eb)?;
-            if e_preds.iter().any(|&p| p != body_blk) {
-                return None;
-            }
-            let mut phi_uses = [(header, InstId::new(0)); 4];
-            for (slot, &pv) in phi_uses.iter_mut().zip(phis.iter()) {
-                let Some(Value::Inst(pid)) = value_of_id(cx, pv) else {
-                    return None;
-                };
-                *slot = (header, pid);
-            }
-            for &dv in &tail.d_vals {
-                if let Some(u) = uses.get(&dv) {
-                    for &(ub, uid) in u {
-                        if ub == eb
-                            && matches!(
-                                cx.body.insts.get(uid).map(|n| &n.kind),
-                                Some(InstKind::Phi { .. })
-                            )
-                        {
-                            return None;
-                        }
-                    }
-                }
-            }
-            Some((eb, tail.d_vals, phi_uses))
-        }
-        (None, None) => None,
-    };
-
-    // Analyze `init_vals` in `pred_init`.
-    let init_fill = match_uniform_fill(cx, strategy, pred_init, init_vals, def_block);
-    let init_direct = if init_fill.is_none() {
-        let p_blk = cx.body.blocks.get(pred_init)?;
-        let p_insts: Vec<InstId> = p_blk.inst_ids().collect();
-        let mut p_pos = BTreeMap::new();
-        for (pos, &id) in p_insts.iter().enumerate() {
-            p_pos.insert(id, pos);
-        }
-        match_direct_load(cx, strategy, slots, pred_init, &p_pos, &p_insts, init_vals)
-    } else {
-        None
-    };
-
     Some(LoopAccCand {
-        pred_init,
+        pred_init: init_blk,
         header,
+        loop_blocks,
         phis,
         init_vals,
         init_fill,
         init_direct,
+        exit_phis: exit_phis_opt,
         exit,
     })
 }
@@ -3111,6 +4342,7 @@ fn finalize_plan_indices(
     cx: &SelectCx<'_>,
     plan: &mut WmmaPlan,
     uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
+    def_block: &BTreeMap<ValueId, BlockId>,
     planned_direct_load_vals: &BTreeSet<ValueId>,
     planned_fill_vals: &BTreeSet<ValueId>,
     planned_stripped_fpexts: &BTreeSet<(ValueId, InstId)>,
@@ -3142,6 +4374,11 @@ fn finalize_plan_indices(
         plan.init_at_end.entry(acc.pred_init).or_default().push(ai);
         for &pv in &acc.phis {
             plan.suppressed_phis.insert(pv);
+        }
+        if let Some(eps) = acc.exit_phis {
+            for ep in eps {
+                plan.suppressed_phis.insert(ep);
+            }
         }
         if let Some(LoopExit::UnpackAtEntry { block, .. }) = acc.exit {
             plan.unpack_at_entry.entry(block).or_default().push(ai);
@@ -3185,6 +4422,7 @@ fn finalize_plan_indices(
     // 3a. Suppress stripped `fpext <64 x f16|bf16> to <64 x f32>` instructions first when all of
     //     their uses are WMMA-consumed so their underlying `Load8x8` instructions can also be
     //     suppressed cleanly in step 3b.
+    let mut suppressed_vals: BTreeSet<ValueId> = BTreeSet::new();
     let mut fpexts_to_suppress = Vec::new();
     for &(fv, fid) in planned_stripped_fpexts {
         if staged_vals.contains(&fv) {
@@ -3195,6 +4433,7 @@ fn finalize_plan_indices(
             .is_some_and(|u| u.iter().all(|&(_, uid)| is_wmma_consumed(uid)));
         if all_consumed {
             fpexts_to_suppress.push(fid);
+            suppressed_vals.insert(fv);
         }
     }
     plan.suppressed_insts.extend(fpexts_to_suppress);
@@ -3228,35 +4467,57 @@ fn finalize_plan_indices(
             .is_some_and(|u| u.iter().all(|&(_, uid)| is_wmma_consumed_after_fpext(uid)));
         if all_consumed {
             to_suppress.push(id);
+            suppressed_vals.insert(v);
         }
     }
     plan.suppressed_insts.extend(to_suppress);
 
     // 4. Compute `skip_imports`: skip loading a demoted `<64 x T>` variable at top of block `b`
-    //    whenever `v` is a promoted `LoopAcc` phi/back-val (never stored into its demoted var!)
-    //    OR `v` is a suppressed `Fill`/`Load8x8` whose every use in `b` is suppressed.
-    for acc in &plan.loop_accs {
-        // Loop body reads `acc_var`, never demoted `phis`.
-        for &pv in &acc.phis {
-            for (b, _) in cx.body.blocks.iter() {
-                if b != acc.header {
-                    plan.skip_imports.insert((b, pv));
+    //    whenever `v` is a suppressed `fpext`/`Fill`/`Load8x8` OR a promoted `LoopAcc` phi/back-val
+    //    inside the loop (leaving post-exit child blocks free to import unpacked demoted vars!).
+    for &sv in &suppressed_vals {
+        let db = def_block.get(&sv).copied();
+        if let Some(u) = uses.get(&sv) {
+            for &(ub, _) in u {
+                if Some(ub) != db {
+                    plan.skip_imports.insert((ub, sv));
                 }
             }
         }
-        // Exit block either unpacks `back_vals`/`phis` at entry or directly stores from `acc_var`.
+    }
+    for acc in &plan.loop_accs {
+        // Loop blocks read `acc_var`, never demoted `phis` or `back_vals`.
+        for &lb in &acc.loop_blocks {
+            if lb != acc.header {
+                for &pv in &acc.phis {
+                    plan.skip_imports.insert((lb, pv));
+                }
+            }
+            for &bv in &acc.back_vals {
+                if def_block.get(&bv).copied() != Some(lb) {
+                    plan.skip_imports.insert((lb, bv));
+                }
+            }
+        }
+        // Exit block either unpacks `vals` at entry or directly stores from `acc_var`.
+        // Note: post-exit child blocks (`b ∉ loop_blocks && b != block`) are NOT skipped so they
+        // read the demoted `<64 x T>` variables populated by `on_block_entry(block)`.
         if let Some(
             LoopExit::DirectStore { block, vals } | LoopExit::UnpackAtEntry { block, vals },
         ) = &acc.exit
         {
-            for &v in vals {
+            for &v in vals
+                .iter()
+                .chain(acc.phis.iter())
+                .chain(acc.back_vals.iter())
+            {
                 plan.skip_imports.insert((*block, v));
             }
         }
         // If `init` was a suppressed `Fill` from a dominating block, `pred_init` doesn't need to
         // import its suppressed `<64 x T>` demoted var.
         if matches!(acc.init, AccInit::Zero | AccInit::Splat(_)) {
-            for &iv in &head_init_vals_for_loop(cx, acc.header, acc.phis, acc.pred_init) {
+            for &iv in &acc.init_vals {
                 if let Some(Value::Inst(id)) = value_of_id(cx, iv) {
                     if plan.suppressed_insts.contains(&id) {
                         plan.skip_imports.insert((acc.pred_init, iv));
@@ -3286,7 +4547,7 @@ fn konst_u32(mb: &mut ModuleBuilder, v: u32) -> BResult<ConstId> {
     })
 }
 
-/// Declare the per-simdgroup `Workgroup` scratch array `[[u32; scratch_words]; num_sg]` and
+/// Declare the per-simdgroup `Workgroup` scratch array `[[u32; scratch_words]; alloc_slots]` and
 /// `BuiltIn::SubgroupId` when the WMMA plan uses LDS re-staging or fragment unpacking.
 pub(crate) fn declare(
     mb: &mut ModuleBuilder,
@@ -3309,6 +4570,15 @@ pub(crate) fn declare(
     let five = konst_u32(mb, 5)?;
     let num_sg = mb.spec_op(SpecOp::ShiftRightLogical, u32_, &[sum, five])?;
 
+    let alloc_slots = if let Some(cap) = wmma.scratch_slot_cap {
+        let bool_ = mb.ty(Type::Bool)?;
+        let cap_k = konst_u32(mb, cap)?;
+        let lt = mb.spec_op(SpecOp::ULessThan, bool_, &[num_sg, cap_k])?;
+        mb.spec_op(SpecOp::Select, u32_, &[lt, num_sg, cap_k])?
+    } else {
+        num_sg
+    };
+
     let tile_len = konst_u32(mb, wmma.scratch_words_per_sg)?;
     let tile_ty = mb.ty(Type::Array {
         elem: u32_,
@@ -3317,7 +4587,7 @@ pub(crate) fn declare(
     })?;
     let arr_ty = mb.ty(Type::Array {
         elem: tile_ty,
-        len: num_sg,
+        len: alloc_slots,
         stride: None,
     })?;
     let scratch = mb.plain_global(StorageClass::Workgroup, arr_ty, None)?;
@@ -3325,6 +4595,7 @@ pub(crate) fn declare(
     Ok(WmmaDecl {
         scratch: Some(scratch),
         subgroup_id: Some(subgroup_id),
+        num_sg: Some(num_sg),
     })
 }
 
@@ -3354,6 +4625,56 @@ fn acc_var_ptr(
     fb.var_ptr(var)
 }
 
+/// Get or lazily allocate the `Function`-storage `OpVariable` for a cross-block/cross-segment
+/// `DirectLoadOp`.
+fn load_var_ptr(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    dl_idx: usize,
+) -> BResult<SValue> {
+    if let Some(&var) = cx.wmma.load_vars.get(&dl_idx) {
+        return fb.var_ptr(var);
+    }
+    let Some(dl) = cx.plan.families.simd.wmma.direct_loads.get(dl_idx) else {
+        return Err(cx.fail("WMMA DirectLoad index out of bounds"));
+    };
+    let fmt = dl.fmt;
+    let use_kind = dl.use_kind;
+    let elem_ty = match use_kind {
+        CoopMatrixUse::MatrixA | CoopMatrixUse::MatrixB => fmt.ab_spv_ty(fb.module())?,
+        CoopMatrixUse::MatrixAccumulator => fmt.cd_spv_ty(fb.module())?,
+    };
+    let mat_ty = fb.module().coop_matrix_ty(elem_ty, 16, 16, use_kind)?;
+    let var = fb.local_var(mat_ty, None)?;
+    cx.wmma.load_vars.insert(dl_idx, var);
+    fb.var_ptr(var)
+}
+
+fn read_direct_load(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    dl_idx: usize,
+    label: &str,
+) -> BResult<SValue> {
+    let spill = cx
+        .plan
+        .families
+        .simd
+        .wmma
+        .direct_loads
+        .get(dl_idx)
+        .is_some_and(|dl| dl.spill_to_var);
+    if spill {
+        let p = load_var_ptr(cx, fb, dl_idx)?;
+        return fb.load(p, MemAccess::default());
+    }
+    cx.wmma
+        .direct_loads
+        .get(&dl_idx)
+        .copied()
+        .ok_or_else(|| cx.fail(label))
+}
+
 /// Emit a subgroup-scope workgroup-memory barrier under the Vulkan Memory Model.
 fn subgroup_lds_barrier(fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     let sem = barrier::semantics(
@@ -3367,6 +4688,19 @@ fn subgroup_lds_barrier(fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     fb.control_barrier(Scope::Subgroup, Scope::Subgroup, sem)
 }
 
+/// Emit a workgroup-scope workgroup-memory barrier under the Vulkan Memory Model.
+fn workgroup_lds_barrier(fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let sem = barrier::semantics(
+        MemFlags {
+            threadgroup: true,
+            ..MemFlags::default()
+        },
+        MemoryOrder::AcquireRelease,
+        BarrierModel::Vulkan,
+    );
+    fb.control_barrier(Scope::Workgroup, Scope::Workgroup, sem)
+}
+
 fn load_subgroup_id(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     let Some(g) = cx.decl.families.simd.wmma.subgroup_id else {
         return Err(cx.fail("WMMA scratch used without declared SubgroupId"));
@@ -3375,17 +4709,76 @@ fn load_subgroup_id(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResul
     fb.load(p, MemAccess::default())
 }
 
-fn scratch_word_ptr(
+fn scratch_word_ptr_global(
+    fb: &mut FunctionBuilder<'_>,
+    scratch: GlobalId,
+    slot: SValue,
+    word_idx: SValue,
+) -> BResult<SValue> {
+    let base = fb.module().global_value(scratch)?;
+    fb.access_chain(base, &[slot, word_idx])
+}
+
+/// Execute `action(fb, slot)` using either direct per-simdgroup slot `sg` (when uncapped OR
+/// `num_sg <= cap`, which RADV constant-folds at pipeline compile time!) or workgroup-synchronized
+/// batches of `cap` simdgroups when `num_sg > cap`.
+fn run_with_scratch_slot<F>(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     sg: SValue,
-    word_idx: SValue,
-) -> BResult<SValue> {
-    let Some(g) = cx.decl.families.simd.wmma.scratch else {
-        return Err(cx.fail("WMMA scratch used without declared Workgroup array"));
+    action: F,
+) -> BResult<()>
+where
+    F: Fn(&mut FunctionBuilder<'_>, SValue) -> BResult<()> + Clone + 'static,
+{
+    let Some(cap) = cx.plan.families.simd.wmma.scratch_slot_cap else {
+        return action(fb, sg);
     };
-    let base = fb.module().global_value(g)?;
-    fb.access_chain(base, &[sg, word_idx])
+    let Some(num_sg_const) = cx.decl.families.simd.wmma.num_sg else {
+        return Err(cx.fail("WMMA capped scratch used without declared num_sg"));
+    };
+    let num_sg = fb.module().const_value(num_sg_const)?;
+    let cap_val = k32(fb, cap)?;
+    let fits_all = fb.binary(BinOp::ULessThanEqual, num_sg, cap_val)?;
+    let action_fast = action.clone();
+    let fast_arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        action_fast(fb, sg)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    let slow_arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        let u32_ = fb.uint_ty(32)?;
+        let base_var = fb.local_var(u32_, None)?;
+        let base_ptr = fb.var_ptr(base_var)?;
+        let zero = k32(fb, 0)?;
+        fb.store(base_ptr, zero, MemAccess::default())?;
+        let action_loop = action.clone();
+        let body: LoopFn<'_, ()> = Box::new(move |fb, ctx, lc| {
+            let base = fb.load(base_ptr, MemAccess::default())?;
+            let done = fb.binary(BinOp::UGreaterThanEqual, base, num_sg)?;
+            let exit: ArmFn<'_, ()> = Box::new(move |fb, _| {
+                lc.break_(fb)?;
+                Ok(ArmEnd::Exits)
+            });
+            fb.if_(ctx, done, exit, None)?;
+            let end = fb.binary(BinOp::IAdd, base, cap_val)?;
+            let ge = fb.binary(BinOp::UGreaterThanEqual, sg, base)?;
+            let lt = fb.binary(BinOp::ULessThan, sg, end)?;
+            let in_batch = fb.binary(BinOp::LogicalAnd, ge, lt)?;
+            let action_batch = action_loop.clone();
+            let run_batch: ArmFn<'_, ()> = Box::new(move |fb, _| {
+                let slot = fb.binary(BinOp::ISub, sg, base)?;
+                action_batch(fb, slot)?;
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            });
+            fb.if_(ctx, in_batch, run_batch, None)?;
+            workgroup_lds_barrier(fb)?;
+            fb.store(base_ptr, end, MemAccess::default())
+        });
+        fb.loop_(&mut (), LoopSpec::default(), body)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    fb.if_(&mut (), fits_all, fast_arm, Some(slow_arm))?;
+    Ok(())
 }
 
 /// Pack two widened `f32` cells `(e0, e1)` of `bf16` into one little-endian `u32` word
@@ -3409,16 +4802,31 @@ fn unpack_bf16_pair(fb: &mut FunctionBuilder<'_>, w: SValue) -> BResult<[SValue;
     Ok([e0, e1])
 }
 
-/// Write 4 `<64 x T>` fragments `[q00, q01, q10, q11]` from registers into `scratch[sg][base_word..]`
-/// using the exact `agx2` `(row(L), col(L))` lane mapping (NO barrier emitted — caller batches it).
-fn write_fragments_to_scratch(
+/// Extract the 4 `[e0, e1]` cell pairs from 4 `<64 x T>` fragment operands.
+fn extract_frag_cells(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    sg: SValue,
+    frags: [ValueId; 4],
+) -> BResult<[[SValue; 2]; 4]> {
+    let mut out = [[SValue::new(0); 2]; 4];
+    for (slot, &fv) in out.iter_mut().zip(frags.iter()) {
+        let frag = cx.operand(fb, fv)?;
+        *slot = matrix::cells(fb, frag)?;
+    }
+    Ok(out)
+}
+
+/// Write 4 pre-extracted `[e0, e1]` cell pairs into `scratch[slot][base_word..]` using the exact
+/// `agx2` `(row(L), col(L))` lane mapping (NO barrier emitted — caller batches it).
+#[allow(clippy::too_many_arguments)]
+fn write_cells_to_scratch(
+    fb: &mut FunctionBuilder<'_>,
+    scratch: GlobalId,
+    slot: SValue,
     r: SValue,
     c: SValue,
     cell: FloatFmt,
-    frags: [ValueId; 4],
+    cells: [[SValue; 2]; 4],
     base_word: u32,
 ) -> BResult<()> {
     let lds_access = MemAccess {
@@ -3430,11 +4838,9 @@ fn write_fragments_to_scratch(
     let v2f32 = fb.vec_of(f32_, 2)?;
     let c_half = bin_k(fb, BinOp::ShiftRightLogical, c, 1)?;
 
-    for (q, &fv) in frags.iter().enumerate() {
+    for (q, [e0, e1]) in cells.into_iter().enumerate() {
         let qi = (q as u32) >> 1; // 0 for top 8 rows, 1 for bottom 8 rows
         let qj = (q as u32) & 1; // 0 for left 8 cols, 1 for right 8 cols
-        let frag = cx.operand(fb, fv)?;
-        let [e0, e1] = matrix::cells(fb, frag)?;
         let row16 = if qi == 0 {
             r
         } else {
@@ -3461,7 +4867,7 @@ fn write_fragments_to_scratch(
                     FloatFmt::BFloat => pack_bf16_pair(fb, e0, e1)?,
                     FloatFmt::F32 | FloatFmt::F64 => unreachable!(),
                 };
-                let ptr = scratch_word_ptr(cx, fb, sg, w_idx)?;
+                let ptr = scratch_word_ptr_global(fb, scratch, slot, w_idx)?;
                 fb.store(ptr, word, lds_access)?;
             }
             FloatFmt::F32 | FloatFmt::F64 => {
@@ -3479,8 +4885,8 @@ fn write_fragments_to_scratch(
                 let w1_idx = bin_k(fb, BinOp::IAdd, w0_idx, 1)?;
                 let w0 = fb.convert(ConvOp::Bitcast, e0, u32_)?;
                 let w1 = fb.convert(ConvOp::Bitcast, e1, u32_)?;
-                let p0 = scratch_word_ptr(cx, fb, sg, w0_idx)?;
-                let p1 = scratch_word_ptr(cx, fb, sg, w1_idx)?;
+                let p0 = scratch_word_ptr_global(fb, scratch, slot, w0_idx)?;
+                let p1 = scratch_word_ptr_global(fb, scratch, slot, w1_idx)?;
                 fb.store(p0, w0, lds_access)?;
                 fb.store(p1, w1, lds_access)?;
             }
@@ -3489,11 +4895,11 @@ fn write_fragments_to_scratch(
     Ok(())
 }
 
-/// Load a `16×16` cooperative matrix from `scratch[sg][base_word..]` (already synchronized).
+/// Load a `16×16` cooperative matrix from `scratch[slot][base_word..]` (already synchronized).
 fn load_coop_from_scratch(
-    cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    sg: SValue,
+    scratch: GlobalId,
+    slot: SValue,
     fmt: WmmaFormat,
     use_kind: CoopMatrixUse,
     base_word: u32,
@@ -3510,7 +4916,7 @@ fn load_coop_from_scratch(
     };
     let mat_ty = fb.module().coop_matrix_ty(elem_ty, 16, 16, use_kind)?;
     let base_idx = k32(fb, base_word)?;
-    let ptr = scratch_word_ptr(cx, fb, sg, base_idx)?;
+    let ptr = scratch_word_ptr_global(fb, scratch, slot, base_idx)?;
     let stride = k32(fb, word_stride)?;
     fb.coop_matrix_load(
         mat_ty,
@@ -3532,6 +4938,9 @@ fn stage_fragments_to_coop(
     use_kind: CoopMatrixUse,
     frags: [ValueId; 4],
 ) -> BResult<SValue> {
+    let Some(scratch) = cx.decl.families.simd.wmma.scratch else {
+        return Err(cx.fail("WMMA scratch used without declared Workgroup array"));
+    };
     let sg = load_subgroup_id(cx, fb)?;
     let ln = lane(cx, fb)?;
     let own = ln.metal(fb)?;
@@ -3541,12 +4950,29 @@ fn stage_fragments_to_coop(
         CoopMatrixUse::MatrixA | CoopMatrixUse::MatrixB => fmt.ab_fmt(),
         CoopMatrixUse::MatrixAccumulator => fmt.cd_fmt(),
     };
-    write_fragments_to_scratch(cx, fb, sg, r, c, cell, frags, 0)?;
-    subgroup_lds_barrier(fb)?;
-    let res = load_coop_from_scratch(cx, fb, sg, fmt, use_kind, 0)?;
-    // Barrier before any subsequent reuse of the same scratch words in this simdgroup.
-    subgroup_lds_barrier(fb)?;
-    Ok(res)
+    let cells = extract_frag_cells(cx, fb, frags)?;
+    if cx.plan.families.simd.wmma.scratch_slot_cap.is_none() {
+        write_cells_to_scratch(fb, scratch, sg, r, c, cell, cells, 0)?;
+        subgroup_lds_barrier(fb)?;
+        let res = load_coop_from_scratch(fb, scratch, sg, fmt, use_kind, 0)?;
+        subgroup_lds_barrier(fb)?;
+        return Ok(res);
+    }
+    let elem_ty = match use_kind {
+        CoopMatrixUse::MatrixA | CoopMatrixUse::MatrixB => fmt.ab_spv_ty(fb.module())?,
+        CoopMatrixUse::MatrixAccumulator => fmt.cd_spv_ty(fb.module())?,
+    };
+    let mat_ty = fb.module().coop_matrix_ty(elem_ty, 16, 16, use_kind)?;
+    let res_var = fb.local_var(mat_ty, None)?;
+    let res_ptr = fb.var_ptr(res_var)?;
+    run_with_scratch_slot(cx, fb, sg, move |fb, slot| {
+        write_cells_to_scratch(fb, scratch, slot, r, c, cell, cells, 0)?;
+        subgroup_lds_barrier(fb)?;
+        let val = load_coop_from_scratch(fb, scratch, slot, fmt, use_kind, 0)?;
+        subgroup_lds_barrier(fb)?;
+        fb.store(res_ptr, val, MemAccess::default())
+    })?;
+    fb.load(res_ptr, MemAccess::default())
 }
 
 /// Unpack a `16×16` cooperative matrix accumulator into 4 `<64 x T>` fragments via LDS scratch.
@@ -3556,6 +4982,9 @@ fn unpack_coop_to_fragments(
     fmt: WmmaFormat,
     coop_val: SValue,
 ) -> BResult<[SValue; 4]> {
+    let Some(scratch) = cx.decl.families.simd.wmma.scratch else {
+        return Err(cx.fail("WMMA scratch used without declared Workgroup array"));
+    };
     let sg = load_subgroup_id(cx, fb)?;
     let ln = lane(cx, fb)?;
     let own = ln.metal(fb)?;
@@ -3566,79 +4995,113 @@ fn unpack_coop_to_fragments(
         FloatFmt::F32 | FloatFmt::F64 => 16u32,
         FloatFmt::Half | FloatFmt::BFloat => 8u32,
     };
-    let lds_access = MemAccess {
-        non_private: true,
-        ..MemAccess::default()
-    };
-    let zero = k32(fb, 0)?;
-    let base_ptr = scratch_word_ptr(cx, fb, sg, zero)?;
-    let stride = k32(fb, word_stride)?;
-    fb.coop_matrix_store(
-        base_ptr,
-        coop_val,
-        CoopMatrixLayout::RowMajor,
-        stride,
-        lds_access,
-    )?;
-    subgroup_lds_barrier(fb)?;
-
     let f32_ = fb.module().ty(Type::Float { width: 32 })?;
-    let c_half = bin_k(fb, BinOp::ShiftRightLogical, c, 1)?;
-    let mut out = [zero; 4];
-    for (q_idx, slot) in out.iter_mut().enumerate() {
-        let q = q_idx as u32;
-        let qi = q >> 1;
-        let qj = q & 1;
-        let row16 = if qi == 0 {
-            r
-        } else {
-            bin_k(fb, BinOp::IAdd, r, 8)?
-        };
-        let pair = match cell {
-            FloatFmt::Half | FloatFmt::BFloat => {
-                let row_off = bin_k(fb, BinOp::ShiftLeftLogical, row16, 3)?;
-                let col_w = if qj == 0 {
-                    c_half
+
+    let unpack_slot =
+        move |fb: &mut FunctionBuilder<'_>, slot: SValue| -> BResult<[[SValue; 2]; 4]> {
+            let lds_access = MemAccess {
+                non_private: true,
+                ..MemAccess::default()
+            };
+            let zero = k32(fb, 0)?;
+            let base_ptr = scratch_word_ptr_global(fb, scratch, slot, zero)?;
+            let stride = k32(fb, word_stride)?;
+            fb.coop_matrix_store(
+                base_ptr,
+                coop_val,
+                CoopMatrixLayout::RowMajor,
+                stride,
+                lds_access,
+            )?;
+            subgroup_lds_barrier(fb)?;
+            let c_half = bin_k(fb, BinOp::ShiftRightLogical, c, 1)?;
+            let mut pairs = [[zero; 2]; 4];
+            for (q_idx, pair_slot) in pairs.iter_mut().enumerate() {
+                let q = q_idx as u32;
+                let qi = q >> 1;
+                let qj = q & 1;
+                let row16 = if qi == 0 {
+                    r
                 } else {
-                    bin_k(fb, BinOp::IAdd, c_half, 4)?
+                    bin_k(fb, BinOp::IAdd, r, 8)?
                 };
-                let w_idx = fb.binary(BinOp::IAdd, row_off, col_w)?;
-                let ptr = scratch_word_ptr(cx, fb, sg, w_idx)?;
-                let w = fb.load(ptr, lds_access)?;
-                match cell {
-                    FloatFmt::Half => {
-                        let v2 = fb.glsl(GlslOp::UnpackHalf2x16, &[w])?;
+                *pair_slot = match cell {
+                    FloatFmt::Half | FloatFmt::BFloat => {
+                        let row_off = bin_k(fb, BinOp::ShiftLeftLogical, row16, 3)?;
+                        let col_w = if qj == 0 {
+                            c_half
+                        } else {
+                            bin_k(fb, BinOp::IAdd, c_half, 4)?
+                        };
+                        let w_idx = fb.binary(BinOp::IAdd, row_off, col_w)?;
+                        let ptr = scratch_word_ptr_global(fb, scratch, slot, w_idx)?;
+                        let w = fb.load(ptr, lds_access)?;
+                        match cell {
+                            FloatFmt::Half => {
+                                let v2 = fb.glsl(GlslOp::UnpackHalf2x16, &[w])?;
+                                [
+                                    fb.composite_extract(v2, &[0])?,
+                                    fb.composite_extract(v2, &[1])?,
+                                ]
+                            }
+                            FloatFmt::BFloat => unpack_bf16_pair(fb, w)?,
+                            FloatFmt::F32 | FloatFmt::F64 => unreachable!(),
+                        }
+                    }
+                    FloatFmt::F32 | FloatFmt::F64 => {
+                        let row_off = bin_k(fb, BinOp::ShiftLeftLogical, row16, 4)?;
+                        let col_w = if qj == 0 {
+                            c
+                        } else {
+                            bin_k(fb, BinOp::IAdd, c, 8)?
+                        };
+                        let w0_idx = fb.binary(BinOp::IAdd, row_off, col_w)?;
+                        let w1_idx = bin_k(fb, BinOp::IAdd, w0_idx, 1)?;
+                        let p0 = scratch_word_ptr_global(fb, scratch, slot, w0_idx)?;
+                        let p1 = scratch_word_ptr_global(fb, scratch, slot, w1_idx)?;
+                        let w0 = fb.load(p0, lds_access)?;
+                        let w1 = fb.load(p1, lds_access)?;
                         [
-                            fb.composite_extract(v2, &[0])?,
-                            fb.composite_extract(v2, &[1])?,
+                            fb.convert(ConvOp::Bitcast, w0, f32_)?,
+                            fb.convert(ConvOp::Bitcast, w1, f32_)?,
                         ]
                     }
-                    FloatFmt::BFloat => unpack_bf16_pair(fb, w)?,
-                    FloatFmt::F32 | FloatFmt::F64 => unreachable!(),
-                }
-            }
-            FloatFmt::F32 | FloatFmt::F64 => {
-                let row_off = bin_k(fb, BinOp::ShiftLeftLogical, row16, 4)?;
-                let col_w = if qj == 0 {
-                    c
-                } else {
-                    bin_k(fb, BinOp::IAdd, c, 8)?
                 };
-                let w0_idx = fb.binary(BinOp::IAdd, row_off, col_w)?;
-                let w1_idx = bin_k(fb, BinOp::IAdd, w0_idx, 1)?;
-                let p0 = scratch_word_ptr(cx, fb, sg, w0_idx)?;
-                let p1 = scratch_word_ptr(cx, fb, sg, w1_idx)?;
-                let w0 = fb.load(p0, lds_access)?;
-                let w1 = fb.load(p1, lds_access)?;
-                [
-                    fb.convert(ConvOp::Bitcast, w0, f32_)?,
-                    fb.convert(ConvOp::Bitcast, w1, f32_)?,
-                ]
             }
+            subgroup_lds_barrier(fb)?;
+            Ok(pairs)
         };
-        *slot = matrix::fragment(cx, fb, Held::Float(cell), pair)?;
+
+    let pairs = if cx.plan.families.simd.wmma.scratch_slot_cap.is_none() {
+        unpack_slot(fb, sg)?
+    } else {
+        let mut cell_ptrs = [[SValue::new(0); 2]; 4];
+        for pair in &mut cell_ptrs {
+            for p in pair {
+                let v = fb.local_var(f32_, None)?;
+                *p = fb.var_ptr(v)?;
+            }
+        }
+        run_with_scratch_slot(cx, fb, sg, move |fb, slot| {
+            let unpacked = unpack_slot(fb, slot)?;
+            for (ptrs, vals) in cell_ptrs.iter().zip(unpacked.iter()) {
+                fb.store(ptrs[0], vals[0], MemAccess::default())?;
+                fb.store(ptrs[1], vals[1], MemAccess::default())?;
+            }
+            Ok(())
+        })?;
+        let mut loaded = [[SValue::new(0); 2]; 4];
+        for (dst, ptrs) in loaded.iter_mut().zip(cell_ptrs.iter()) {
+            dst[0] = fb.load(ptrs[0], MemAccess::default())?;
+            dst[1] = fb.load(ptrs[1], MemAccess::default())?;
+        }
+        loaded
+    };
+
+    let mut out = [SValue::new(0); 4];
+    for (dst, pair) in out.iter_mut().zip(pairs) {
+        *dst = matrix::fragment(cx, fb, Held::Float(cell), pair)?;
     }
-    subgroup_lds_barrier(fb)?;
     Ok(out)
 }
 
@@ -3828,7 +5291,12 @@ fn emit_direct_load(
     let mat_ty = fb.module().coop_matrix_ty(elem_ty, 16, 16, dl.use_kind)?;
     let (ptr, stride, access) = emit_direct_mem_addr(cx, fb, &dl.mem)?;
     let val = fb.coop_matrix_load(mat_ty, ptr, dl.mem.layout, stride, access)?;
-    cx.wmma.direct_loads.insert(dl_idx, val);
+    if dl.spill_to_var {
+        let p = load_var_ptr(cx, fb, dl_idx)?;
+        fb.store(p, val, MemAccess::default())?;
+    } else {
+        cx.wmma.direct_loads.insert(dl_idx, val);
+    }
     Ok(())
 }
 
@@ -3856,12 +5324,9 @@ fn emit_acc_init(
             };
             fb.composite_construct(mat_ty, &[s])
         }
-        AccInit::DirectLoad(dl_idx) => cx
-            .wmma
-            .direct_loads
-            .get(&dl_idx)
-            .copied()
-            .ok_or_else(|| cx.fail("WMMA accumulator DirectLoad missing")),
+        AccInit::DirectLoad(dl_idx) => {
+            read_direct_load(cx, fb, dl_idx, "WMMA accumulator DirectLoad missing")
+        }
         AccInit::StagedLds(frags) => {
             stage_fragments_to_coop(cx, fb, fmt, CoopMatrixUse::MatrixAccumulator, frags)
         }
@@ -3884,39 +5349,76 @@ fn emit_quad(
         (OperandSrc::StagedLds(a_frags), OperandSrc::StagedLds(b_frags))
             if scratch_words >= 256 =>
         {
+            let Some(scratch) = cx.decl.families.simd.wmma.scratch else {
+                return Err(cx.fail("WMMA scratch used without declared Workgroup array"));
+            };
             let sg = load_subgroup_id(cx, fb)?;
             let ln = lane(cx, fb)?;
             let own = ln.metal(fb)?;
             let r = matrix::row(fb, own)?;
             let c = matrix::col(fb, own)?;
             let cell = q.fmt.ab_fmt();
-            write_fragments_to_scratch(cx, fb, sg, r, c, cell, a_frags, 0)?;
-            write_fragments_to_scratch(cx, fb, sg, r, c, cell, b_frags, 128)?;
-            subgroup_lds_barrier(fb)?;
-            let a = load_coop_from_scratch(cx, fb, sg, q.fmt, CoopMatrixUse::MatrixA, 0)?;
-            let b = load_coop_from_scratch(cx, fb, sg, q.fmt, CoopMatrixUse::MatrixB, 128)?;
-            subgroup_lds_barrier(fb)?;
-            (a, b)
+            let a_cells = extract_frag_cells(cx, fb, a_frags)?;
+            let b_cells = extract_frag_cells(cx, fb, b_frags)?;
+            if cx.plan.families.simd.wmma.scratch_slot_cap.is_none() {
+                write_cells_to_scratch(fb, scratch, sg, r, c, cell, a_cells, 0)?;
+                write_cells_to_scratch(fb, scratch, sg, r, c, cell, b_cells, 128)?;
+                subgroup_lds_barrier(fb)?;
+                let a = load_coop_from_scratch(fb, scratch, sg, q.fmt, CoopMatrixUse::MatrixA, 0)?;
+                let b =
+                    load_coop_from_scratch(fb, scratch, sg, q.fmt, CoopMatrixUse::MatrixB, 128)?;
+                subgroup_lds_barrier(fb)?;
+                (a, b)
+            } else {
+                let ab_ty = q.fmt.ab_spv_ty(fb.module())?;
+                let a_ty = fb
+                    .module()
+                    .coop_matrix_ty(ab_ty, 16, 16, CoopMatrixUse::MatrixA)?;
+                let b_ty = fb
+                    .module()
+                    .coop_matrix_ty(ab_ty, 16, 16, CoopMatrixUse::MatrixB)?;
+                let a_var = fb.local_var(a_ty, None)?;
+                let b_var = fb.local_var(b_ty, None)?;
+                let a_ptr = fb.var_ptr(a_var)?;
+                let b_ptr = fb.var_ptr(b_var)?;
+                let fmt = q.fmt;
+                run_with_scratch_slot(cx, fb, sg, move |fb, slot| {
+                    write_cells_to_scratch(fb, scratch, slot, r, c, cell, a_cells, 0)?;
+                    write_cells_to_scratch(fb, scratch, slot, r, c, cell, b_cells, 128)?;
+                    subgroup_lds_barrier(fb)?;
+                    let a =
+                        load_coop_from_scratch(fb, scratch, slot, fmt, CoopMatrixUse::MatrixA, 0)?;
+                    let b = load_coop_from_scratch(
+                        fb,
+                        scratch,
+                        slot,
+                        fmt,
+                        CoopMatrixUse::MatrixB,
+                        128,
+                    )?;
+                    subgroup_lds_barrier(fb)?;
+                    fb.store(a_ptr, a, MemAccess::default())?;
+                    fb.store(b_ptr, b, MemAccess::default())
+                })?;
+                (
+                    fb.load(a_ptr, MemAccess::default())?,
+                    fb.load(b_ptr, MemAccess::default())?,
+                )
+            }
         }
         (a_src, b_src) => {
             let a = match a_src {
-                OperandSrc::Direct(idx) => cx
-                    .wmma
-                    .direct_loads
-                    .get(&idx)
-                    .copied()
-                    .ok_or_else(|| cx.fail("WMMA A DirectLoad missing"))?,
+                OperandSrc::Direct(idx) => {
+                    read_direct_load(cx, fb, idx, "WMMA A DirectLoad missing")?
+                }
                 OperandSrc::StagedLds(frags) => {
                     stage_fragments_to_coop(cx, fb, q.fmt, CoopMatrixUse::MatrixA, frags)?
                 }
             };
             let b = match b_src {
-                OperandSrc::Direct(idx) => cx
-                    .wmma
-                    .direct_loads
-                    .get(&idx)
-                    .copied()
-                    .ok_or_else(|| cx.fail("WMMA B DirectLoad missing"))?,
+                OperandSrc::Direct(idx) => {
+                    read_direct_load(cx, fb, idx, "WMMA B DirectLoad missing")?
+                }
                 OperandSrc::StagedLds(frags) => {
                     stage_fragments_to_coop(cx, fb, q.fmt, CoopMatrixUse::MatrixB, frags)?
                 }
@@ -3992,6 +5494,99 @@ fn emit_direct_store(
     };
     let (ptr, stride, access) = emit_direct_mem_addr(cx, fb, &ds.mem)?;
     fb.coop_matrix_store(ptr, val, ds.mem.layout, stride, access)
+}
+
+fn direct_mem_reads(mem: &DirectMem, f: &mut impl FnMut(ValueId)) {
+    match mem.target {
+        DirectMemTarget::Workgroup {
+            ptr00: LocalPtr::Value(v),
+            ..
+        } => f(v),
+        DirectMemTarget::Workgroup {
+            ptr00: LocalPtr::Offset(_),
+            ..
+        } => {}
+        DirectMemTarget::Psb { ptr00, .. } | DirectMemTarget::View { ptr00, .. } => f(ptr00),
+    }
+    if let DirectStride::Runtime {
+        desc: Desc::Value { id, .. },
+        ..
+    } = mem.stride
+    {
+        f(id);
+    }
+    if let DirectOrigin::Runtime { stride, origin, .. } = mem.origin {
+        if let Desc::Value { id, .. } = stride {
+            f(id);
+        }
+        if let Desc::Value { id, .. } = origin {
+            f(id);
+        }
+    }
+}
+
+/// Enumerate every `ValueId` operand read by WMMA operations anchored at instruction `id`
+/// (used by `Emitter::emit_seq` when reloading operands inside a predicated segment).
+pub(crate) fn inst_reads(plan: &WmmaPlan, id: InstId, mut f: impl FnMut(ValueId)) {
+    if plan.is_empty() {
+        return;
+    }
+    if let Some(dl_idxs) = plan.load_at.get(&id) {
+        for &dl_idx in dl_idxs {
+            if let Some(dl) = plan.direct_loads.get(dl_idx) {
+                direct_mem_reads(&dl.mem, &mut f);
+            }
+        }
+    }
+    if let Some(&q_idx) = plan.quad_at.get(&id) {
+        if let Some(q) = plan.quads.get(q_idx) {
+            if let OperandSrc::StagedLds(frags) = q.a {
+                for v in frags {
+                    f(v);
+                }
+            }
+            if let OperandSrc::StagedLds(frags) = q.b {
+                for v in frags {
+                    f(v);
+                }
+            }
+            match q.c {
+                QuadAccIn::Init(AccInit::Splat(s)) => f(s),
+                QuadAccIn::Init(AccInit::StagedLds(frags)) => {
+                    for v in frags {
+                        f(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(&ds_idx) = plan.store_at.get(&id) {
+        if let Some(ds) = plan.direct_stores.get(ds_idx) {
+            direct_mem_reads(&ds.mem, &mut f);
+        }
+    }
+}
+
+/// Enumerate every `ValueId` operand read by `on_block_end(b)` (for predicated segment reloads).
+pub(crate) fn block_end_reads(plan: &WmmaPlan, b: BlockId, mut f: impl FnMut(ValueId)) {
+    let Some(acc_ids) = plan.init_at_end.get(&b) else {
+        return;
+    };
+    for &acc_id in acc_ids {
+        let Some(acc) = plan.loop_accs.get(acc_id) else {
+            continue;
+        };
+        match acc.init {
+            AccInit::Splat(s) => f(s),
+            AccInit::StagedLds(frags) => {
+                for v in frags {
+                    f(v);
+                }
+            }
+            AccInit::Zero | AccInit::DirectLoad(_) => {}
+        }
+    }
 }
 
 /// Block-entry hook: unpack any `LoopAcc` whose exit unpacks into `<64 x T>` fragments in `b`.
