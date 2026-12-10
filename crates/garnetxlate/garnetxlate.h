@@ -77,7 +77,9 @@ extern "C" {
 #define GARNETX_V4_OPT_RT_IFT            (1u << 5)
 #define GARNETX_V4_OPT_NO_FOLD_MATMUL2D  (1u << 6)
 /* Reserved host option bit; ignored by translator. */
-#define GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 7)
+#define GARNETX_V4_OPT_NATIVE_FASTPATH        (1u << 7)
+/* Disables rasterization on render pipelines (matches MTLRenderPipelineDescriptor.rasterizationEnabled = NO). */
+#define GARNETX_V4_OPT_RASTERIZATION_DISABLED (1u << 8)
 
 /* RT pipeline profile bits (garnetx_v4_rt_pipeline_profile) */
 #define GARNETX_V4_RT_PROFILE_TRIANGLE_SINGLE    (1u << 0)

@@ -56,6 +56,8 @@ pub const GARNETX_V4_OPT_RT_IFT: u32 = 1 << 5;
 pub const GARNETX_V4_OPT_NO_FOLD_MATMUL2D: u32 = 1 << 6;
 /// Reserved host option bit; ignored by translator.
 pub const GARNETX_V4_OPT_NATIVE_FASTPATH: u32 = 1 << 7;
+/// Disables rasterization on render pipelines (`MTLRenderPipelineDescriptor.rasterizationEnabled = NO`).
+pub const GARNETX_V4_OPT_RASTERIZATION_DISABLED: u32 = 1 << 8;
 
 pub const GARNETX_V4_MAX_VERTEX_LAYOUTS: u32 = 31;
 pub const GARNETX_V4_MAX_VERTEX_ATTRIBUTES: u32 = 31;
@@ -1866,14 +1868,16 @@ fn translate_render_core(
         desc.vertex_descriptor = Some(vd);
     }
 
-    if let Some(fmod) = frag_mod {
-        let (ffn, fcd) = fmod.select_and_decode(fname, budget)?;
-        caps.merge(&fcd.caps);
-        is_opengl |= air_inspect::is_opengl_glsl_module(&fcd.decoded.module);
-        let fsrc = build_render_stage_source(ffn, &fcd, flinked_entries, device, budget)?;
-        desc.fragment = Some(fsrc);
-    } else {
-        desc.rasterization_enabled = false;
+    let rasterization_enabled = (options.flags & GARNETX_V4_OPT_RASTERIZATION_DISABLED) == 0;
+    desc.rasterization_enabled = rasterization_enabled;
+    if rasterization_enabled {
+        if let Some(fmod) = frag_mod {
+            let (ffn, fcd) = fmod.select_and_decode(fname, budget)?;
+            caps.merge(&fcd.caps);
+            is_opengl |= air_inspect::is_opengl_glsl_module(&fcd.decoded.module);
+            let fsrc = build_render_stage_source(ffn, &fcd, flinked_entries, device, budget)?;
+            desc.fragment = Some(fsrc);
+        }
     }
     if is_opengl {
         desc.private.open_gl_mode_enabled = true;
@@ -5981,5 +5985,268 @@ declare void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float>, ptr addr
             "bit 7 must not alter WMMA matmul2d SPIR-V bytes"
         );
         assert_eq!(meta_mm1, meta_mm0);
+    }
+
+    #[test]
+    fn depth_only_and_rasterization_disabled_render_passes() {
+        const DEPTH_ONLY_LL: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+
+define <4 x float> @vs_depth_only(i32 %vid) local_unnamed_addr {
+entry:
+  %f = sitofp i32 %vid to float
+  %v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.5, float 1.0>, float %f, i32 0
+  ret <4 x float> %v0
+}
+
+define void @vs_void_discard(ptr addrspace(1) %out, i32 %vid) local_unnamed_addr {
+entry:
+  %idx = zext i32 %vid to i64
+  %p = getelementptr inbounds float, ptr addrspace(1) %out, i64 %idx
+  store float 1.0, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+define <4 x float> @fs_dummy() local_unnamed_addr {
+entry:
+  ret <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>
+}
+
+!air.vertex = !{!1, !2}
+!air.fragment = !{!3}
+!air.version = !{!20}
+!air.language_version = !{!21}
+!1 = !{ptr @vs_depth_only, !10, !11}
+!10 = !{!12}
+!12 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!11 = !{!13}
+!13 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint"}
+!2 = !{ptr @vs_void_discard, !14, !15}
+!14 = !{}
+!15 = !{!16, !17}
+!16 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float"}
+!17 = !{i32 1, !"air.vertex_id", !"air.arg_type_name", !"uint"}
+!3 = !{ptr @fs_dummy, !18, !14}
+!18 = !{!19}
+!19 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!20 = !{i32 2, i32 6, i32 0}
+!21 = !{!"Metal", i32 3, i32 1, i32 0}
+"#;
+        let bc = assemble_ir_to_bitcode(DEPTH_ONLY_LL);
+        let prof = GarnetxV4DeviceProfile::default_radv();
+
+        // 1. Depth-only pass: fragmentFunction == nil with rasterizationEnabled == YES (flags == 0).
+        let depth_opts = GarnetxV4CompileOptions {
+            depth_format: 252, // MTLPixelFormatDepth32Float
+            ..GarnetxV4CompileOptions::default()
+        };
+        let (mut vspv, mut vlen) = (ptr::null_mut(), 0usize);
+        let (mut meta, mut mlen) = (ptr::null_mut(), 0usize);
+        let mut err = [0i8; 512];
+        let rc = garnetx_v4_translate_render(
+            bc.as_ptr(),
+            bc.len(),
+            b"vs_depth_only".as_ptr(),
+            13,
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+            &prof,
+            &depth_opts,
+            &mut vspv,
+            &mut vlen,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut meta,
+            &mut mlen,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc,
+            GARNETX_RC_OK,
+            "depth-only render pass failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        let vbytes = unsafe { slice::from_raw_parts(vspv, vlen) };
+        check_spv_header_and_val(vbytes);
+        let words: Vec<u32> = vbytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let mut has_position_builtin = false;
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let hdr = words[idx];
+            let wc = (hdr >> 16) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            assert!(wc >= 1 && idx + wc <= words.len());
+            if (op == 71 && wc >= 4 && words[idx + 2] == 11 && words[idx + 3] == 0)
+                || (op == 72 && wc >= 5 && words[idx + 3] == 11 && words[idx + 4] == 0)
+            {
+                has_position_builtin = true;
+            }
+            idx += wc;
+        }
+        assert!(
+            has_position_builtin,
+            "depth-only vertex SPIR-V must emit BuiltIn Position"
+        );
+        let mj: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta, mlen) })
+                .expect("valid render meta JSON");
+        assert_eq!(
+            mj["graphics"]["rasterizer_discard"],
+            serde_json::Value::Bool(false),
+            "depth-only pass without OPT_RASTERIZATION_DISABLED must keep rasterization enabled"
+        );
+        garnetx_free(vspv, vlen);
+        garnetx_free(meta, mlen);
+
+        // 2. Positioned vertex with OPT_RASTERIZATION_DISABLED sets rasterizer_discard = true.
+        let discard_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_RASTERIZATION_DISABLED,
+            ..GarnetxV4CompileOptions::default()
+        };
+        let (mut vspv2, mut vlen2) = (ptr::null_mut(), 0usize);
+        let (mut meta2, mut mlen2) = (ptr::null_mut(), 0usize);
+        let rc2 = garnetx_v4_translate_render(
+            bc.as_ptr(),
+            bc.len(),
+            b"vs_depth_only".as_ptr(),
+            13,
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+            &prof,
+            &discard_opts,
+            &mut vspv2,
+            &mut vlen2,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut meta2,
+            &mut mlen2,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc2, GARNETX_RC_OK);
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv2, vlen2) });
+        let mj2: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta2, mlen2) })
+                .expect("valid render meta JSON");
+        assert_eq!(
+            mj2["graphics"]["rasterizer_discard"],
+            serde_json::Value::Bool(true),
+            "OPT_RASTERIZATION_DISABLED must set rasterizer_discard = true"
+        );
+        garnetx_free(vspv2, vlen2);
+        garnetx_free(meta2, mlen2);
+
+        // 3. Void-returning vertex is refused when rasterization is enabled, accepted when disabled.
+        let (mut vspv3, mut vlen3) = (ptr::null_mut(), 0usize);
+        let (mut meta3, mut mlen3) = (ptr::null_mut(), 0usize);
+        let rc_void_rast = garnetx_v4_translate_render(
+            bc.as_ptr(),
+            bc.len(),
+            b"vs_void_discard".as_ptr(),
+            15,
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+            &prof,
+            &GarnetxV4CompileOptions::default(),
+            &mut vspv3,
+            &mut vlen3,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut meta3,
+            &mut mlen3,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc_void_rast, GARNETX_RC_REFUSED,
+            "void vertex shader must be refused when rasterization is enabled"
+        );
+
+        let rc_void_off = garnetx_v4_translate_render(
+            bc.as_ptr(),
+            bc.len(),
+            b"vs_void_discard".as_ptr(),
+            15,
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+            &prof,
+            &discard_opts,
+            &mut vspv3,
+            &mut vlen3,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut meta3,
+            &mut mlen3,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(
+            rc_void_off,
+            GARNETX_RC_OK,
+            "void vertex with OPT_RASTERIZATION_DISABLED failed: {}",
+            unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv3, vlen3) });
+        let mj3: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta3, mlen3) })
+                .expect("valid render meta JSON");
+        assert_eq!(
+            mj3["graphics"]["rasterizer_discard"],
+            serde_json::Value::Bool(true)
+        );
+        garnetx_free(vspv3, vlen3);
+        garnetx_free(meta3, mlen3);
+
+        // 4. Fragment stage passed alongside OPT_RASTERIZATION_DISABLED is discarded cleanly.
+        let (mut vspv4, mut vlen4) = (ptr::null_mut(), 0usize);
+        let (mut fspv4, mut flen4) = (ptr::null_mut(), 0usize);
+        let (mut meta4, mut mlen4) = (ptr::null_mut(), 0usize);
+        let rc4 = garnetx_v4_translate_render(
+            bc.as_ptr(),
+            bc.len(),
+            b"vs_depth_only".as_ptr(),
+            13,
+            bc.as_ptr(),
+            bc.len(),
+            b"fs_dummy".as_ptr(),
+            8,
+            &prof,
+            &discard_opts,
+            &mut vspv4,
+            &mut vlen4,
+            &mut fspv4,
+            &mut flen4,
+            &mut meta4,
+            &mut mlen4,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc4, GARNETX_RC_OK);
+        assert!(fspv4.is_null() && flen4 == 0);
+        check_spv_header_and_val(unsafe { slice::from_raw_parts(vspv4, vlen4) });
+        let mj4: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(meta4, mlen4) })
+                .expect("valid render meta JSON");
+        assert_eq!(
+            mj4["graphics"]["rasterizer_discard"],
+            serde_json::Value::Bool(true)
+        );
+        garnetx_free(vspv4, vlen4);
+        garnetx_free(meta4, mlen4);
     }
 }
