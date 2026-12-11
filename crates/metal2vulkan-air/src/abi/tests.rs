@@ -2822,6 +2822,7 @@ fn pointee_size_and_layout_checks() {
         global_bindings: vec![],
         visible_function_refs: vec![],
         visible_functions: vec![],
+        intersection_functions: vec![],
         core_image_kernels: vec![],
         linkage_signature: None,
         structs: vec![StructInfo { members }],
@@ -4920,24 +4921,28 @@ fn container_metadata_is_cross_checked() {
     )
     .unwrap_err();
     assert_eq!(abi_kind(err), AbiError::ContainerMismatch);
-    // Mesh and object functions are modeled stages: a kernel's module is no mesh or object
-    // function.
-    for stage in [FunctionStage::Mesh, FunctionStage::Object] {
+    // Mesh, object, and intersection functions are modeled stages: a kernel's module is none of
+    // those.
+    for stage in [
+        FunctionStage::Mesh,
+        FunctionStage::Object,
+        FunctionStage::Intersection,
+    ] {
         let err = check(&mut abi, &m, &library_function(stage, vec![])).unwrap_err();
         assert_eq!(abi_kind(err), AbiError::ContainerMismatch);
     }
     // Unmodeled stages are unsupported, not a mismatch, and refused as every other construct the
     // front end does not implement is: `Error::Unsupported`, not an input error.
-    for (stage, tag) in [
-        (FunctionStage::Intersection, 6),
-        (FunctionStage::Other(9), 9),
-    ] {
-        let err = check(&mut abi, &m, &library_function(stage, vec![])).unwrap_err();
-        let Error::Unsupported(refusal) = err else {
-            panic!("not a refusal: {err:?}")
-        };
-        assert_eq!(refusal.feature, Feature::Stage(tag));
-    }
+    let err = check(
+        &mut abi,
+        &m,
+        &library_function(FunctionStage::Other(9), vec![]),
+    )
+    .unwrap_err();
+    let Error::Unsupported(refusal) = err else {
+        panic!("not a refusal: {err:?}")
+    };
+    assert_eq!(refusal.feature, Feature::Stage(9));
     // A `CNST` index no constant declares.
     let err = check(&mut abi, &m, &kernel(vec![cnst_raw(0, 37)])).unwrap_err();
     assert_eq!(abi_kind(err), AbiError::ContainerMismatch);
@@ -5612,4 +5617,133 @@ fn an_entry_takes_a_writable_texture_through_its_arguments_at_any_depth() {
             ep.params
         );
     }
+}
+
+#[test]
+fn intersection_functions_decode_geometry_payload_attributes_and_outputs() {
+    let abi = module_with(|b| {
+        let i1t = b.int(1);
+        let i32t = b.int(32);
+        let f32t = b.float();
+        let ray_ptr = b.ptr(AddrSpace::RayData);
+        let tri_ret = b.struct_ty(&[i1t, i1t]);
+        let bbox_ret = b.struct_ty(&[i1t, i1t, f32t]);
+        let f_tri = entry_fn(b, "isect_tri", tri_ret, &[ray_ptr, i32t, f32t]);
+        let f_bbox = entry_fn(b, "isect_bbox", bbox_ret, &[ray_ptr, i32t]);
+
+        let out_accept = node(
+            b,
+            &[
+                S("air.accept_intersection"),
+                S("air.arg_type_name"),
+                S("bool"),
+            ],
+        );
+        let out_cont = node(
+            b,
+            &[S("air.continue_search"), S("air.arg_type_name"), S("bool")],
+        );
+        let tri_out = node(b, &[N(out_accept), N(out_cont)]);
+        let payload_in = node(
+            b,
+            &[
+                I(0),
+                S("air.payload"),
+                S("air.arg_type_size"),
+                I(16),
+                S("air.arg_type_align_size"),
+                I(4),
+                S("air.arg_type_name"),
+                S("Payload"),
+                S("air.arg_name"),
+                S("payload"),
+            ],
+        );
+        let prim_in = node(
+            b,
+            &[
+                I(1),
+                S("air.primitive_id"),
+                S("air.arg_type_name"),
+                S("uint"),
+                S("air.arg_name"),
+                S("prim"),
+            ],
+        );
+        let dist_in = node(
+            b,
+            &[
+                I(2),
+                S("air.distance"),
+                S("air.arg_type_name"),
+                S("float"),
+                S("air.arg_name"),
+                S("dist"),
+            ],
+        );
+        let tri_in = node(b, &[N(payload_in), N(prim_in), N(dist_in)]);
+        let tri_entry = node(
+            b,
+            &[
+                F(f_tri),
+                N(tri_out),
+                N(tri_in),
+                S("air.triangle"),
+                S("air.instancing"),
+            ],
+        );
+
+        let b_accept = node(b, &[S("air.accept_intersection")]);
+        let b_cont = node(b, &[S("air.continue_search")]);
+        let b_dist = node(b, &[S("air.distance")]);
+        let bbox_out = node(b, &[N(b_accept), N(b_cont), N(b_dist)]);
+        let bbox_in = node(b, &[N(payload_in), N(prim_in)]);
+        let bbox_entry = node(
+            b,
+            &[F(f_bbox), N(bbox_out), N(bbox_in), S("air.bounding_box")],
+        );
+        b.named_md("air.intersection", &[tri_entry, bbox_entry]);
+    })
+    .expect("!air.intersection module decodes");
+
+    assert_eq!(abi.intersection_functions.len(), 2);
+    let tri = &abi.intersection_functions[0];
+    assert_eq!(tri.name, DiagName::new("isect_tri"));
+    assert_eq!(tri.geometry, IntersectionGeometry::Triangle);
+    assert_eq!(tri.tags.instancing, crate::intrinsics::Instancing::Single);
+    assert_eq!(tri.outputs.len(), 2);
+    assert_eq!(
+        tri.outputs[0].role,
+        IntersectionOutputRole::AcceptIntersection
+    );
+    assert_eq!(tri.outputs[1].role, IntersectionOutputRole::ContinueSearch);
+    assert_eq!(tri.params.len(), 3);
+    assert!(matches!(
+        tri.params[0].kind,
+        IntersectionParamKind::Payload {
+            size: 16,
+            layout: None,
+            unused: false
+        }
+    ));
+    assert!(matches!(
+        tri.params[1].kind,
+        IntersectionParamKind::Attribute {
+            attr: IntersectionInputAttr::PrimitiveId,
+            unused: false
+        }
+    ));
+    assert!(matches!(
+        tri.params[2].kind,
+        IntersectionParamKind::Attribute {
+            attr: IntersectionInputAttr::Distance,
+            unused: false
+        }
+    ));
+
+    let bbox = &abi.intersection_functions[1];
+    assert_eq!(bbox.name, DiagName::new("isect_bbox"));
+    assert_eq!(bbox.geometry, IntersectionGeometry::BoundingBox);
+    assert_eq!(bbox.outputs.len(), 3);
+    assert_eq!(bbox.outputs[2].role, IntersectionOutputRole::Distance);
 }

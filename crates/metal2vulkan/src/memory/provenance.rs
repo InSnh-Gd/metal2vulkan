@@ -1161,7 +1161,9 @@ fn resolve_walk(
                     // reader of it and refuses each that reads it.
                     InstKind::Call(call) => match &call.callee {
                         Callee::Air {
-                            op: AirIntrinsic::Intersect(i),
+                            op:
+                                AirIntrinsic::Intersect(i)
+                                | AirIntrinsic::RayQuery(crate::air::intrinsics::RqOp::Finish(i)),
                             ..
                         } if i
                             .tags
@@ -1526,6 +1528,14 @@ impl<'a> Cx<'a> {
                         op: crate::air::intrinsics::AirIntrinsic::Texture(t),
                         ..
                     } if t.op == crate::air::intrinsics::TexOp::GetNull
+                ) || matches!(
+                    &call.callee,
+                    Callee::Air {
+                        op: crate::air::intrinsics::AirIntrinsic::FunctionTable(
+                            crate::air::intrinsics::FunctionTable::NullIntersection
+                        ),
+                        ..
+                    }
                 );
                 match handle {
                     Some(_) if null => {
@@ -1762,7 +1772,8 @@ pub fn primitive_data_root(e: &Entry, r: Root) -> bool {
                 InstKind::Call(call) if matches!(
                     call.callee,
                     Callee::Air {
-                        op: AirIntrinsic::Intersect(_),
+                        op: AirIntrinsic::Intersect(_)
+                            | AirIntrinsic::RayQuery(crate::air::intrinsics::RqOp::Finish(_)),
                         ..
                     }
                 )

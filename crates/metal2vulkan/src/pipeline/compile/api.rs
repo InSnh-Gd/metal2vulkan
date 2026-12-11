@@ -308,6 +308,23 @@ impl Device {
         })
     }
 
+    /// Compile the tile render pipeline `d` under variant `v` and budget `b`.
+    pub fn compile_tile_pipeline_variant(
+        &self,
+        d: &TileRenderPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+    ) -> Result<ComputePipeline, Error> {
+        guarded(|| {
+            let mut inputs = v.lowering_inputs(Stage::Kernel);
+            let base = tile_inputs(d);
+            inputs.tile_attachments = base.tile_attachments;
+            inputs.max_call_stack_depth = base.max_call_stack_depth;
+            inputs.threadgroup_size_matches_tile_size = base.threadgroup_size_matches_tile_size;
+            self.tile_pipeline(d, &inputs, &mut Meter::new(b))
+        })
+    }
+
     /// The keys of the render pipeline `d`, with the lowering inputs of each `Function` stage: the
     /// keys of [`Device::compile_render_pipeline`]'s compile. A `Function` vertex stage is decoded,
     /// specialized and selected under `b` (not emitted) to learn the attributes it reads and where
@@ -454,6 +471,16 @@ impl Device {
         guarded(|| self.render_pipeline(d, &VariantKey::new(), &mut Meter::new(b)))
     }
 
+    /// Compile the render pipeline `d` under variant `v` and budget `b`.
+    pub fn compile_render_pipeline_variant(
+        &self,
+        d: &RenderPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+    ) -> Result<RenderPipeline, Error> {
+        guarded(|| self.render_pipeline(d, v, &mut Meter::new(b)))
+    }
+
     /// Compile the mesh render pipeline `d` under budget `b`: its object function (when it has one)
     /// as it compiles alone, its mesh function as it compiles alone but for a payload that holds
     /// at least the object function's (`LoweringInputs::object_payload`), and its fragment
@@ -472,6 +499,16 @@ impl Device {
         b: &Budget,
     ) -> Result<RenderPipeline, Error> {
         guarded(|| self.mesh_pipeline(d, &VariantKey::new(), &mut Meter::new(b)))
+    }
+
+    /// Compile the mesh render pipeline `d` under variant `v` and budget `b`.
+    pub fn compile_mesh_pipeline_variant(
+        &self,
+        d: &MeshPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+    ) -> Result<RenderPipeline, Error> {
+        guarded(|| self.mesh_pipeline(d, v, &mut Meter::new(b)))
     }
 
     /// [`Device::compile_mesh_pipeline`] of `d` under the variant `v` (`VariantKey::new()` there),
@@ -494,9 +531,13 @@ impl Device {
         let object = match &d.object {
             Some(o) => {
                 // An object function on a device that folds its grids runs any object grid in
-                // pieces within the task stage's limits (`bind::mesh_arguments`).
+                // pieces within the task stage's limits (`bind::mesh_arguments`). Under the
+                // identity domains, direct mesh-task dispatch avoids `ReplayRegionAddress` unless
+                // `v.folded_groups` is explicitly requested.
                 let mut inputs = v.lowering_inputs(Stage::Object);
-                inputs.folded_groups = crate::lower::mesh::folds_object_grids(p);
+                inputs.folded_groups = v.folded_groups
+                    || (!crate::lower::access::identity(p)
+                        && crate::lower::mesh::folds_object_grids(p));
                 inputs.object_payload = payload_length;
                 Some(self.stage(o, InputsFrom::Given(&inputs), m)?)
             }

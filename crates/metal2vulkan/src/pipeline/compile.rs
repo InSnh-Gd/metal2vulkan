@@ -542,7 +542,21 @@ fn specialize_request(
     r: &Request<'_>,
     m: &mut Meter,
 ) -> Result<air::Entry, Error> {
-    let linked = linked_modules(&decoded.abi, r.linked, m)?;
+    let has_intersect = decoded.module.parts().funcs.values().any(|f| {
+        f.body.is_none()
+            && decoded
+                .module
+                .symbols()
+                .get(f.name)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .is_some_and(|n| {
+                    matches!(
+                        crate::air::intrinsics::AirIntrinsic::parse(n),
+                        Some(crate::air::intrinsics::AirIntrinsic::Intersect(_))
+                    )
+                })
+    });
+    let linked = linked_modules_with_tables(&decoded.abi, has_intersect, r.linked, m)?;
     let dynamic = dynamic_links(&decoded.module, &linked, &r.dynamic, m)?;
     Ok(air::specialize_dynamic(
         decoded,
@@ -1778,6 +1792,7 @@ fn with_request_shared<'k, T>(
                         crate::library::FunctionStage::Visible
                             | crate::library::FunctionStage::Exported
                             | crate::library::FunctionStage::Extern
+                            | crate::library::FunctionStage::Intersection
                     )
                 })
                 .count();
@@ -2084,8 +2099,18 @@ fn constant_values(
 /// declares, the others ignored (`constant_values`). A module that does not decode, or values it
 /// refuses (two for one constant), are recorded rather than returned: canonicalization refuses them
 /// only at a surviving call. Budget stops, cancellation, and internal errors return at once.
+#[cfg(test)]
 pub(crate) fn linked_modules(
     abi: &AirAbi,
+    linked: &[LinkedSource<'_>],
+    m: &mut Meter,
+) -> Result<Vec<LinkedModule>, Error> {
+    linked_modules_with_tables(abi, false, linked, m)
+}
+
+fn linked_modules_with_tables(
+    abi: &AirAbi,
+    has_intersect: bool,
     linked: &[LinkedSource<'_>],
     m: &mut Meter,
 ) -> Result<Vec<LinkedModule>, Error> {
@@ -2098,12 +2123,13 @@ pub(crate) fn linked_modules(
     let mut listed: Vec<LinkedKey<'_>> = Vec::new();
     let mut seen: BTreeSet<Box<[u8]>> = BTreeSet::new();
     let mut queue: VecDeque<Reach> = VecDeque::new();
-    let tables = abi.entries.iter().any(|e| {
-        abi.reaches_function_tables(e)
-            || e.params
-                .iter()
-                .any(|p| matches!(p.role, ParamRole::IntersectionTable(_)))
-    });
+    let tables = has_intersect
+        || abi.entries.iter().any(|e| {
+            abi.reaches_function_tables(e)
+                || e.params
+                    .iter()
+                    .any(|p| matches!(p.role, ParamRole::IntersectionTable(_)))
+        });
     if tables {
         for (at, h) in handles.iter().enumerate() {
             if h.is_some() {

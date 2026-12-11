@@ -588,7 +588,9 @@ fn typed_allocas_and_the_private_arena() {
         let _ = load(fb, f, ati);
         let iv = fb.module().const_int(i32t, 3);
         store(fb, iv, punned);
-        let _ = load(fb, f, punned);
+        // Cross-width pun (`i16` load from `i32` alloca) cannot be typed and stays in the arena.
+        let i16t = fb.module().int(16);
+        let _ = load(fb, i16t, punned);
         let c = fb.module().const_int(i1, 0);
         let s = fb.push(
             p0,
@@ -2132,4 +2134,199 @@ fn an_arena_placed_in_any_order_is_searched_in_object_order() {
         matches!(again, Err(Error::Internal(_))),
         "a repeated object: {again:?}"
     );
+}
+
+/// Same-width 32-bit float/integer bitcast accesses (`f32 <-> i32` and `<3 x float> <-> <3 x i32>`)
+/// and dynamic lane indexing into 2..=4-lane vectors stay typed instead of falling back to the
+/// private arena, while sub-element byte-stride accesses and sub-byte `<3 x i1>` vectors remain in
+/// the private arena.
+#[test]
+fn typed_allocas_allow_same_width_bitcast_and_dynamic_vector_lanes() {
+    let mut k = Kernel::new();
+    k.param(AddrSpace::Device, buffer(0, AddrSpace::Device, None));
+    let mut ptrs = Vec::new();
+    let e = k.build(|fb| {
+        let f = fb.module().float();
+        let i32t = fb.module().int(32);
+        let i8t = fb.module().int(8);
+        let i64t = fb.module().int(64);
+        let p0 = fb.module().ptr(AddrSpace::Thread);
+        let arr_f = fb.module().array(f, 16);
+        let vec3_f = fb.module().ty(Type::Vector { elem: f, len: 3 });
+        let vec3_i = fb.module().ty(Type::Vector { elem: i32t, len: 3 });
+        let vec8_f = fb.module().ty(Type::Vector { elem: f, len: 8 });
+        let one = fb.module().const_int(i32t, 1);
+        let zero = fb.module().const_int(i64t, 0);
+        let alloca = |fb: &mut FunctionBuilder<'_>, ty| {
+            fb.push(
+                p0,
+                InstKind::Alloca {
+                    ty,
+                    count: one,
+                    align: align(16),
+                },
+            )
+        };
+        let idx = load(fb, i64t, fb.arg(0));
+        // 1. `[16 x float]` with dynamic `float` and `i32` accesses -> Typed.
+        let stack = alloca(fb, arr_f);
+        let p_stack = gep(fb, arr_f, stack, &[zero, idx]);
+        let iv = fb.module().const_int(i32t, 0x3f80_0000);
+        store(fb, iv, p_stack);
+        let _ = load(fb, f, p_stack);
+        // 2. `<3 x float>` with `<3 x i32>` bitcast store + `<3 x float>` load -> Typed.
+        let v_pun = alloca(fb, vec3_f);
+        let iv3 = fb.module().constant(vec3_i, Const::Null);
+        store(fb, Value::Const(iv3), v_pun);
+        let _ = load(fb, vec3_f, v_pun);
+        // 3. `<3 x float>` with dynamic `float` lane GEP -> Typed.
+        let v_dyn = alloca(fb, vec3_f);
+        let p_lane = gep(fb, f, v_dyn, &[idx]);
+        let fv = fb.module().constant(f, Const::Float(0x3f80_0000));
+        store(fb, Value::Const(fv), p_lane);
+        let _ = load(fb, f, p_lane);
+        // 4. Negative: byte-stride `i8*` GEP into `<3 x float>` -> Arena.
+        let v_byte = alloca(fb, vec3_f);
+        let p_byte = gep(fb, i8t, v_byte, &[idx]);
+        let _ = load(fb, i8t, p_byte);
+        // 5. Negative: chunked `<8 x float>` vector (not SPIR-V `OpTypeVector`) -> Arena.
+        let v_wide = alloca(fb, vec8_f);
+        let p_wide = gep(fb, f, v_wide, &[idx]);
+        let _ = load(fb, f, p_wide);
+
+        ptrs.extend([stack, v_pun, v_dyn, v_byte, v_wide]);
+        fb.ret(None);
+    });
+    let plan = ok(&e);
+    let [stack, v_pun, v_dyn, v_byte, v_wide] = ptrs[..] else {
+        unreachable!()
+    };
+    assert_eq!(plan.typed_allocas.len(), 3);
+    assert_eq!(plan.repr(stack), Some(Repr::PrivPtr(PrivForm::Typed(0))));
+    assert_eq!(plan.repr(v_pun), Some(Repr::PrivPtr(PrivForm::Typed(1))));
+    assert_eq!(plan.repr(v_dyn), Some(Repr::PrivPtr(PrivForm::Typed(2))));
+    assert_eq!(plan.repr(v_byte), Some(Repr::PrivPtr(PrivForm::Arena)));
+    assert_eq!(plan.repr(v_wide), Some(Repr::PrivPtr(PrivForm::Arena)));
+}
+
+/// Disjoint-lifetime dynamically indexed typed allocas of identical type share one backing slot
+/// and are counted once in `private_bytes`, whereas allocas that overlap in a block or across a
+/// loop back-edge keep distinct slots.
+#[test]
+fn disjoint_typed_allocas_share_slot_and_loop_carried_stay_distinct() {
+    // Part 1: Two `[32 x float]` (`128 B`) allocas used in strictly sequential blocks share a slot.
+    let mut k1 = Kernel::new();
+    k1.param(AddrSpace::Device, buffer(0, AddrSpace::Device, None));
+    let e_disjoint = k1.build(|fb| {
+        let f = fb.module().float();
+        let i32t = fb.module().int(32);
+        let i64t = fb.module().int(64);
+        let p0 = fb.module().ptr(AddrSpace::Thread);
+        let arr = fb.module().array(f, 32);
+        let one = fb.module().const_int(i32t, 1);
+        let zero = fb.module().const_int(i64t, 0);
+        let fv = Value::Const(fb.module().constant(f, Const::Float(0x3f80_0000)));
+        let a = fb.push(
+            p0,
+            InstKind::Alloca {
+                ty: arr,
+                count: one,
+                align: align(4),
+            },
+        );
+        let b = fb.push(
+            p0,
+            InstKind::Alloca {
+                ty: arr,
+                count: one,
+                align: align(4),
+            },
+        );
+        let idx = load(fb, i64t, fb.arg(0));
+        let b1 = fb.block();
+        let b2 = fb.block();
+        fb.br(b1);
+
+        fb.switch_to(b1);
+        let pa = gep(fb, arr, a, &[zero, idx]);
+        store(fb, fv, pa);
+        let _ = load(fb, f, pa);
+        fb.br(b2);
+
+        fb.switch_to(b2);
+        let pb = gep(fb, arr, b, &[zero, idx]);
+        store(fb, fv, pb);
+        let _ = load(fb, f, pb);
+        fb.ret(None);
+    });
+    let plan_disjoint = ok(&e_disjoint);
+    assert_eq!(plan_disjoint.typed_allocas.len(), 2);
+    assert_eq!(plan_disjoint.typed_allocas[0].slot, 0);
+    assert_eq!(plan_disjoint.typed_allocas[1].slot, 0);
+    assert_eq!(plan_disjoint.private_bytes, 128);
+
+    // Part 2: Same two blocks wrapped in a loop back-edge (`b2 -> b1`): conservatively interfere
+    // and keep distinct slots (`private_bytes == 256`).
+    let mut k2 = Kernel::new();
+    k2.param(AddrSpace::Device, buffer(0, AddrSpace::Device, None));
+    let e_loop = k2.build(|fb| {
+        let f = fb.module().float();
+        let i1t = fb.module().int(1);
+        let i32t = fb.module().int(32);
+        let i64t = fb.module().int(64);
+        let p0 = fb.module().ptr(AddrSpace::Thread);
+        let arr = fb.module().array(f, 32);
+        let one = fb.module().const_int(i32t, 1);
+        let zero = fb.module().const_int(i64t, 0);
+        let fv = Value::Const(fb.module().constant(f, Const::Float(0x3f80_0000)));
+        let a = fb.push(
+            p0,
+            InstKind::Alloca {
+                ty: arr,
+                count: one,
+                align: align(4),
+            },
+        );
+        let b = fb.push(
+            p0,
+            InstKind::Alloca {
+                ty: arr,
+                count: one,
+                align: align(4),
+            },
+        );
+        let idx = load(fb, i64t, fb.arg(0));
+        let cond = fb.push(
+            i1t,
+            InstKind::ICmp {
+                pred: crate::air::ir::IntPredicate::Ne,
+                a: idx,
+                b: zero,
+            },
+        );
+        let b1 = fb.block();
+        let b2 = fb.block();
+        let exit = fb.block();
+        fb.br(b1);
+
+        fb.switch_to(b1);
+        let pa = gep(fb, arr, a, &[zero, idx]);
+        store(fb, fv, pa);
+        let _ = load(fb, f, pa);
+        fb.br(b2);
+
+        fb.switch_to(b2);
+        let pb = gep(fb, arr, b, &[zero, idx]);
+        store(fb, fv, pb);
+        let _ = load(fb, f, pb);
+        fb.cond_br(cond, b1, exit);
+
+        fb.switch_to(exit);
+        fb.ret(None);
+    });
+    let plan_loop = ok(&e_loop);
+    assert_eq!(plan_loop.typed_allocas.len(), 2);
+    assert_eq!(plan_loop.typed_allocas[0].slot, 0);
+    assert_eq!(plan_loop.typed_allocas[1].slot, 1);
+    assert_eq!(plan_loop.private_bytes, 256);
 }

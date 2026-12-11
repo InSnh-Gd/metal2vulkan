@@ -462,3 +462,65 @@ fn a_tile_kernel_holds_only_the_corner_its_tile_sizes_reach() {
     let rows = kernel("private_reach_rows").map(|_| ());
     assert_eq!(rows, needs(32 * 32 * 4 * 4 * 4 * 4, 16 * 1024));
 }
+
+/// Same-width 32-bit float/integer bitcast accesses on a `[32 x float]` array and `<3 x float>`
+/// vector, dynamic lane indexing into `<3 x float>`, and two sequential disjoint-lifetime
+/// `[32 x float]` arrays compile cleanly to typed `Private` variables (sharing one `[32 x float]`
+/// slot for the two disjoint arrays) and pass `spirv-val`.
+#[test]
+fn typed_bitcast_vector_lanes_and_disjoint_slots_compile_and_validate() {
+    let text = r#"source_filename = "typed_bitcast_and_disjoint_slots.metal"
+
+define void @k(ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %s1 = alloca [32 x float], align 4
+  %s2 = alloca [32 x float], align 4
+  %v = alloca <3 x float>, align 16
+  %idx = and i32 %gid, 31
+  %idx64 = zext i32 %idx to i64
+  %lane = urem i32 %gid, 3
+  %lane64 = zext i32 %lane to i64
+  br label %stage1
+
+stage1:
+  %p1 = getelementptr inbounds [32 x float], ptr %s1, i64 0, i64 %idx64
+  store i32 1065353216, ptr %p1, align 4
+  %f1 = load float, ptr %p1, align 4
+  store <3 x i32> <i32 1065353216, i32 1073741824, i32 1077936128>, ptr %v, align 16
+  %vl = getelementptr inbounds float, ptr %v, i64 %lane64
+  store float %f1, ptr %vl, align 4
+  %vf = load float, ptr %vl, align 4
+  br label %stage2
+
+stage2:
+  %p2 = getelementptr inbounds [32 x float], ptr %s2, i64 0, i64 %idx64
+  store float %vf, ptr %p2, align 4
+  %bits = load i32, ptr %p2, align 4
+  %g = zext i32 %gid to i64
+  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %g
+  store i32 %bits, ptr addrspace(1) %o, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+"#;
+    let bc = match metal2vulkan_devtools::llvm_assemble_text(text) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected: {why}"),
+    };
+    let p = profile("amd-780m-radv", DevicePolicy::default()).expect("profile");
+    let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{e}"));
+    link_and_validate(&a, &p).unwrap_or_else(|e| panic!("L3: {e}"));
+    // Two disjoint `[32 x float]` (`128 B` each) share one `128 B` slot + one `<3 x float>`
+    // (`16 B`) -> `144 B` total (`< 272 B` unshared) and zero `priv_arena`.
+    assert_eq!(a.interface.private_bytes, 128 + 16);
+}

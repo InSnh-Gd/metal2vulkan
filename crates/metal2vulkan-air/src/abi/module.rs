@@ -28,6 +28,7 @@ enum Named {
     Fragment,
     Object,
     Mesh,
+    Intersection,
     FunctionConstants,
     SamplerStates,
     GlobalBindings,
@@ -54,6 +55,7 @@ const NAMED: &[(&str, Named)] = &[
     ("air.fragment", Named::Fragment),
     ("air.object", Named::Object),
     ("air.mesh", Named::Mesh),
+    ("air.intersection", Named::Intersection),
     ("air.function_constants", Named::FunctionConstants),
     ("air.sampler_states", Named::SamplerStates),
     ("air.global_bindings", Named::GlobalBindings),
@@ -110,6 +112,7 @@ pub(super) fn decode(
         global_bindings: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
+        intersection_functions: Vec::new(),
         core_image_kernels: Vec::new(),
         linkage_signature: None,
         structs: Vec::new(),
@@ -241,7 +244,12 @@ pub(super) fn decode(
                     cx.meter.tick(1)?;
                 }
             }
-            Named::Kernel | Named::Vertex | Named::Fragment | Named::Object | Named::Mesh => {}
+            Named::Kernel
+            | Named::Vertex
+            | Named::Fragment
+            | Named::Object
+            | Named::Mesh
+            | Named::Intersection => {}
             Named::FunctionConstants => {
                 cx.meter.reserve(&mut abi.function_constants, ops.len())?;
                 for &id in ops {
@@ -330,6 +338,17 @@ pub(super) fn decode(
             for &id in ops {
                 abi.entries.push(entry(&mut cx, stage, id)?);
             }
+        }
+    }
+    for &(kind, ops) in &lists {
+        if kind != Named::Intersection {
+            continue;
+        }
+        cx.meter
+            .reserve(&mut abi.intersection_functions, ops.len())?;
+        for &id in ops {
+            abi.intersection_functions
+                .push(super::intersection::function(&mut cx, m, id)?);
         }
     }
     abi.structs = cx.structs.list;

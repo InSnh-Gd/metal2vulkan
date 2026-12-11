@@ -652,6 +652,7 @@ impl<'a> Engine<'a> {
                 | AirIntrinsic::Sync(_)
                 | AirIntrinsic::SimdMatrix(_)
                 | AirIntrinsic::Intersect(_)
+                | AirIntrinsic::RayQuery(_)
                 | AirIntrinsic::Tensor(_)
                 | AirIntrinsic::IndirectCommand(_) => true,
             },

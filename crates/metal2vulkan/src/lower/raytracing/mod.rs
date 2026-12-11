@@ -72,7 +72,7 @@
 //! accepts, is not Metal's (`InvalidInput`). An instance count of a structure that is not an entry
 //! argument is refused (`NotImplemented`); the count itself needs no device feature.
 
-mod emit;
+pub(crate) mod emit;
 
 pub use emit::emit;
 
@@ -84,11 +84,11 @@ use crate::air::error::IntrinsicError;
 use crate::air::intrinsics::LlvmIntrinsic;
 use crate::air::intrinsics::{
     AccelerationStructure, AirIntrinsic, FunctionTable, Instancing, Intersect, IntersectRole,
-    IntersectTags, ResultField,
+    IntersectTags, ResultField, RqOp,
 };
 use crate::air::ir::{
     AddrSpace, ArgIdx, Body, Callee, CastOp, Const, FuncId, Inst, InstId, InstKind, Type, TypeId,
-    Value,
+    Value, ValueId,
 };
 use crate::budget::{tree_bytes, vec_bytes, Growth, Meter};
 use crate::device::requirements::VkFeature;
@@ -96,13 +96,14 @@ use crate::error::{
     Capability, Error, Feature, InputError, InputErrorKind, InternalError, InternalKind, Location,
     LowerFamily, Unsupported,
 };
+use crate::lower::access::handle::domain_kind;
 use crate::lower::access::local::{self, IntrinsicStore};
 use crate::lower::arith;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{decl_name, param_binding, FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::FamilyStrategy;
-use crate::memory::provenance::primitive_data_root;
-use crate::memory::provenance::{OffsetRange, Root};
+use crate::memory::handles::DomainKind;
+use crate::memory::provenance::{primitive_data_root, HandleClass, OffsetRange, Repr, Root};
 use crate::memory::views::{self, View};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
@@ -140,6 +141,27 @@ pub struct RayTracingPlan {
     intersects: bool,
     /// The stores of a primitive-data pointer whose bytes nothing reads ([`plan_unread_stores`]).
     pub unread: BTreeSet<InstId>,
+    /// Null-table instructions (`air.get_null_intersection_function_table`) that also feed a
+    /// `Select`/`Cast`/`Freeze`/`Phi` and therefore materialize `0u64` under the identity domains.
+    pub null_table_values: BTreeSet<InstId>,
+}
+
+/// Where an intersect call reads its acceleration structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccelSource {
+    /// An `OpTypeAccelerationStructureKHR` descriptor bound at this Metal buffer slot.
+    Slot(u32),
+    /// A 64-bit device address loaded from an argument buffer or device buffer.
+    Address(ValueId),
+}
+
+/// Where an intersect call reads its intersection function table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSource {
+    /// A read-only word view at this Metal buffer slot.
+    Slot(u32),
+    /// A 64-bit device address loaded from an argument buffer or device buffer.
+    Address(ValueId),
 }
 
 /// The strategies of the family's instructions.
@@ -162,19 +184,43 @@ pub enum RayTracingStrategy {
     /// `air.get_instance_count_instance_acceleration_structure` of the structure at this buffer
     /// slot: the binder's push field.
     InstanceCount(SlotRef),
+    /// Internal `RqOp::Init(i)`: create and initialize a `SPV_KHR_ray_query` handle.
+    RqInit(Box<RqInitPlan>),
+    /// Internal `RqOp::{Proceed,CandidateType,IftWord,Confirm,Generate,Builtin}` step.
+    RqStep { init: InstId, op: RqOp },
+    /// Internal `RqOp::Finish(i)`: read the committed hit into the result record.
+    RqFinish(Box<RqFinishPlan>),
+}
+
+/// Inputs extracted by `plan_intersect_inputs`, shared by `Intersect` and `RqInit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RqInitPlan {
+    pub accel: AccelSource,
+    pub tags: IntersectTags,
+    pub table: Option<TableSource>,
+    pub sidecar: Option<SlotRef>,
+    pub rt_ift: bool,
+}
+
+/// Committed result layout extracted for `RqOp::Finish`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RqFinishPlan {
+    pub init: InstId,
+    pub tags: IntersectTags,
+    pub record: DemoteTy,
+    pub levels: Option<Box<LevelIds>>,
 }
 
 /// How one intersect call lowers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntersectPlan {
-    /// The Metal buffer slot of its acceleration structure.
-    pub slot: u32,
+    /// Where its acceleration structure comes from (buffer slot descriptor or `u64` device address).
+    pub accel: AccelSource,
     pub tags: IntersectTags,
     /// The lowered record: the result's fields, in order, without the primitive-data pointer.
     pub record: DemoteTy,
-    /// The Metal buffer slot of the intersection function table it reads, or `None` for the
-    /// null table.
-    pub table: Option<u32>,
+    /// Where the intersection function table comes from, or `None` for the null table.
+    pub table: Option<TableSource>,
     /// A multi-level intersector's instance-id stores, `None` for any other.
     pub levels: Option<Box<LevelIds>>,
     /// Sidecar metadata BDA slot when `tags.curve_data || tags.motion()` is lowered via Garnet's
@@ -258,6 +304,9 @@ impl FamilyStrategy for RayTracingStrategy {
             RayTracingStrategy::PrimitiveData => "raytracing.primitive_data",
             RayTracingStrategy::UnreadStore => "raytracing.unread_store",
             RayTracingStrategy::InstanceCount(_) => "raytracing.instance_count",
+            RayTracingStrategy::RqInit(_) => "raytracing.rq_init",
+            RayTracingStrategy::RqStep { .. } => "raytracing.rq_step",
+            RayTracingStrategy::RqFinish(_) => "raytracing.rq_finish",
         })
     }
 
@@ -270,17 +319,35 @@ impl FamilyStrategy for RayTracingStrategy {
             RayTracingStrategy::Field(_) => 5,
             // The push block's member pointer and its load.
             RayTracingStrategy::InstanceCount(_) => INSTANCE_COUNT_WORDS,
+            RayTracingStrategy::RqInit(p) => {
+                120u32.saturating_add(if p.sidecar.is_some() { 40 } else { 0 })
+            }
+            RayTracingStrategy::RqStep { op, .. } => match op {
+                RqOp::IftWord => INTERSECT_TABLE_WORDS,
+                _ => 24,
+            },
+            RayTracingStrategy::RqFinish(p) => {
+                let fields = match &p.record {
+                    DemoteTy::Composite(parts) => u32::try_from(parts.len()).unwrap_or(1),
+                    _ => 1,
+                };
+                80u32.saturating_add(INTERSECT_FIELD_WORDS.saturating_mul(fields))
+            }
         }
     }
 
     /// The null table and a primitive-data pointer have no value: their readers ignore them.
-    /// A store has none either.
+    /// A store and void ray-query operations have none either.
     fn yields_value(&self) -> bool {
         !matches!(
             self,
             RayTracingStrategy::NullTable
                 | RayTracingStrategy::PrimitiveData
                 | RayTracingStrategy::UnreadStore
+                | RayTracingStrategy::RqStep {
+                    op: RqOp::Confirm | RqOp::Generate,
+                    ..
+                }
         )
     }
 }
@@ -383,16 +450,7 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
     if counts_only {
         return Ok(());
     }
-    let enabled = &cx.profile.fields().enabled.features;
-    let missing: Vec<Capability> = [
-        VkFeature::RayQuery,
-        VkFeature::AccelerationStructure,
-        VkFeature::BufferDeviceAddress,
-    ]
-    .into_iter()
-    .filter(|f| !enabled.contains(f))
-    .map(Capability::Feature)
-    .collect();
+    let missing = missing_ray_features(cx, false);
     if !missing.is_empty() {
         return Err(Unsupported::needs_any_of(Feature::RayTracing, vec![missing]).into());
     }
@@ -457,17 +515,32 @@ fn select_table(cx: &mut SelectCx<'_>, b: &ParamBinding, arg: &ObjectArg) -> Res
     Ok(())
 }
 
-/// Whether instruction `r` is an intersect call that reads `v` as its table and nowhere else.
+/// Whether instruction `r` is an intersect (or expanded ray-query init / IFT-word) call that
+/// reads `v` as its table and nowhere else.
 fn only_table(cx: &SelectCx<'_>, r: InstId, v: Value) -> bool {
-    cx.body
-        .insts
-        .get(r)
-        .and_then(intersect_of)
-        .is_some_and(|(i, args, _)| {
-            args.iter()
-                .enumerate()
-                .all(|(k, a)| *a != v || i.index(IntersectRole::Table) == Some(k))
-        })
+    let Some(inst) = cx.body.insts.get(r) else {
+        return false;
+    };
+    let (args, table_idx) = if let Some((i, args, _)) = intersect_of(inst) {
+        (args, i.index(IntersectRole::Table))
+    } else if let InstKind::Call(call) = &inst.kind {
+        match call.callee {
+            Callee::Air {
+                op: AirIntrinsic::RayQuery(RqOp::Init(i)),
+                ..
+            } => (call.args.as_ref(), i.index(IntersectRole::Table)),
+            Callee::Air {
+                op: AirIntrinsic::RayQuery(RqOp::IftWord),
+                ..
+            } => (call.args.as_ref(), Some(1)),
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    args.iter()
+        .enumerate()
+        .all(|(k, a)| *a != v || table_idx == Some(k))
 }
 
 /// Whether `v` is an intersection function table argument of the entry.
@@ -556,6 +629,31 @@ fn intersect_of(inst: &Inst) -> Option<(Intersect, &[Value], FuncId)> {
     }
 }
 
+/// The internal ray-query step `inst` calls, if any.
+fn ray_query_of(inst: &Inst) -> Option<(RqOp, &[Value], FuncId)> {
+    let InstKind::Call(call) = &inst.kind else {
+        return None;
+    };
+    match &call.callee {
+        Callee::Air {
+            op: AirIntrinsic::RayQuery(op),
+            decl,
+        } => Some((*op, call.args.as_ref(), *decl)),
+        _ => None,
+    }
+}
+
+/// The intersect shape of a call returning an intersection result struct (`Intersect` or `RqOp::Finish`).
+fn intersect_result_of(inst: &Inst) -> Option<Intersect> {
+    if let Some((i, _, _)) = intersect_of(inst) {
+        return Some(i);
+    }
+    match ray_query_of(inst) {
+        Some((RqOp::Finish(i), _, _)) => Some(i),
+        _ => None,
+    }
+}
+
 /// Whether `inst` is `air.get_null_intersection_function_table`.
 fn is_null_table(inst: &Inst) -> bool {
     matches!(
@@ -576,7 +674,7 @@ pub fn is_intersect_result(body: &Body, v: Value) -> bool {
     let Value::Inst(d) = v else { return false };
     body.insts
         .get(d)
-        .is_some_and(|inst| intersect_of(inst).is_some())
+        .is_some_and(|inst| intersect_result_of(inst).is_some())
 }
 
 /// Whether pointer value `v` may be an intersection's primitive-data pointer: its provenance holds
@@ -637,7 +735,7 @@ pub fn plan_unread_stores(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Er
     let mut intersects = false;
     for inst in body.insts.values() {
         m.tick(1)?;
-        if intersect_of(inst).is_some() {
+        if intersect_result_of(inst).is_some() {
             intersects = true;
             break;
         }
@@ -1104,7 +1202,7 @@ pub fn primitive_data_read() -> Error {
 pub fn result_repr(cx: &SelectCx<'_>, v: Value) -> Option<Result<DemoteTy, Error>> {
     let Value::Inst(d) = v else { return None };
     let inst = cx.body.insts.get(d)?;
-    let (i, _, _) = intersect_of(inst)?;
+    let i = intersect_result_of(inst)?;
     Some(record_repr(cx, i.tags, inst.ty))
 }
 
@@ -1141,7 +1239,7 @@ fn readers(cx: &mut SelectCx<'_>, at: Value) -> Vec<InstId> {
                         Value::Inst(d) => body
                             .insts
                             .get(d)
-                            .is_some_and(|x| is_null_table(x) || intersect_of(x).is_some()),
+                            .is_some_and(|x| is_null_table(x) || intersect_result_of(x).is_some()),
                         Value::Arg(_) => is_table_param(cx, v) || is_structure_param(cx, v),
                         Value::Const(_) => false,
                     };
@@ -1176,6 +1274,9 @@ pub fn select(
     }
     if let Some((i, args, decl)) = intersect_of(inst) {
         return intersect(cx, at, inst, i, args, decl, m);
+    }
+    if let Some((op, args, decl)) = ray_query_of(inst) {
+        return select_ray_query(cx, at, inst, op, args, decl, m);
     }
     if let Some((args, decl)) = instance_count_of(inst) {
         return instance_count(cx, args, decl);
@@ -1227,30 +1328,75 @@ fn instance_count(
     Ok(RayTracingStrategy::InstanceCount(slot))
 }
 
-/// The null table: every reader is an intersect call that reads it as its table only.
+/// Features a hardware ray-query traversal needs (`RayQuery`, `AccelerationStructure`,
+/// `BufferDeviceAddress`, plus `ShaderInt64` when `need_int64` holds).
+fn missing_ray_features(cx: &SelectCx<'_>, need_int64: bool) -> Vec<Capability> {
+    let enabled = &cx.profile.fields().enabled.features;
+    let mut need = vec![
+        VkFeature::RayQuery,
+        VkFeature::AccelerationStructure,
+        VkFeature::BufferDeviceAddress,
+    ];
+    if need_int64 {
+        need.push(VkFeature::ShaderInt64);
+    }
+    need.into_iter()
+        .filter(|f| !enabled.contains(f))
+        .map(Capability::Feature)
+        .collect()
+}
+
+/// The null table: every reader is an intersect call that reads it as its table only, or under
+/// the identity domains a pointer copy/select/phi carrying a 64-bit null address.
 fn null_table(cx: &mut SelectCx<'_>, at: InstId) -> Result<RayTracingStrategy, Error> {
     let v = Value::Inst(at);
-    if !readers(cx, v).into_iter().all(|r| only_table(cx, r, v)) {
-        return Err(Unsupported::not_implemented(Feature::IntersectionFunctionTable).into());
+    let mut needs_value = false;
+    for r in readers(cx, v) {
+        if only_table(cx, r, v) {
+            continue;
+        }
+        let identity_forward = crate::lower::access::identity(cx.profile)
+            && matches!(
+                cx.body.insts.get(r).map(|i| &i.kind),
+                Some(
+                    InstKind::Select { .. }
+                        | InstKind::Cast {
+                            op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                            ..
+                        }
+                        | InstKind::Freeze(_)
+                        | InstKind::Phi { .. }
+                )
+            );
+        if identity_forward {
+            needs_value = true;
+        } else {
+            return Err(Unsupported::not_implemented(Feature::IntersectionFunctionTable).into());
+        }
+    }
+    if needs_value {
+        cx.families.raytracing.null_table_values.insert(at);
     }
     Ok(RayTracingStrategy::NullTable)
 }
 
-fn intersect(
+struct IntersectInputs {
+    accel: AccelSource,
+    table: Option<TableSource>,
+    sidecar: Option<SlotRef>,
+}
+
+fn plan_intersect_inputs(
     cx: &mut SelectCx<'_>,
     at: InstId,
-    inst: &Inst,
     i: Intersect,
     args: &[Value],
     decl: FuncId,
-    m: &mut Meter,
-) -> Result<RayTracingStrategy, Error> {
+    require_ift: bool,
+) -> Result<IntersectInputs, Error> {
     let refuse =
         |cx: &SelectCx<'_>, u: Unsupported| -> Error { u.naming(decl_name(cx, decl)).into() };
     let t = i.tags;
-    // A ray query has no time: Vulkan traces motion only in ray tracing pipelines
-    // (`VK_NV_ray_tracing_motion_blur`), unless Garnet's `'RTMG'` BDA sidecar motion lowering is
-    // explicitly opted in (`LoweringInputs::rt_motion`).
     if t.motion() && !cx.inputs.rt_motion {
         return Err(refuse(
             cx,
@@ -1284,18 +1430,66 @@ fn intersect(
         }
     }
     let arg = |role| i.index(role).and_then(|k| args.get(k)).copied();
-    // The null table, or an entry argument's table read as words. A table of a stage that may link
-    // an intersection function requires `LoweringInputs::rt_ift`.
+    let check_ift_opt_in = |cx: &SelectCx<'_>| -> Result<(), Error> {
+        if (!cx.entry.intersection_candidates && !require_ift) || cx.inputs.rt_ift {
+            Ok(())
+        } else {
+            Err(refuse(
+                cx,
+                Unsupported::not_implemented(Feature::IntersectionFunctionTable),
+            ))
+        }
+    };
     let table = if t.function_buffer {
         None
     } else {
         match arg(IntersectRole::Table) {
             Some(Value::Inst(d)) if cx.body.insts.get(d).is_some_and(is_null_table) => None,
             Some(v) => match cx.param(v).map(|b| &b.role) {
-                Some(ParamRole::IntersectionTable(a))
-                    if !cx.entry.intersection_candidates || cx.inputs.rt_ift =>
+                Some(ParamRole::IntersectionTable(a)) => {
+                    check_ift_opt_in(cx)?;
+                    Some(TableSource::Slot(table_of(a)?))
+                }
+                None if crate::lower::access::identity(cx.profile)
+                    && matches!(
+                        cx.memory.repr(v),
+                        Some(Repr::Handle {
+                            class: HandleClass::IntersectionTable,
+                            ..
+                        })
+                    ) =>
                 {
-                    Some(table_of(a)?)
+                    check_ift_opt_in(cx)?;
+                    let is_null = matches!(
+                        cx.memory.repr(v),
+                        Some(Repr::Handle { cands, .. })
+                            if cx.memory.roots(cands).iter().all(|r| *r == Root::Null)
+                    );
+                    if is_null {
+                        None
+                    } else if domain_kind(cx, v, HandleClass::IntersectionTable)?
+                        == DomainKind::Heap
+                    {
+                        if !cx.profile.fields().leaf.int64 {
+                            return Err(refuse(
+                                cx,
+                                Unsupported::needs(
+                                    Feature::IntersectionFunctionTable,
+                                    Capability::Feature(VkFeature::ShaderInt64),
+                                ),
+                            ));
+                        }
+                        let vid = cx
+                            .values
+                            .id(v)
+                            .ok_or_else(|| invariant("a ray tracing IFT address out of range"))?;
+                        Some(TableSource::Address(vid))
+                    } else {
+                        return Err(refuse(
+                            cx,
+                            Unsupported::not_implemented(Feature::IntersectionFunctionTable),
+                        ));
+                    }
                 }
                 _ => {
                     return Err(refuse(
@@ -1307,30 +1501,86 @@ fn intersect(
             None => return Err(invariant("an intersect call without its table")),
         }
     };
-    // The structure is an entry argument whose level the tags name.
-    let Some(b) = arg(IntersectRole::Structure).and_then(|s| cx.param(s)) else {
-        return Err(refuse(
-            cx,
-            Unsupported::not_implemented(Feature::RayTracing),
-        ));
+    let (accel, level) = match arg(IntersectRole::Structure) {
+        Some(s) => match cx.param(s) {
+            Some(b) => {
+                let (slot, level) = slot_of(b)?;
+                (AccelSource::Slot(slot), Some(level))
+            }
+            None if crate::lower::access::identity(cx.profile)
+                && matches!(
+                    cx.memory.repr(s),
+                    Some(Repr::Handle {
+                        class: HandleClass::AccelerationStructure,
+                        ..
+                    })
+                )
+                && domain_kind(cx, s, HandleClass::AccelerationStructure)? == DomainKind::Heap =>
+            {
+                let missing = missing_ray_features(cx, true);
+                if !missing.is_empty() {
+                    return Err(refuse(
+                        cx,
+                        Unsupported::needs_any_of(Feature::RayTracing, vec![missing]),
+                    ));
+                }
+                let vid = cx
+                    .values
+                    .id(s)
+                    .ok_or_else(|| invariant("a ray tracing AS address out of range"))?;
+                (AccelSource::Address(vid), None)
+            }
+            None => {
+                return Err(refuse(
+                    cx,
+                    Unsupported::not_implemented(Feature::RayTracing),
+                ));
+            }
+        },
+        None => {
+            return Err(refuse(
+                cx,
+                Unsupported::not_implemented(Feature::RayTracing),
+            ));
+        }
     };
-    let (slot, level) = slot_of(b)?;
-    let levels_agree = matches!(
-        (t.instancing, level),
-        (Instancing::None, AccelerationStructureLevel::Primitive)
-            | (
-                Instancing::Single | Instancing::Multi,
-                AccelerationStructureLevel::Instance
-            )
-    );
-    if !levels_agree {
-        return Err(refuse(
-            cx,
-            Unsupported::not_implemented(Feature::RayTracing),
-        ));
+    if let Some(level) = level {
+        let levels_agree = matches!(
+            (t.instancing, level),
+            (Instancing::None, AccelerationStructureLevel::Primitive)
+                | (
+                    Instancing::Single | Instancing::Multi,
+                    AccelerationStructureLevel::Instance
+                )
+        );
+        if !levels_agree {
+            return Err(refuse(
+                cx,
+                Unsupported::not_implemented(Feature::RayTracing),
+            ));
+        }
     }
-    // Every reader extracts one field (the primitive-data pointer's readers are refused where
-    // they read it).
+    let sidecar = match accel {
+        AccelSource::Slot(slot) if t.curve_data || t.motion() => {
+            let s = SlotRef {
+                stage: cx.stage,
+                class: SlotClass::Buffer,
+                index: slot,
+            };
+            cx.push.insert(PushField::RtSidecarAddress(s));
+            Some(s)
+        }
+        _ => None,
+    };
+    let _ = at;
+    Ok(IntersectInputs {
+        accel,
+        table,
+        sidecar,
+    })
+}
+
+fn check_result_readers(cx: &mut SelectCx<'_>, at: InstId, decl: FuncId) -> Result<(), Error> {
     for r in readers(cx, Value::Inst(at)) {
         let ok = match cx.body.insts.get(r).map(|x| &x.kind) {
             Some(InstKind::ExtractValue { agg, indices }) => {
@@ -1339,12 +1589,26 @@ fn intersect(
             _ => false,
         };
         if !ok {
-            return Err(refuse(
-                cx,
-                Unsupported::not_implemented(Feature::RayTracing),
-            ));
+            return Err(Unsupported::not_implemented(Feature::RayTracing)
+                .naming(decl_name(cx, decl))
+                .into());
         }
     }
+    Ok(())
+}
+
+fn intersect(
+    cx: &mut SelectCx<'_>,
+    at: InstId,
+    inst: &Inst,
+    i: Intersect,
+    args: &[Value],
+    decl: FuncId,
+    m: &mut Meter,
+) -> Result<RayTracingStrategy, Error> {
+    let inputs = plan_intersect_inputs(cx, at, i, args, decl, false)?;
+    check_result_readers(cx, at, decl)?;
+    let t = i.tags;
     let record = record_repr(cx, t, inst.ty)?;
     let levels = match t.instancing {
         Instancing::Multi => Some(Box::new(level_ids(cx, at, i, args, inst.ty, m).map_err(
@@ -1355,29 +1619,95 @@ fn intersect(
         )?)),
         Instancing::None | Instancing::Single => None,
     };
-    let sidecar = if t.curve_data || t.motion() {
-        let s = SlotRef {
-            stage: cx.stage,
-            class: SlotClass::Buffer,
-            index: slot,
-        };
-        cx.push.insert(PushField::RtSidecarAddress(s));
-        Some(s)
-    } else {
-        None
-    };
-    // The device computes the hit, and the conventions Metal has not been read on are this
-    // lowering's: the artifact says so.
     cx.precision.insert(PrecisionNote::DeviceRayIntersection);
     Ok(RayTracingStrategy::Intersect(Box::new(IntersectPlan {
-        slot,
+        accel: inputs.accel,
         tags: t,
         record,
-        table,
+        table: inputs.table,
         levels,
-        sidecar,
+        sidecar: inputs.sidecar,
         rt_ift: cx.inputs.rt_ift,
     })))
+}
+
+fn select_ray_query(
+    cx: &mut SelectCx<'_>,
+    at: InstId,
+    inst: &Inst,
+    op: RqOp,
+    args: &[Value],
+    decl: FuncId,
+    m: &mut Meter,
+) -> Result<RayTracingStrategy, Error> {
+    let init_id_of = |v: Option<&Value>| -> Result<InstId, Error> {
+        match v {
+            Some(Value::Inst(d)) => Ok(*d),
+            _ => Err(invariant("ray query operation without an init token")),
+        }
+    };
+    match op {
+        RqOp::Init(i) => {
+            let inputs = plan_intersect_inputs(cx, at, i, args, decl, true)?;
+            cx.precision.insert(PrecisionNote::DeviceRayIntersection);
+            Ok(RayTracingStrategy::RqInit(Box::new(RqInitPlan {
+                accel: inputs.accel,
+                tags: i.tags,
+                table: inputs.table,
+                sidecar: inputs.sidecar,
+                rt_ift: cx.inputs.rt_ift,
+            })))
+        }
+        RqOp::Finish(i) => {
+            let init = init_id_of(args.first())?;
+            check_result_readers(cx, at, decl)?;
+            let record = record_repr(cx, i.tags, inst.ty)?;
+            let levels = if matches!(i.tags.instancing, Instancing::Multi) {
+                let (Some(ids), Some(users)) = (args.get(1).copied(), args.get(2).copied()) else {
+                    return Err(invariant("multi-level RqOp::Finish without id arrays"));
+                };
+                let init_inst = cx
+                    .body
+                    .insts
+                    .get(init)
+                    .ok_or_else(|| invariant("ray query init instruction out of range"))?;
+                let max_levels_val = match &init_inst.kind {
+                    InstKind::Call(c) => i
+                        .index(IntersectRole::MaxLevels)
+                        .and_then(|k| c.args.get(k))
+                        .copied(),
+                    _ => None,
+                };
+                Some(Box::new(
+                    level_ids_from_parts(cx, at, max_levels_val, ids, users, inst.ty, m).map_err(
+                        |e| match e {
+                            Error::Unsupported(u) if u.symbol.is_none() => {
+                                u.naming(decl_name(cx, decl)).into()
+                            }
+                            other => other,
+                        },
+                    )?,
+                ))
+            } else {
+                None
+            };
+            Ok(RayTracingStrategy::RqFinish(Box::new(RqFinishPlan {
+                init,
+                tags: i.tags,
+                record,
+                levels,
+            })))
+        }
+        RqOp::Proceed
+        | RqOp::CandidateType
+        | RqOp::IftWord
+        | RqOp::Confirm
+        | RqOp::Generate
+        | RqOp::Builtin(_) => {
+            let init = init_id_of(args.first())?;
+            Ok(RayTracingStrategy::RqStep { init, op })
+        }
+    }
 }
 
 /// The levels `max_levels<n>` may name: the range Metal's compiler accepts (measured with metal
@@ -1399,13 +1729,33 @@ fn level_ids(
     m: &mut Meter,
 ) -> Result<LevelIds, Error> {
     let arg = |role| i.index(role).and_then(|k| args.get(k)).copied();
+    let (Some(ids), Some(users)) = (
+        arg(IntersectRole::InstanceIds),
+        arg(IntersectRole::UserInstanceIds),
+    ) else {
+        return Err(invariant(
+            "a multi-level intersect call without its id arrays",
+        ));
+    };
+    level_ids_from_parts(cx, at, arg(IntersectRole::MaxLevels), ids, users, result, m)
+}
+
+fn level_ids_from_parts(
+    cx: &mut SelectCx<'_>,
+    at: InstId,
+    max_levels: Option<Value>,
+    ids: Value,
+    users: Value,
+    result: TypeId,
+    m: &mut Meter,
+) -> Result<LevelIds, Error> {
     let malformed = |kind| {
         Error::InvalidInput(InputError::new(
             InputErrorKind::Intrinsic(kind),
             Location::function(cx.entry.ep.name.clone(), None, Some(at.raw())),
         ))
     };
-    let levels = match arg(IntersectRole::MaxLevels) {
+    let levels = match max_levels {
         // A null constant is 0, as `air::intrinsics::sig::Immediates` reads an immediate: the
         // decoder spells a scalar integer zero `Int(0)`, but the canonical passes fold
         // `freeze i8 undef`, or an `extractvalue` of `zeroinitializer`, to a null `i8`.
@@ -1428,14 +1778,6 @@ fn level_ids(
         _ => None,
     }
     .ok_or_else(|| invariant("an intersect result without its type field"))?;
-    let (Some(ids), Some(users)) = (
-        arg(IntersectRole::InstanceIds),
-        arg(IntersectRole::UserInstanceIds),
-    ) else {
-        return Err(invariant(
-            "a multi-level intersect call without its id arrays",
-        ));
-    };
     let mlas = cx
         .profile
         .fields()
@@ -1474,7 +1816,7 @@ fn field(cx: &SelectCx<'_>, agg: Value, indices: &[u32]) -> Result<RayTracingStr
     let Value::Inst(d) = agg else {
         return Err(invariant("a field of a value that is no intersect call"));
     };
-    let Some((i, _, _)) = cx.body.insts.get(d).and_then(intersect_of) else {
+    let Some(i) = cx.body.insts.get(d).and_then(intersect_result_of) else {
         return Err(invariant("a field of a value that is no intersect call"));
     };
     let [k] = indices else {

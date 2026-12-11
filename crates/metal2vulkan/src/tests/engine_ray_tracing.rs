@@ -2351,3 +2351,179 @@ fn opt_in_ift_function_buffer_validates() {
         "missing OpRayQueryProceedKHR:\n{dis}"
     );
 }
+
+/// M1: Acceleration-structure handles loaded from an argument buffer under identity domains
+/// convert via `OpConvertUToAccelerationStructureKHR` when `ShaderInt64` is enabled and pass
+/// `spirv-val`.
+#[test]
+fn m1_bda_accel_and_ift_word_convert_and_validate() {
+    let result = TRIANGLE_DATA;
+    let body = format!(
+        "  %as_ptr = load ptr addrspace(1), ptr addrspace(2) %1, align 8\n\
+         %t = call ptr addrspace(1) @air.get_null_intersection_function_table()\n\
+         %r = call {result} @air.intersect.triangle_data(<3 x float> <float 0.0, float 0.0, float -1.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %as_ptr, ptr addrspace(1) %t, ptr null, i64 0, {SETTINGS})\n\
+         %ty = extractvalue {result} %r, 0\n\
+         store i32 %ty, ptr addrspace(1) %0, align 4\n\
+         ret void\n"
+    );
+    let decls = format!(
+        "declare ptr addrspace(1) @air.get_null_intersection_function_table()\n\
+         declare {result} @air.intersect.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1), ptr addrspace(1), ptr, i64, {SETTINGS_TYPES})\n\n"
+    );
+    let text = format!(
+        "define void @k(ptr addrspace(1) %0, ptr addrspace(2) %1) {{\n{body}}}\n\n{decls}\
+         !air.kernel = !{{!0}}\n!0 = !{{ptr @k, !1, !2}}\n!1 = !{{}}\n!2 = !{{!3, !4}}\n\
+         !3 = {}\n\
+         !4 = !{{i32 1, !\"air.indirect_buffer\", !\"air.buffer_size\", i32 8, !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.struct_type_info\", !5, !\"air.arg_type_size\", i32 8, !\"air.arg_type_align_size\", i32 8, !\"air.arg_type_name\", !\"R\", !\"air.arg_name\", !\"r\"}}\n\
+         !5 = !{{i32 0, i32 8, i32 0, !\"primitive_acceleration_structure\", !\"as\", !\"air.indirect_argument\", !6}}\n\
+         !6 = !{{i32 0, !\"air.primitive_acceleration_structure\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"acceleration_structure<>\", !\"air.arg_name\", !\"scene\"}}\n",
+        buffer(0, "air.read_write", "out"),
+    );
+    let Some(bc) = assemble("m1-bda-as", &text) else {
+        return;
+    };
+    let policy = DevicePolicy {
+        pointer_domain: crate::device::PointerDomain::Identity,
+        handle_domain: crate::device::HandleDomain::Identity,
+        ..DevicePolicy::RESIDENT_TABLES
+    };
+    let mut p = crate::pipeline::testing::profile("lavapipe", policy).expect("lavapipe");
+    p.edit(|f| {
+        f.leaf.int64 = true;
+        f.enabled.features.insert(VkFeature::ShaderInt64);
+    });
+    let compiled = compile(&bc, "k", &p).expect("M1 BDA acceleration structure compiles");
+    let (_, words) = link_and_validate(&compiled, &p).expect("M1 BDA AS SPIR-V passes spirv-val");
+    let dis = spirv_dis(&words);
+    assert!(
+        dis.contains("OpConvertUToAccelerationStructureKHR"),
+        "missing OpConvertUToAccelerationStructureKHR:\n{dis}"
+    );
+}
+
+/// M2: Linking `[[intersection(triangle)]]` and `[[intersection(bounding_box)]]` functions via
+/// `!air.intersection` expands inline ray-query traversal (`OpRayQueryConfirmIntersectionKHR` and
+/// `OpRayQueryGenerateIntersectionKHR`), skips candidates whose payload exceeds caller payload size,
+/// and passes `spirv-val`.
+#[test]
+fn m2_linked_triangle_and_bounding_box_intersection_validate() {
+    let result = TRIANGLE_DATA;
+    let caller_text = format!(
+        "define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2) {{\n\
+         %payload = alloca i32, align 4\n\
+         store i32 7, ptr %payload, align 4\n\
+         %r = call {result} @air.intersect.triangle_data(<3 x float> <float 0.0, float 0.0, float -1.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %1, ptr addrspace(1) %2, ptr %payload, i64 4, {SETTINGS})\n\
+         %ty = extractvalue {result} %r, 0\n\
+         store i32 %ty, ptr addrspace(1) %0, align 4\n\
+         %v = load i32, ptr %payload, align 4\n\
+         %p1 = getelementptr i32, ptr addrspace(1) %0, i64 1\n\
+         store i32 %v, ptr addrspace(1) %p1, align 4\n\
+         ret void\n}}\n\n\
+         declare {result} @air.intersect.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1), ptr addrspace(1), ptr, i64, {SETTINGS_TYPES})\n\n\
+         !air.kernel = !{{!0}}\n!0 = !{{ptr @k, !1, !2}}\n!1 = !{{}}\n!2 = !{{!3, !4, !5}}\n\
+         !3 = {}\n!4 = {}\n\
+         !5 = !{{i32 2, !\"air.intersection_function_table\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"intersection_function_table<>\", !\"air.arg_name\", !\"ift\"}}\n",
+        buffer(0, "air.read_write", "out"),
+        structure(1, "primitive"),
+    );
+
+    let tri_text = "\
+        %tri_ret = type { i1, i1 }\n\
+        define %tri_ret @tri_fn(ptr addrspace(5) %p, i32 %prim) {\n\
+          store i32 %prim, ptr addrspace(5) %p, align 4\n\
+          %r0 = insertvalue %tri_ret undef, i1 true, 0\n\
+          %r1 = insertvalue %tri_ret %r0, i1 false, 1\n\
+          ret %tri_ret %r1\n\
+        }\n\n\
+        !air.intersection = !{!0}\n\
+        !0 = !{ptr @tri_fn, !1, !2, !\"air.triangle\"}\n\
+        !1 = !{!3, !4}\n\
+        !2 = !{!5, !6}\n\
+        !3 = !{!\"air.accept_intersection\", !\"air.arg_type_name\", !\"bool\"}\n\
+        !4 = !{!\"air.continue_search\", !\"air.arg_type_name\", !\"bool\"}\n\
+        !5 = !{i32 0, !\"air.payload\", !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4}\n\
+        !6 = !{i32 1, !\"air.primitive_id\"}\n";
+
+    let bbox_text = "\
+        %bbox_ret = type { i1, i1, float }\n\
+        define %bbox_ret @bbox_fn(ptr addrspace(5) %p, float %d) {\n\
+          store i32 42, ptr addrspace(5) %p, align 4\n\
+          %r0 = insertvalue %bbox_ret undef, i1 true, 0\n\
+          %r1 = insertvalue %bbox_ret %r0, i1 true, 1\n\
+          %r2 = insertvalue %bbox_ret %r1, float %d, 2\n\
+          ret %bbox_ret %r2\n\
+        }\n\n\
+        !air.intersection = !{!0}\n\
+        !0 = !{ptr @bbox_fn, !1, !2, !\"air.bounding_box\"}\n\
+        !1 = !{!3, !4, !5}\n\
+        !2 = !{!6, !7}\n\
+        !3 = !{!\"air.accept_intersection\"}\n\
+        !4 = !{!\"air.continue_search\"}\n\
+        !5 = !{!\"air.distance\"}\n\
+        !6 = !{i32 0, !\"air.payload\", !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4}\n\
+        !7 = !{i32 1, !\"air.distance\"}\n";
+
+    let oversized_text = "\
+        %tri_ret = type { i1, i1 }\n\
+        define %tri_ret @too_big_fn(ptr addrspace(5) %p) {\n\
+          %r0 = insertvalue %tri_ret undef, i1 false, 0\n\
+          %r1 = insertvalue %tri_ret %r0, i1 true, 1\n\
+          ret %tri_ret %r1\n\
+        }\n\n\
+        !air.intersection = !{!0}\n\
+        !0 = !{ptr @too_big_fn, !1, !2, !\"air.triangle\"}\n\
+        !1 = !{!3, !4}\n\
+        !2 = !{!5}\n\
+        !3 = !{!\"air.accept_intersection\"}\n\
+        !4 = !{!\"air.continue_search\"}\n\
+        !5 = !{i32 0, !\"air.payload\", !\"air.arg_type_size\", i32 32, !\"air.arg_type_align_size\", i32 4}\n";
+
+    let Some(caller_bc) = assemble("m2-caller", &caller_text) else {
+        return;
+    };
+    let Some(tri_bc) = assemble("m2-tri", tri_text) else {
+        return;
+    };
+    let Some(bbox_bc) = assemble("m2-bbox", bbox_text) else {
+        return;
+    };
+    let Some(oversized_bc) = assemble("m2-big", oversized_text) else {
+        return;
+    };
+
+    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
+        .expect("lavapipe");
+    let mut inputs = LowerInputs::new();
+    inputs.rt_ift = true;
+    let none = FunctionConstantValues::defaults();
+    let linked = [
+        LinkedSource::new("tri_fn", &tri_bc, &none),
+        LinkedSource::new("bbox_fn", &bbox_bc, &none),
+        LinkedSource::new("too_big_fn", &oversized_bc, &none),
+    ];
+    let mut m = meter();
+    let compiled = compile_bitcode_linked(
+        &caller_bc,
+        EntryRef::Name("k"),
+        (&none, &linked),
+        &p,
+        &inputs,
+        &mut m,
+        SPIRV_WORDS,
+    )
+    .expect("M2 linked triangle + bounding_box intersection kernel compiles");
+    let (_, words) = link_and_validate(&compiled, &p).expect("M2 SPIR-V passes spirv-val");
+    let dis = spirv_dis(&words);
+    assert!(
+        dis.contains("OpRayQueryConfirmIntersectionKHR"),
+        "missing OpRayQueryConfirmIntersectionKHR:\n{dis}"
+    );
+    assert!(
+        dis.contains("OpRayQueryGenerateIntersectionKHR"),
+        "missing OpRayQueryGenerateIntersectionKHR:\n{dis}"
+    );
+    assert!(
+        dis.contains("OpRayQueryProceedKHR"),
+        "missing OpRayQueryProceedKHR:\n{dis}"
+    );
+}

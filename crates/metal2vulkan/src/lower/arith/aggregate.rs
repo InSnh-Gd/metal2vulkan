@@ -147,6 +147,10 @@ fn static_handle(cx: &SelectCx<'_>, at: InstId) -> Result<Option<u32>, Error> {
         {
             class
         }
+        Some(Repr::Handle {
+            class: HandleClass::AccelerationStructure | HandleClass::IntersectionTable,
+            ..
+        }) if crate::lower::access::identity(cx.profile) => return Ok(None),
         // A handle of another family is that family's to lower, and a pointer has a
         // representation whenever provenance reached it.
         Some(Repr::Handle { .. }) | None => return Err(not_lowered()),

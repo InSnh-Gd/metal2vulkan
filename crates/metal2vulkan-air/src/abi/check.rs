@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 
 use super::md::{abi_error, Site};
 use super::{
-    Access, AirAbi, CoreImageKernel, CoreImageParam, CoreImageRole, EntryPoint, ParamBinding,
-    ParamRole, PatchInput, Predicate, Stage, StructRef, VisibleFunction,
+    Access, AirAbi, CoreImageKernel, CoreImageParam, CoreImageRole, EntryPoint,
+    IntersectionFunction, IntersectionParamKind, ParamBinding, ParamRole, PatchInput, Predicate,
+    Stage, StructRef, VisibleFunction,
 };
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
@@ -64,6 +65,19 @@ pub(super) fn module(
         }
         core_image_kernel(m, pointees, layouts, k, &site, meter)?;
     }
+    let mut intersection = BTreeSet::new();
+    for i in &abi.intersection_functions {
+        meter.tick(1)?;
+        let site = Site {
+            entry: Some(i.name.clone()),
+            arg: None,
+        };
+        meter.charge(FUNC_ENTRY)?;
+        if !intersection.insert(i.func) {
+            return Err(site.err(AbiError::BadValue, Some("air.intersection")));
+        }
+        intersection_function(m, pointees, layouts, abi, i, &site, meter)?;
+    }
     let mut indices = BTreeSet::new();
     for fc in &abi.function_constants {
         meter.tick(1)?;
@@ -99,6 +113,7 @@ pub(super) fn module(
     meter.release(FUNC_ENTRY.saturating_mul(funcs.len()));
     meter.release(FUNC_ENTRY.saturating_mul(visible.len()));
     meter.release(FUNC_ENTRY.saturating_mul(core_image.len()));
+    meter.release(FUNC_ENTRY.saturating_mul(intersection.len()));
     meter.release(INDEX_ENTRY.saturating_mul(indices.len()));
     Ok(())
 }
@@ -191,6 +206,100 @@ fn entry(
         }
     }
     meter.release(params.len());
+    Ok(())
+}
+
+fn intersection_function(
+    m: &Module,
+    pointees: &PointeeTable,
+    layouts: Option<&TypeLayouts>,
+    abi: &AirAbi,
+    i: &IntersectionFunction,
+    site: &Site,
+    meter: &mut Meter,
+) -> Result<(), Error> {
+    let mismatch = |arg: Option<u32>| {
+        abi_error(
+            AbiError::SignatureMismatch,
+            Location::metadata(site.entry.clone(), arg, Some("air.intersection")),
+        )
+    };
+    let f = m.func(i.func).ok_or_else(|| mismatch(None))?;
+    if f.body.is_none() {
+        return Err(mismatch(None));
+    }
+    let Some(Type::Function { ret, params, .. }) = m.types().get(f.ty) else {
+        return Err(mismatch(None));
+    };
+    if i.params.len() != params.len() {
+        return Err(mismatch(None));
+    }
+    meter.charge(params.len())?;
+    let mut seen = vec![false; params.len()];
+    for p in &i.params {
+        meter.tick(1)?;
+        let slot = seen
+            .get_mut(p.param as usize)
+            .ok_or_else(|| mismatch(Some(p.param)))?;
+        if *slot {
+            return Err(mismatch(Some(p.param)));
+        }
+        *slot = true;
+        let ty = params
+            .get(p.param as usize)
+            .copied()
+            .ok_or_else(|| mismatch(Some(p.param)))?;
+        let arg_site = Site {
+            entry: site.entry.clone(),
+            arg: Some(p.param),
+        };
+        let space = match m.types().get(ty) {
+            Some(Type::Ptr { space }) => Some(*space),
+            _ => None,
+        };
+        match &p.kind {
+            IntersectionParamKind::Payload { layout, .. } => {
+                if space != Some(AddrSpace::RayData) {
+                    return Err(arg_site.err(AbiError::RoleTypeMismatch, Some("air.payload")));
+                }
+                if let (Some(layouts), Some(pointee), Some(r)) =
+                    (layouts, pointees.param(i.func, p.param as usize), layout)
+                {
+                    if let Some(layout) = layouts.get(pointee) {
+                        let mut done = BTreeSet::new();
+                        fits(abi, *r, layout.alloc_size, &arg_site, &mut done, meter)?;
+                        meter.release(DONE_ENTRY.saturating_mul(done.len()));
+                    }
+                }
+            }
+            IntersectionParamKind::Resource(binding) => {
+                role_type(m, binding, ty, &arg_site)?;
+                predicate(m, binding.predicate.as_ref(), &arg_site)?;
+                if let (Some(layouts), Some(pointee)) =
+                    (layouts, pointees.param(i.func, p.param as usize))
+                {
+                    pointee_check(abi, layouts, binding, pointee, &arg_site, meter)?;
+                }
+            }
+            IntersectionParamKind::Attribute { .. } => {
+                if space.is_some() {
+                    return Err(arg_site.err(AbiError::RoleTypeMismatch, None));
+                }
+            }
+            IntersectionParamKind::Padding => {}
+        }
+    }
+    meter.release(params.len());
+    let ret_ok = match (i.outputs.len(), m.types().get(*ret)) {
+        (0, Some(Type::Void)) => true,
+        (1, Some(Type::Struct { fields, .. })) => fields.len() == 1,
+        (1, Some(t)) => *t != Type::Void,
+        (n, Some(Type::Struct { fields, .. })) => fields.len() == n,
+        _ => false,
+    };
+    if !ret_ok {
+        return Err(mismatch(None));
+    }
     Ok(())
 }
 
@@ -634,14 +743,20 @@ pub(super) fn container(
 ) -> Result<(), Error> {
     let site = Site::module();
     let mismatch = || site.err(AbiError::ContainerMismatch, None);
+    if matches!(f.stage, FunctionStage::Intersection) {
+        meter.tick(1)?;
+        if !abi.entries.is_empty() || abi.intersection_functions.len() != 1 {
+            return Err(mismatch());
+        }
+        return check_container_constants(abi, m, f, &mismatch, meter);
+    }
     let stage = match f.stage {
         FunctionStage::Kernel => |s: &Stage| matches!(s, Stage::Kernel { .. }),
         FunctionStage::Vertex => |s: &Stage| matches!(s, Stage::Vertex { .. }),
         FunctionStage::Fragment => |s: &Stage| matches!(s, Stage::Fragment { .. }),
         FunctionStage::Mesh => |s: &Stage| matches!(s, Stage::Mesh { .. }),
         FunctionStage::Object => |s: &Stage| matches!(s, Stage::Object { .. }),
-        // Intersection (`TYPE` 6) and every other stage are unmodeled, not malformed.
-        FunctionStage::Intersection => return Err(unsupported_stage(6)),
+        FunctionStage::Intersection => unreachable!(),
         FunctionStage::Other(tag) => return Err(unsupported_stage(tag)),
         // A visible function, a function a dynamic library exports, or a Core Image kernel
         // library's extern function, is no entry point: its module declares none to match. A
@@ -658,6 +773,16 @@ pub(super) fn container(
         [only] if stage(&only.stage) => {}
         _ => return Err(mismatch()),
     }
+    check_container_constants(abi, m, f, &mismatch, meter)
+}
+
+fn check_container_constants(
+    abi: &mut AirAbi,
+    m: &Module,
+    f: &LibraryFunction<'_>,
+    mismatch: &impl Fn() -> Error,
+    meter: &mut Meter,
+) -> Result<(), Error> {
     // The declarations sorted by index (decode refused duplicate indices), so each `CNST`
     // entry is one binary search: (index, position, value type, `MTLDataType` so far).
     let mut by_index: Vec<(u32, usize, TypeId, Option<DataType>)> = Vec::new();

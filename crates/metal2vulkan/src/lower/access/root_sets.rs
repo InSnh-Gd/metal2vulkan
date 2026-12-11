@@ -66,9 +66,15 @@ fn handle_key(
     (cands, class, handles::handle_size(e, mp, v), range)
 }
 
-/// Whether this module lowers handles of `class` (`handle::lowered_class`).
+/// Whether this module may lower handles of `class` (`handle::lowered_class`).
 fn lowered_handle(class: HandleClass) -> bool {
-    matches!(class, HandleClass::Texture | HandleClass::Sampler)
+    matches!(
+        class,
+        HandleClass::Texture
+            | HandleClass::Sampler
+            | HandleClass::AccelerationStructure
+            | HandleClass::IntersectionTable
+    )
 }
 
 /// What one root set holds.

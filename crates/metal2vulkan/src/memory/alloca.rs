@@ -765,18 +765,66 @@ fn walk<R>(
     None
 }
 
+/// Whether `stored` (the leaf type held in a typed object) and `access` (the AIR access type)
+/// are bit-exact 32-bit float/integer pairs (scalar or 2..=4-lane vector) whose lowered SPIR-V
+/// representations have identical bit width and lane count on every Vulkan profile (`f32` <->
+/// `u32`, `vecN<f32>` <-> `vecN<u32>`), so a typed load or store can `OpBitcast` cleanly.
+pub fn same_width_bitcast(
+    types: &crate::air::ir::TypeTable,
+    stored: AirTypeId,
+    access: AirTypeId,
+) -> bool {
+    fn scalar_pair(a: &Type, b: &Type) -> bool {
+        matches!(
+            (a, b),
+            (Type::Float, Type::Int(32)) | (Type::Int(32), Type::Float)
+        )
+    }
+    match (types.get(stored), types.get(access)) {
+        (Some(a), Some(b)) if scalar_pair(a, b) => true,
+        (Some(Type::Vector { elem: ea, len: la }), Some(Type::Vector { elem: eb, len: lb }))
+            if la == lb && (2..=4).contains(la) =>
+        {
+            matches!(
+                (types.get(*ea), types.get(*eb)),
+                (Some(a), Some(b)) if scalar_pair(a, b)
+            )
+        }
+        _ => false,
+    }
+}
+
+/// The access chain of an access of type `a` at `shape` into an object of `count` elements of
+/// type `obj` (the memory plan's typed-access rule), together with the storage leaf AIR type
+/// reached (either `a` itself or a [`same_width_bitcast`] partner), or `None` when the shape does
+/// not name a compatible subobject.
+pub fn path_leaf(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    obj: AirTypeId,
+    count: u64,
+    shape: Shape,
+    a: AirTypeId,
+) -> Option<(TypedPath, AirTypeId)> {
+    let types = e.module.types();
+    path_to(e, layouts, obj, count, shape, &|ty, off| {
+        (off == 0 && (ty == a || same_width_bitcast(types, ty, a))).then_some(ty)
+    })
+}
+
 /// The access chain of an access of type `a` at `shape` into an object of `count` elements of
 /// type `obj` (the memory plan's typed-access rule), or `None` when the shape does not name a
-/// subobject of type `a` (the caller refuses).
+/// subobject of type `a` (or a [`same_width_bitcast`] partner; the caller refuses).
 ///
-/// A strided shape's strides are matched to array levels outermost first, along the path its
-/// constant part `base` takes: the object itself (an array of `count` elements of `obj`), then
-/// each array level inside it whose element size is the next stride. Every stride must match a
-/// level; the constant indices between levels, and below the last, locate `base` inside each
-/// element (the displacement a dynamic index of 0 leaves). An array level whose element is larger
-/// than the next stride, the object itself among them where it holds more than one element, is
-/// dynamic as well, its index recovered from the offset: a flattened index (a `float *` into a
-/// `float[8][8]`) may carry the offset across its elements, as Metal's byte address does.
+/// A strided shape's strides are matched to array (or 2..=4-lane vector) levels outermost first,
+/// along the path its constant part `base` takes: the object itself (an array of `count` elements
+/// of `obj`), then each array or vector level inside it whose element size is the next stride.
+/// Every stride must match a level; the constant indices between levels, and below the last,
+/// locate `base` inside each element (the displacement a dynamic index of 0 leaves). An array
+/// level whose element is larger than the next stride, the object itself among them where it holds
+/// more than one element, is dynamic as well, its index recovered from the offset: a flattened
+/// index (a `float *` into a `float[8][8]`) may carry the offset across its elements, as Metal's
+/// byte address does.
 pub fn path(
     e: &Entry,
     layouts: &TypeLayouts,
@@ -785,10 +833,7 @@ pub fn path(
     shape: Shape,
     a: AirTypeId,
 ) -> Option<TypedPath> {
-    path_to(e, layouts, obj, count, shape, &|ty, off| {
-        (ty == a && off == 0).then_some(())
-    })
-    .map(|(p, ())| p)
+    path_leaf(e, layouts, obj, count, shape, a).map(|(p, _)| p)
 }
 
 /// Which held elements of a simdgroup matrix's fragment an access reaches: both, as a `<2 x T>` at
@@ -882,24 +927,49 @@ fn path_to<R>(
             let r = walk(e, layouts, ty, off, stop, &mut steps)?;
             return Some((TypedPath { steps, tail }, r));
         };
-        if let Some(Type::Array { elem, len }) = e.module.types().get(ty) {
-            let es = layouts.alloc_size(*elem).filter(|&s| s > 0)?;
-            if es == stride || (*len > 1 && es > stride) {
-                // The stride's own level, or a multi-element array enclosing a deeper dynamic
-                // level. A single-element array (`len == 1`) enclosing a deeper stride holds only
-                // element 0, so it resolves to `Step::Const(0)` below; any out-of-range offset
-                // is still caught by the deeper dynamic level's bounds check.
-                if es == stride {
-                    pending.next();
+        match e.module.types().get(ty) {
+            Some(Type::Array { elem, len }) => {
+                let es = layouts.alloc_size(*elem).filter(|&s| s > 0)?;
+                if es == stride || (*len > 1 && es > stride) {
+                    // The stride's own level, or a multi-element array enclosing a deeper dynamic
+                    // level. A single-element array (`len == 1`) enclosing a deeper stride holds only
+                    // element 0, so it resolves to `Step::Const(0)` below; any out-of-range offset
+                    // is still caught by the deeper dynamic level's bounds check.
+                    if es == stride {
+                        pending.next();
+                    }
+                    steps.push(Step::Dyn(DynLevel {
+                        start: u32::try_from(start).ok()?,
+                        stride: u32::try_from(es).ok()?,
+                        len: u32::try_from(*len).ok()?,
+                    }));
+                    (ty, off, start) = (*elem, off % es, 0);
+                    continue;
                 }
-                steps.push(Step::Dyn(DynLevel {
-                    start: u32::try_from(start).ok()?,
-                    stride: u32::try_from(es).ok()?,
-                    len: u32::try_from(*len).ok()?,
-                }));
-                (ty, off, start) = (*elem, off % es, 0);
-                continue;
             }
+            Some(Type::Vector { elem, len })
+                if (2..=4).contains(len) && !fragment::is_matrix(e.module.types(), ty) =>
+            {
+                // A 2..=4-lane vector is a SPIR-V `OpTypeVector` whose lanes are byte-packed at
+                // `es` bytes; `OpAccessChain` indexes its lanes dynamically, bounded by `len`.
+                let es = layouts.alloc_size(*elem).filter(|&s| s > 0)?;
+                let whole_bytes = layouts.store_size(*elem) == Some(es)
+                    && !matches!(
+                        e.module.types().get(*elem),
+                        Some(Type::Int(w)) if u64::from(*w) != es.saturating_mul(8)
+                    );
+                if whole_bytes && es == stride {
+                    pending.next();
+                    steps.push(Step::Dyn(DynLevel {
+                        start: u32::try_from(start).ok()?,
+                        stride: u32::try_from(es).ok()?,
+                        len: *len,
+                    }));
+                    (ty, off, start) = (*elem, off % es, 0);
+                    continue;
+                }
+            }
+            _ => {}
         }
         let (t, o, i, at) = step(e, layouts, ty, off)?;
         steps.push(Step::Const(i));

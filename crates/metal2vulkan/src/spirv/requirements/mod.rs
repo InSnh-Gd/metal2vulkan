@@ -66,7 +66,7 @@ use crate::spirv::ir::{
     Block, Consts, EntryPoint, Function, GlobalVar, MemAccess, Types, ValueDef,
 };
 use crate::spirv::ir::{
-    DerivOp, Dim, ExecMode, ExecModel, GlobalKind, GlslOp, GroupInst, GroupOperation,
+    ConvOp, DerivOp, Dim, ExecMode, ExecModel, GlobalKind, GlslOp, GroupInst, GroupOperation,
     ImageOperands, ImageType, ImageUsage, Inst, IoDir, LayoutRule, RayQueryInst, Scope, ScopeId,
     Semantics, SemanticsId, Shape, StorageClass, Terminator, TexelMemory, Type, ValueOrigin,
 };
@@ -1151,6 +1151,14 @@ impl Deriver<'_> {
             })
             | Inst::RayQuery(RayQueryInst::GetAtLevel { .. }) => {
                 self.ray_query_mlas();
+            }
+            Inst::Convert {
+                op: ConvOp::ConvertUToAccelerationStructure,
+                ..
+            } => {
+                self.ray_query();
+                self.feat(VkFeature::AccelerationStructure);
+                self.feat(VkFeature::BufferDeviceAddress);
             }
             Inst::DemoteToHelperInvocation | Inst::IsHelperInvocation => {
                 self.cap(Cap::DemoteToHelperInvocation);

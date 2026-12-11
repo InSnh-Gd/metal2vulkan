@@ -850,6 +850,9 @@ fn convert(p: &Prog<'_>, op: ConvOp, a: Value, va: &Val, res: TypeId) -> IResult
             off: va.s()?,
             ms: None,
         })),
+        ConvOp::ConvertUToAccelerationStructure => {
+            Err(crate::spirv::interp::Unmodelled::Opcode(op.to_spirv()).err())
+        }
         ConvOp::Bitcast => bitcast(p, a, va, res),
         _ => {
             let (from, to) = (t.num_of(a)?, t.num(res)?);

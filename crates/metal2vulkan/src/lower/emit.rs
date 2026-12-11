@@ -228,6 +228,9 @@ pub struct EmitCx<'a> {
     pub(crate) quad: Rc<RefCell<crate::lower::simd::QuadSeen>>,
     /// Per-function / per-block state for coalesced `16×16×16` WMMA (`simd::wmma_coalesce`).
     pub(crate) wmma: crate::lower::simd::wmma_coalesce::WmmaEmitState,
+    /// Per-function ray-query state opened by `RqOp::Init`, keyed by the init instruction.
+    pub(crate) ray_queries:
+        BTreeMap<crate::air::ir::InstId, crate::lower::raytracing::emit::RayQueryState>,
 }
 
 /// A value that is the same wherever an invocation computes it, so a block computes it once, and
@@ -303,6 +306,7 @@ impl<'a> EmitCx<'a> {
             merged_fragment_table: None,
             quad: Default::default(),
             wmma: Default::default(),
+            ray_queries: BTreeMap::new(),
         }
     }
 
@@ -1090,6 +1094,7 @@ impl<'a> Emitter<'a> {
                 merged_fragment_table: None,
                 quad: Default::default(),
                 wmma: Default::default(),
+                ray_queries: BTreeMap::new(),
             },
             vars: None,
             phis,

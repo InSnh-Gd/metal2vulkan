@@ -131,6 +131,7 @@ mod global_builtin;
 mod global_tensor;
 mod inline;
 mod interface;
+mod intersect_link;
 mod legacy_matrix;
 mod link;
 #[cfg(test)]
@@ -517,6 +518,18 @@ fn unread_signature(abi: &AirAbi) -> bool {
         && !abi.function_constants.is_empty()
 }
 
+fn has_intersect_decl(parts: &ModuleParts) -> bool {
+    parts.funcs.values().any(|f| {
+        f.body.is_none()
+            && parts
+                .symbols
+                .get(f.name)
+                .and_then(|n| std::str::from_utf8(n).ok())
+                .and_then(AirIntrinsic::parse)
+                .is_some_and(|op| matches!(op, AirIntrinsic::Intersect(_)))
+    })
+}
+
 /// [`specialize_linked`], resolving the module's dynamic-library imports against the stage's
 /// `dynamic` libraries too.
 pub fn specialize_dynamic(
@@ -542,16 +555,22 @@ pub fn specialize_dynamic(
     // takes holds, imports what a table can hold. Each dynamic-library import a library exports is
     // resolved to the library's definition.
     let tables = table_params(ep);
-    let intersection_candidates = linked
-        .iter()
-        .any(|l| l.code.is_err() && l.functions.iter().any(|f| f.handle.is_some()));
+    let import_tables = abi.reaches_function_tables(ep) || has_intersect_decl(module.parts());
+    let intersection_candidates = linked.iter().any(|l| {
+        l.functions.iter().any(|f| f.handle.is_some())
+            && (l.code.is_err()
+                || l.code
+                    .as_ref()
+                    .is_ok_and(|c| !c.abi.intersection_functions.is_empty()))
+    });
     let (mut parts, mut stubs, linked_samplers, candidates) = link::link(
         module.into_parts(),
         abi,
         (linked, dynamic),
-        abi.reaches_function_tables(ep),
+        import_tables,
         m,
     )?;
+    intersect_link::rewrite_ray_data(&mut parts, m)?;
     fc::bind(
         &parts.types,
         &mut parts.consts,
@@ -662,6 +681,9 @@ pub fn specialize_dynamic(
     let call_stack = recursion
         .as_ref()
         .and_then(recursion::Recursion::call_stack);
+    // Linked `[[intersection]]` functions expanded into structured `RqOp` loops before global
+    // tensor / SCCP / forwarding passes run.
+    let body = intersect_link::expand(body, &mut parts, (ep, linked, &candidates), m)?;
     // Metal 4 global strided tensors (`air.tensor`) lowered to plain AIR over the 272-byte GPU
     // descriptor before SCCP and thread-memory forwarding eliminate the coordinate alloca.
     let body = global_tensor::expand(body, &mut parts, ep, m)?;

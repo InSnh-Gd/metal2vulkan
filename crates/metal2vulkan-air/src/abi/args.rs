@@ -10,9 +10,10 @@ use super::structs::Structs;
 use super::{
     AbiInt, AccelerationStructureKind, Access, ArgTypeInfo, BufferArg, Builtin, ControlPointField,
     DepthQualifier, GlobalBinding, ImageblockArg, ImageblockKind, IndirectArg, Interpolation,
-    MeshField, MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg, OutputBinding, OutputRole,
-    ParamBinding, ParamRole, PatchInput, Predicate, Sampling, Slot, Stage, StructRef, TextureArg,
-    UserKey, Varying,
+    IntersectionInputAttr, IntersectionOutput, IntersectionOutputRole, IntersectionParam,
+    IntersectionParamKind, MeshField, MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg,
+    OutputBinding, OutputRole, ParamBinding, ParamRole, PatchInput, Predicate, Sampling, Slot,
+    Stage, StructRef, TextureArg, UserKey, Varying,
 };
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
@@ -390,6 +391,121 @@ impl<'m> Cx<'m, '_> {
             ty: node.attrs.ty(),
             name: node.attrs.name.clone(),
         })
+    }
+
+    /// Decode one output node of an `!air.intersection` function.
+    pub(super) fn intersection_output(
+        &mut self,
+        id: MdId,
+        entry: &DiagName,
+    ) -> Result<IntersectionOutput, Error> {
+        let node = self.node(id, Context::Output, entry)?;
+        let site = &node.site;
+        node.attrs.allow(self.meter, site, &[])?;
+        if node.attrs.unused {
+            return Err(site.err(AbiError::UnknownKey, Some(Key::ArgUnused.name())));
+        }
+        let role = match node.role {
+            Key::AcceptIntersection => IntersectionOutputRole::AcceptIntersection,
+            Key::ContinueSearch => IntersectionOutputRole::ContinueSearch,
+            Key::Distance => IntersectionOutputRole::Distance,
+            other => return Err(site.err(AbiError::UnknownKey, Some(other.name()))),
+        };
+        Ok(IntersectionOutput {
+            role,
+            type_name: node.attrs.type_name,
+            name: node.attrs.name,
+        })
+    }
+
+    /// Decode one input node of an `!air.intersection` function.
+    pub(super) fn intersection_input(
+        &mut self,
+        id: MdId,
+        entry: &DiagName,
+        types: &[TypeId],
+        func: FuncId,
+    ) -> Result<IntersectionParam, Error> {
+        let node = self.node(id, Context::Input, entry)?;
+        let param = node.index.unwrap_or_default();
+        let site = &node.site;
+        let pointer = types
+            .get(param as usize)
+            .and_then(|&ty| match self.m.types().get(ty) {
+                Some(Type::Ptr { space }) => Some(*space),
+                _ => None,
+            });
+        let holder = self.pointees.param(func, param as usize);
+        let layouts = node.layouts(|id, site| Structs::get(self, id, site, holder))?;
+        let attr = match node.role {
+            Key::PrimitiveId => Some(IntersectionInputAttr::PrimitiveId),
+            Key::GeometryId => Some(IntersectionInputAttr::GeometryId),
+            Key::InstanceId => Some(IntersectionInputAttr::InstanceId),
+            Key::UserInstanceId => Some(IntersectionInputAttr::UserInstanceId),
+            Key::Distance => Some(IntersectionInputAttr::Distance),
+            Key::Origin => Some(IntersectionInputAttr::Origin),
+            Key::Direction => Some(IntersectionInputAttr::Direction),
+            Key::MinDistance => Some(IntersectionInputAttr::MinDistance),
+            Key::MaxDistance => Some(IntersectionInputAttr::MaxDistance),
+            Key::BarycentricCoord => Some(IntersectionInputAttr::BarycentricCoord),
+            Key::FrontFacing => Some(IntersectionInputAttr::FrontFacing),
+            Key::CurveParameter => Some(IntersectionInputAttr::CurveParameter),
+            Key::Time => Some(IntersectionInputAttr::Time),
+            Key::WorldSpaceOrigin => Some(IntersectionInputAttr::WorldSpaceOrigin),
+            Key::WorldSpaceDirection => Some(IntersectionInputAttr::WorldSpaceDirection),
+            Key::ObjectToWorldTransform => Some(IntersectionInputAttr::ObjectToWorldTransform),
+            Key::WorldToObjectTransform => Some(IntersectionInputAttr::WorldToObjectTransform),
+            _ => None,
+        };
+        let kind = if let Some(attr) = attr {
+            node.attrs.allow(self.meter, site, &[])?;
+            IntersectionParamKind::Attribute {
+                attr,
+                unused: node.attrs.unused,
+            }
+        } else if node.role == Key::Payload {
+            node.attrs.allow(
+                self.meter,
+                site,
+                &[&[Key::StructTypeInfo, Key::ArgTypeSize, Key::ArgTypeAlignSize]],
+            )?;
+            let size = node
+                .attrs
+                .size
+                .ok_or_else(|| site.err(AbiError::MissingKey, Some(Key::ArgTypeSize.name())))?;
+            IntersectionParamKind::Payload {
+                size,
+                layout: layouts.layout,
+                unused: node.attrs.unused,
+            }
+        } else if node.role == Key::VisiblePadding {
+            node.attrs.allow(self.meter, site, &[])?;
+            IntersectionParamKind::Padding
+        } else {
+            let role = self.role(
+                &node,
+                layouts,
+                Context::Input,
+                pointer,
+                MemberSpace::Unstated,
+            )?;
+            let kernel_stage = Stage::Kernel {
+                max_total_threads: None,
+                work_group_size: None,
+            };
+            if !input_in_stage(&role, &kernel_stage) {
+                return Err(site.err(AbiError::UnknownKey, Some(node.role.name())));
+            }
+            IntersectionParamKind::Resource(ParamBinding {
+                param,
+                role,
+                unused: node.attrs.unused,
+                predicate: node.predicate,
+                ty: node.attrs.ty(),
+                name: node.attrs.name,
+            })
+        };
+        Ok(IntersectionParam { param, kind })
     }
 
     /// Decode one output node of an entry of `stage`, the returned value's field `field`.

@@ -189,6 +189,7 @@ fn observes(callee: &Callee) -> Partition {
         | AirIntrinsic::Tensor(_)
         | AirIntrinsic::AccelerationStructure(_)
         | AirIntrinsic::Intersect(_)
+        | AirIntrinsic::RayQuery(_)
         | AirIntrinsic::Mesh(_) => Partition::Observed,
         // A reduction of a thread's own boolean vector.
         AirIntrinsic::BoolReduce(_)

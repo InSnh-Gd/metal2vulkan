@@ -135,6 +135,16 @@ impl FunctionBuilder<'_> {
                     return Err(result);
                 }
             }
+            ConvOp::ConvertUToAccelerationStructure => {
+                let x = self.want(o, 0, a, |n| n.is_uint() && (n.is_scalar() || n.n == 2))?;
+                let expected = if x.is_scalar() { 64 } else { 32 };
+                if x.width != expected {
+                    return Err(err(o, OperandRule::Width(0)));
+                }
+                if !matches!(self.mb().types().get(to)?, Type::AccelerationStructure) {
+                    return Err(result);
+                }
+            }
             ConvOp::Bitcast => {
                 let from = self
                     .cast_of(self.value_ty(a)?)?

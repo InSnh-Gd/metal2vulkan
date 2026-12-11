@@ -641,6 +641,7 @@ fn handle_call(op: &AirIntrinsic) -> bool {
             | AirIntrinsic::FunctionTable(_)
             | AirIntrinsic::AccelerationStructure(_)
             | AirIntrinsic::Intersect(_)
+            | AirIntrinsic::RayQuery(_)
             | AirIntrinsic::IndirectCommand(_)
     )
 }

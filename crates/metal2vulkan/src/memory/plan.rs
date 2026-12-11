@@ -262,7 +262,11 @@ impl Named {
     }
 }
 
-/// A typed allocation: a `Function` variable of `count` elements of `ty`.
+/// A typed allocation: a `Private` variable of `count` elements of `ty`.
+///
+/// Multiple disjoint-lifetime dynamically indexed typed allocas of identical `(ty, count,
+/// fragments)` may share one backing `Private` variable: `slot` is the canonical index in
+/// [`MemoryPlan::typed_allocas`] that owns the variable (`slot <= own_index`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AllocaPlan {
     pub inst: InstId,
@@ -271,6 +275,9 @@ pub struct AllocaPlan {
     /// Its simdgroup matrices hold only fragments, and it holds each as its lane's two elements
     /// (`alloca::TypedNode::Fragment`).
     pub fragments: bool,
+    /// Canonical index in [`MemoryPlan::typed_allocas`] whose `Private` variable backs this
+    /// allocation (`slot == own_index` when unshared).
+    pub slot: u32,
 }
 
 /// A typed threadgroup object: a static threadgroup global held as a `Workgroup` variable of its
@@ -889,10 +896,12 @@ impl Planner<'_> {
         m: &mut Meter,
     ) -> Result<u64, Error> {
         let mut bytes = if arena.device { 0 } else { arena.static_size };
-        for a in typed
-            .iter()
-            .filter(|a| self.uses(Root::Alloca(a.inst)).indexed)
-        {
+        for (idx, a) in typed.iter().enumerate() {
+            // Shared disjoint-lifetime allocas reuse their canonical slot's backing variable, so
+            // count each canonical slot once.
+            if a.slot as usize != idx || !self.uses(Root::Alloca(a.inst)).indexed {
+                continue;
+            }
             let size = if a.fragments {
                 super::fragment::bytes(self.e.module.types(), &self.layouts, a.ty, m)?
             } else {
@@ -2297,12 +2306,15 @@ impl Planner<'_> {
                 _ => false,
             };
             if typed_here {
+                let slot = u32::try_from(typed.len())
+                    .map_err(|_| invariant("more typed allocas than u32"))?;
                 grow(&mut typed, 1, m)?;
                 typed.push(AllocaPlan {
                     inst: id,
                     ty: *ty,
                     count,
                     fragments,
+                    slot,
                 });
                 continue;
             }
@@ -2326,7 +2338,251 @@ impl Planner<'_> {
                     }
                 })?;
         }
+        if !device && self.e.call_stack.is_none() {
+            self.share_typed_slots(body, &mut typed, m)?;
+        }
         Ok((arena, typed, values))
+    }
+
+    /// Reuse one backing `Private` variable across dynamically indexed typed allocas of identical
+    /// `(ty, count, fragments)` whose conservative CFG live ranges do not overlap.
+    ///
+    /// A typed alloca never escapes, merges with another root, or has its address stored in a cell
+    /// or cross-compared (`Planner::eligible`), so every memory access reaching it goes through a
+    /// pointer whose root is that alloca alone. Its conservative live block set `Live(a)` is
+    /// `ReachFwd(T(a)) ∩ ReachBwd(T(a))` over reachable CFG blocks, where `T(a)` is the set of
+    /// blocks containing any non-pure memory touch (load, store, atomic, or call) referencing `a`:
+    /// every block lying on any path between any two dynamic touches of `a` (including loop bodies
+    /// and back-edges) belongs to `Live(a)`. Two allocas with `Live(a) ∩ Live(b) == ∅` can never
+    /// be simultaneously live on any execution path and may safely share one `Private` variable.
+    fn share_typed_slots(
+        &self,
+        body: &crate::air::ir::Body,
+        typed: &mut [AllocaPlan],
+        m: &mut Meter,
+    ) -> Result<(), Error> {
+        /// Small allocas (`<= 32 B`, e.g. `<3 x float>`) stay separate so downstream NIR/ACO
+        /// promotes each directly into independent SSA registers without artificial phi merges.
+        const SHARE_TYPED_MIN_BYTES: u64 = 48;
+
+        // Group dynamically indexed, sufficiently large typed allocas by exact `(ty, count,
+        // fragments)`.
+        let mut groups: BTreeMap<(TypeId, u64, bool), Vec<usize>> = BTreeMap::new();
+        for (idx, a) in typed.iter().enumerate() {
+            if a.fragments || !self.uses(Root::Alloca(a.inst)).indexed {
+                continue;
+            }
+            let Some(size) = self
+                .layouts
+                .alloc_size(a.ty)
+                .and_then(|s| s.checked_mul(a.count))
+            else {
+                continue;
+            };
+            if size < SHARE_TYPED_MIN_BYTES {
+                continue;
+            }
+            groups
+                .entry((a.ty, a.count, a.fragments))
+                .or_default()
+                .push(idx);
+        }
+        groups.retain(|_, v| v.len() >= 2);
+        if groups.is_empty() || body.blocks.is_empty() {
+            return Ok(());
+        }
+
+        // Map each candidate alloca InstId -> dense candidate index `0..cand_count`.
+        let mut cand_of: BTreeMap<InstId, usize> = BTreeMap::new();
+        for indices in groups.values() {
+            for &idx in indices {
+                if let Some(a) = typed.get(idx) {
+                    let next = cand_of.len();
+                    cand_of.insert(a.inst, next);
+                }
+            }
+        }
+        let cand_count = cand_of.len();
+        if cand_count < 2 {
+            return Ok(());
+        }
+
+        let cfg = crate::graph::Cfg::build(body, m)?;
+        let nblocks = cfg.node_count();
+        let words = nblocks.div_ceil(64);
+        let working_bytes = words
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_mul(cand_count.saturating_add(2));
+        if let Err(err) = m.charge(working_bytes) {
+            m.release(cfg.ledger_bytes());
+            return Err(err.into());
+        }
+        let bit_set = |bits: &mut [u64], b: usize| -> bool {
+            let Some(slot) = bits.get_mut(b / 64) else {
+                return false;
+            };
+            let mask = 1u64 << (b % 64);
+            let was = (*slot & mask) != 0;
+            *slot |= mask;
+            !was
+        };
+
+        let result = (|| -> Result<(), Error> {
+            // Collect reachable memory-touch blocks for each candidate in one pass over the body.
+            let mut touches: Vec<Vec<u32>> = vec![Vec::new(); cand_count];
+            let mut has_unreachable_touch = vec![false; cand_count];
+            let mut mark_val = |b_raw: u32, reachable: bool, v: Value| {
+                let Some(vid) = self.prov.values.id(v) else {
+                    return;
+                };
+                let Ok(at) = self.prov.facts.binary_search_by_key(&vid, |(id, _)| *id) else {
+                    return;
+                };
+                let Some((_, fact)) = self.prov.facts.get(at) else {
+                    return;
+                };
+                for r in self.prov.sets.get(fact.roots) {
+                    if let Root::Alloca(a) = *r {
+                        if let Some(&c) = cand_of.get(&a) {
+                            if !reachable {
+                                if let Some(u) = has_unreachable_touch.get_mut(c) {
+                                    *u = true;
+                                }
+                            } else if let Some(list) = touches.get_mut(c) {
+                                if list.last().copied() != Some(b_raw) {
+                                    list.push(b_raw);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            for (b, block) in body.blocks.iter() {
+                let b_raw = b.raw();
+                let reachable = cfg.is_reachable(b);
+                for id in block.inst_ids() {
+                    m.tick(1)?;
+                    let Some(inst) = body.insts.get(id) else {
+                        continue;
+                    };
+                    // Pure address/value-forwarding instructions do not read or write backing storage.
+                    let pure_ptr = matches!(
+                        inst.kind,
+                        InstKind::Alloca { .. }
+                            | InstKind::Gep { .. }
+                            | InstKind::Cast {
+                                op: crate::air::ir::CastOp::Bitcast
+                                    | crate::air::ir::CastOp::AddrSpaceCast,
+                                ..
+                            }
+                            | InstKind::Phi { .. }
+                            | InstKind::Select { .. }
+                            | InstKind::Freeze(_)
+                            | InstKind::ICmp { .. }
+                    );
+                    if pure_ptr {
+                        continue;
+                    }
+                    inst.kind.for_each_value(|v| mark_val(b_raw, reachable, v));
+                }
+            }
+
+            // Compute `Live(c) = ReachFwd(T(c)) & ReachBwd(T(c))` per candidate, then greedily color
+            // each identical-type group.
+            let mut fwd = vec![0u64; words];
+            let mut bwd = vec![0u64; words];
+            let mut work: Vec<u32> = Vec::new();
+            let mut live_sets: Vec<Option<Vec<u64>>> = vec![None; cand_count];
+            for c in 0..cand_count {
+                let Some(tblocks) = touches.get(c) else {
+                    continue;
+                };
+                if tblocks.is_empty() || has_unreachable_touch.get(c).copied().unwrap_or(true) {
+                    continue;
+                }
+                fwd.fill(0);
+                bwd.fill(0);
+                work.clear();
+                for &b in tblocks {
+                    if bit_set(&mut fwd, b as usize) {
+                        work.push(b);
+                    }
+                }
+                while let Some(u) = work.pop() {
+                    m.tick(1)?;
+                    let bn = crate::air::ir::BlockId::new(u);
+                    for s in cfg.successors(bn) {
+                        let sr = s.raw();
+                        if cfg.is_reachable(s) && bit_set(&mut fwd, sr as usize) {
+                            work.push(sr);
+                        }
+                    }
+                }
+                work.clear();
+                for &b in tblocks {
+                    if bit_set(&mut bwd, b as usize) {
+                        work.push(b);
+                    }
+                }
+                while let Some(u) = work.pop() {
+                    m.tick(1)?;
+                    let bn = crate::air::ir::BlockId::new(u);
+                    for p in cfg.predecessors(bn) {
+                        let pr = p.raw();
+                        if cfg.is_reachable(p) && bit_set(&mut bwd, pr as usize) {
+                            work.push(pr);
+                        }
+                    }
+                }
+                let live: Vec<u64> = fwd.iter().zip(&bwd).map(|(&f, &b)| f & b).collect();
+                if let Some(slot) = live_sets.get_mut(c) {
+                    *slot = Some(live);
+                }
+            }
+
+            for indices in groups.values() {
+                // Canonical slots in this group: `(typed_index, accumulated_live_bitset)`.
+                let mut slots: Vec<(usize, Vec<u64>)> = Vec::new();
+                for &typed_idx in indices {
+                    let Some(inst) = typed.get(typed_idx).map(|a| a.inst) else {
+                        continue;
+                    };
+                    let Some(&c) = cand_of.get(&inst) else {
+                        continue;
+                    };
+                    let Some(live) = live_sets.get_mut(c).and_then(Option::take) else {
+                        continue;
+                    };
+                    let mut assigned: Option<usize> = None;
+                    for (canon_idx, acc) in &mut slots {
+                        m.tick(1)?;
+                        let disjoint = acc.iter().zip(&live).all(|(&a, &b)| (a & b) == 0);
+                        if disjoint {
+                            for (a, &b) in acc.iter_mut().zip(&live) {
+                                *a |= b;
+                            }
+                            assigned = Some(*canon_idx);
+                            break;
+                        }
+                    }
+                    if let Some(canon_idx) = assigned {
+                        if let (Some(plan), Ok(slot)) =
+                            (typed.get_mut(typed_idx), u32::try_from(canon_idx))
+                        {
+                            plan.slot = slot;
+                        }
+                    } else {
+                        slots.push((typed_idx, live));
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        m.release(working_bytes);
+        m.release(cfg.ledger_bytes());
+        result
     }
 
     /// Whether some pointer into the private arena may be null: a root set holds an alloca and
@@ -2512,7 +2768,10 @@ impl Planner<'_> {
                         _ => return Err(Unsupported::not_implemented(Feature::MeshShading).into()),
                     }
                 }
-                (_, space @ (AddrSpace::ObjectData | AddrSpace::MeshOutput)) => {
+                (
+                    _,
+                    space @ (AddrSpace::ObjectData | AddrSpace::MeshOutput | AddrSpace::RayData),
+                ) => {
                     return Err(
                         Unsupported::not_implemented(Feature::AddressSpace(space.raw())).into(),
                     )

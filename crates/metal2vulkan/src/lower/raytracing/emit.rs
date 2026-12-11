@@ -66,12 +66,17 @@
 //! rather than accepting one.
 
 use crate::air::canon::function_table::{FIRST_ENTRY_WORD, PRESENT_WORD, SIZE_WORD};
-use crate::air::intrinsics::{AirIntrinsic, Instancing, Intersect, IntersectRole, ResultField};
+use crate::air::intrinsics::{
+    AirIntrinsic, Instancing, Intersect, IntersectRole, IntersectTags, ResultField, RqBuiltin, RqOp,
+};
 use crate::air::ir::{InstId, InstKind, Value};
 use crate::lower::access::local;
 use crate::lower::arith;
 use crate::lower::emit::EmitCx;
-use crate::lower::raytracing::{structure, table, IntersectPlan, RayTracingStrategy};
+use crate::lower::raytracing::{
+    structure, table, AccelSource, IntersectPlan, LevelIds, RayTracingStrategy, RqFinishPlan,
+    RqInitPlan, TableSource,
+};
 use crate::memory::views::{self, View};
 use crate::pipeline::sym::PushField;
 use crate::pipeline::table::FunctionHandle;
@@ -104,6 +109,26 @@ const CULL_NO_OPAQUE: u32 = 0x80;
 /// `TerminateOnFirstHitKHR`.
 const TERMINATE_ON_FIRST_HIT: u32 = 0x4;
 
+/// Per-query runtime state persisted across AIR blocks via `Function` variables.
+#[derive(Clone, Copy)]
+pub(crate) struct RayQueryState {
+    query: SValue,
+    go_var: SValue,
+    ccw_var: SValue,
+    origin_var: SValue,
+    direction_var: SValue,
+    tmin_var: SValue,
+    tmax_var: SValue,
+    motion_time_var: Option<SValue>,
+    table: Option<StoredTable>,
+}
+
+#[derive(Clone, Copy)]
+enum StoredTable {
+    Slot(View, SValue),
+    Address(SValue),
+}
+
 /// Emit strategy `s` of instruction `at` into the open block.
 pub fn emit(
     cx: &mut EmitCx<'_>,
@@ -112,9 +137,14 @@ pub fn emit(
     s: &RayTracingStrategy,
 ) -> BResult<()> {
     match s {
-        RayTracingStrategy::NullTable
-        | RayTracingStrategy::PrimitiveData
-        | RayTracingStrategy::UnreadStore => Ok(()),
+        RayTracingStrategy::NullTable => {
+            if cx.plan.families.raytracing.null_table_values.contains(&at) {
+                let zero = u64c(fb, 0)?;
+                define(cx, at, zero)?;
+            }
+            Ok(())
+        }
+        RayTracingStrategy::PrimitiveData | RayTracingStrategy::UnreadStore => Ok(()),
         RayTracingStrategy::Intersect(p) => intersect(cx, fb, at, p),
         // The binder's count of the bound structure.
         RayTracingStrategy::InstanceCount(slot) => {
@@ -130,6 +160,9 @@ pub fn emit(
             let x = fb.composite_extract(record, &[*member])?;
             define(cx, at, x)
         }
+        RayTracingStrategy::RqInit(p) => emit_rq_init(cx, fb, at, p),
+        RayTracingStrategy::RqStep { init, op } => emit_rq_step(cx, fb, at, *init, *op),
+        RayTracingStrategy::RqFinish(p) => emit_rq_finish(cx, fb, at, p),
     }
 }
 
@@ -388,26 +421,63 @@ impl Call<'_> {
     }
 }
 
-fn intersect(
+#[derive(Clone, Copy)]
+enum AccelEmit {
+    Value(SValue),
+    Bda(SValue),
+}
+
+#[derive(Clone, Copy)]
+enum BoundTable {
+    Slot(View, SValue),
+    Address(SValue),
+}
+
+struct PreparedRay {
+    query: SValue,
+    origin: SValue,
+    direction: SValue,
+    tmin: SValue,
+    tmax: SValue,
+    cull_mask: SValue,
+    flags: SValue,
+    ccw: SValue,
+    go: SValue,
+    accel_src: AccelEmit,
+    table: Option<BoundTable>,
+    motion_time: Option<SValue>,
+}
+
+fn ray_call_args(
+    body: &crate::air::ir::Body,
+    at: InstId,
+) -> Result<(Intersect, &[Value]), &'static str> {
+    match body.insts.get(at).map(|i| &i.kind) {
+        Some(InstKind::Call(c)) => match &c.callee {
+            crate::air::ir::Callee::Air {
+                op: AirIntrinsic::Intersect(i) | AirIntrinsic::RayQuery(RqOp::Init(i)),
+                ..
+            } => Ok((*i, c.args.as_ref())),
+            _ => Err("an intersect strategy on another call"),
+        },
+        _ => Err("an intersect strategy on no call"),
+    }
+}
+
+fn prepare_ray(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     at: InstId,
-    p: &IntersectPlan,
-) -> BResult<()> {
+    tags: IntersectTags,
+    accel: AccelSource,
+    tbl: Option<TableSource>,
+) -> BResult<PreparedRay> {
     let body = cx.body;
-    let call = match body.insts.get(at).map(|i| &i.kind) {
-        Some(InstKind::Call(c)) => match &c.callee {
-            crate::air::ir::Callee::Air {
-                op: AirIntrinsic::Intersect(i),
-                ..
-            } => Call {
-                i: *i,
-                args: c.args.as_ref(),
-            },
-            _ => return Err(cx.fail("an intersect strategy on another call")),
-        },
-        _ => return Err(cx.fail("an intersect strategy on no call")),
+    let (i, args) = match ray_call_args(body, at) {
+        Ok(x) => x,
+        Err(msg) => return Err(cx.fail(msg)),
     };
+    let call = Call { i, args };
     let get = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, role| match call.arg(role) {
         Some(v) => operand(cx, fb, v),
         None => Err(cx.fail(format!("an intersect call without its {role:?} operand"))),
@@ -416,8 +486,7 @@ fn intersect(
     let direction = get(cx, fb, IntersectRole::Direction)?;
     let tmin = get(cx, fb, IntersectRole::MinDistance)?;
     let tmax = get(cx, fb, IntersectRole::MaxDistance)?;
-    // A primitive structure is bound in one instance of mask 0xFF.
-    let cull_mask = match p.tags.instancing {
+    let cull_mask = match tags.instancing {
         Instancing::None => u32c(fb, 0xFF)?,
         _ => get(cx, fb, IntersectRole::Mask)?,
     };
@@ -429,19 +498,467 @@ fn intersect(
         forced_opacity: get(cx, fb, IntersectRole::ForcedOpacity)?,
         accept_any: get(cx, fb, IntersectRole::AcceptAny)?,
     };
-    let accel = structure(cx, fb, p.slot)?;
-    let table = match p.table {
-        Some(slot) => Some(table(cx, fb, slot)?),
+    let (accel_src, accel_bda) = match accel {
+        AccelSource::Slot(slot) => (AccelEmit::Value(structure(cx, fb, slot)?), None),
+        AccelSource::Address(vid) => {
+            let bda = cx.operand(fb, vid)?;
+            (AccelEmit::Bda(bda), Some(bda))
+        }
+    };
+    let table = match tbl {
+        Some(TableSource::Slot(slot)) => {
+            let (view, base) = table(cx, fb, slot)?;
+            Some(BoundTable::Slot(view, base))
+        }
+        Some(TableSource::Address(vid)) => Some(BoundTable::Address(cx.operand(fb, vid)?)),
         None => None,
     };
-    let sidecar_desc = match p.sidecar {
-        Some(slot) => Some(cx.push_field(fb, PushField::RtSidecarAddress(slot))?),
-        None => None,
-    };
-    let motion_time = if p.tags.motion() {
+    let motion_time = if tags.motion() {
         Some(get(cx, fb, IntersectRole::Time)?)
     } else {
         None
+    };
+    let (flags, cull_all, ccw) = flags(fb, &settings)?;
+    let valid = ray_valid(fb, origin, direction, tmin, tmax)?;
+    let traced = fb.unary(UnOp::LogicalNot, cull_all)?;
+    let mut go = fb.binary(BinOp::LogicalAnd, valid, traced)?;
+    if let Some(bda) = accel_bda {
+        let z64 = u64c(fb, 0)?;
+        let nonzero = fb.binary(BinOp::INotEqual, bda, z64)?;
+        go = fb.binary(BinOp::LogicalAnd, go, nonzero)?;
+    }
+    let query = fb.ray_query()?;
+    Ok(PreparedRay {
+        query,
+        origin,
+        direction,
+        tmin,
+        tmax,
+        cull_mask,
+        flags,
+        ccw,
+        go,
+        accel_src,
+        table,
+        motion_time,
+    })
+}
+
+fn initialize_ray(fb: &mut FunctionBuilder<'_>, r: &PreparedRay) -> BResult<()> {
+    let accel = match r.accel_src {
+        AccelEmit::Value(v) => v,
+        AccelEmit::Bda(bda) => {
+            let as_ty = fb.module().ty(SType::AccelerationStructure)?;
+            fb.convert(ConvOp::ConvertUToAccelerationStructure, bda, as_ty)?
+        }
+    };
+    fb.ray_query_initialize(
+        r.query,
+        RayInit {
+            accel,
+            flags: r.flags,
+            cull_mask: r.cull_mask,
+            origin: r.origin,
+            tmin: r.tmin,
+            direction: r.direction,
+            tmax: r.tmax,
+        },
+    )
+}
+
+fn record_fields(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    tags: IntersectTags,
+    record: &DemoteTy,
+) -> BResult<(TypeId, SValue, Vec<(ResultField, TypeId)>)> {
+    let Some(record_ty) = arith::spirv_type(fb.module(), record)? else {
+        return Err(cx.fail("an intersect record without a lowered type"));
+    };
+    let zero = fb.module().constant(Constant::Null { ty: record_ty })?;
+    let zero = fb.module().const_value(zero)?;
+    let fields: Vec<(ResultField, TypeId)> = {
+        let parts: &[DemoteTy] = match record {
+            DemoteTy::Composite(parts) => parts,
+            _ => return Err(cx.fail("an intersect record that is no composite")),
+        };
+        let mut out = Vec::with_capacity(parts.len());
+        let shape = tags.result();
+        for (f, part) in shape
+            .fields()
+            .filter(|f| *f != ResultField::PrimitiveData)
+            .zip(parts.iter())
+        {
+            let Some(ty) = arith::spirv_type(fb.module(), part)? else {
+                return Err(cx.fail("an intersect record member without a type"));
+            };
+            out.push((f, ty));
+        }
+        out
+    };
+    Ok((record_ty, zero, fields))
+}
+
+fn store_levels_from_merged(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    query: SValue,
+    merged: &[SValue],
+    levels: Option<&LevelIds>,
+) -> BResult<()> {
+    let Some(ids) = levels else {
+        return Ok(());
+    };
+    if ids.mlas {
+        let [_, hit, lvl_cnt] = merged else {
+            return Err(cx.fail("a multi-level AMDX traversal without its level count"));
+        };
+        let (hit, lvl_cnt) = (*hit, *lvl_cnt);
+        let slots = ids.slots.clone();
+        fb.if_(
+            cx,
+            hit,
+            Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
+                for (k, (inst_store, user_store)) in slots.into_iter().enumerate() {
+                    let k_val = u32c(fb, k as u32)?;
+                    let in_lvl = fb.binary(BinOp::ULessThan, k_val, lvl_cnt)?;
+                    fb.if_(
+                        cx,
+                        in_lvl,
+                        Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
+                            let id_k = fb.ray_query_get_at_level(
+                                query,
+                                RayQueryAtLevelValue::InstanceId,
+                                true,
+                                k_val,
+                            )?;
+                            let user_k = fb.ray_query_get_at_level(
+                                query,
+                                RayQueryAtLevelValue::InstanceCustomIndex,
+                                true,
+                                k_val,
+                            )?;
+                            local::emit_intrinsic_store(cx, fb, &inst_store, id_k)?;
+                            local::emit_intrinsic_store(cx, fb, &user_store, user_k)?;
+                            Ok(ArmEnd::FallThrough(Vec::new()))
+                        }),
+                        None,
+                    )?;
+                }
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            }),
+            None,
+        )?;
+        return Ok(());
+    }
+    let [_, hit, id, user] = merged else {
+        return Err(cx.fail("a multi-level traversal without its ids"));
+    };
+    let (hit, id, user) = (*hit, *id, *user);
+    let Some((inst_store, user_store)) = ids.slots.first().cloned() else {
+        return Err(cx.fail("a multi-level traversal without its first id slot"));
+    };
+    fb.if_(
+        cx,
+        hit,
+        Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
+            local::emit_intrinsic_store(cx, fb, &inst_store, id)?;
+            local::emit_intrinsic_store(cx, fb, &user_store, user)?;
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        }),
+        None,
+    )?;
+    Ok(())
+}
+
+fn emit_rq_init(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    at: InstId,
+    p: &RqInitPlan,
+) -> BResult<()> {
+    let ray = prepare_ray(cx, fb, at, p.tags, p.accel, p.table)?;
+    let query = ray.query;
+    let go = ray.go;
+    let flags = ray.flags;
+    let cull_mask = ray.cull_mask;
+    let origin = ray.origin;
+    let direction = ray.direction;
+    let tmin = ray.tmin;
+    let tmax = ray.tmax;
+    let accel_src = ray.accel_src;
+
+    let bool_ty = fb.bool_ty(1)?;
+    let f32_ty = fb.f32_ty()?;
+    let vec3_ty = fb.vec_of(f32_ty, 3)?;
+    let u32_ty = fb.uint_ty(32)?;
+    let u64_ty = fb.module().ty(SType::Int {
+        width: 64,
+        signed: false,
+    })?;
+
+    let go_var = local_var_init(fb, bool_ty, go)?;
+    let ccw_var = local_var_init(fb, bool_ty, ray.ccw)?;
+    let origin_var = local_var_init(fb, vec3_ty, origin)?;
+    let direction_var = local_var_init(fb, vec3_ty, direction)?;
+    let tmin_var = local_var_init(fb, f32_ty, tmin)?;
+    let tmax_var = local_var_init(fb, f32_ty, tmax)?;
+    let motion_time_var = match ray.motion_time {
+        Some(t) => Some(local_var_init(fb, f32_ty, t)?),
+        None => None,
+    };
+    let table = match ray.table {
+        Some(BoundTable::Slot(view, base)) => {
+            Some(StoredTable::Slot(view, local_var_init(fb, u32_ty, base)?))
+        }
+        Some(BoundTable::Address(bda)) => {
+            Some(StoredTable::Address(local_var_init(fb, u64_ty, bda)?))
+        }
+        None => None,
+    };
+
+    let init_ray = PreparedRay {
+        query,
+        origin,
+        direction,
+        tmin,
+        tmax,
+        cull_mask,
+        flags,
+        ccw: ray.ccw,
+        go,
+        accel_src,
+        table: None,
+        motion_time: None,
+    };
+    fb.if_(
+        &mut (),
+        go,
+        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            initialize_ray(fb, &init_ray)?;
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        }),
+        None,
+    )?;
+
+    cx.ray_queries.insert(
+        at,
+        RayQueryState {
+            query,
+            go_var,
+            ccw_var,
+            origin_var,
+            direction_var,
+            tmin_var,
+            tmax_var,
+            motion_time_var,
+            table,
+        },
+    );
+    let one = u32c(fb, 1)?;
+    let zero = u32c(fb, 0)?;
+    let tok = fb.select(go, one, zero)?;
+    define(cx, at, tok)
+}
+
+fn emit_rq_step(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    at: InstId,
+    init: InstId,
+    op: RqOp,
+) -> BResult<()> {
+    let Some(st) = cx.ray_queries.get(&init).copied() else {
+        return Err(cx.fail("ray query step references an unknown init instruction"));
+    };
+    let query = st.query;
+    let args: &[Value] = match cx.body.insts.get(at).map(|i| &i.kind) {
+        Some(InstKind::Call(c)) => c.args.as_ref(),
+        _ => &[],
+    };
+    match op {
+        RqOp::Proceed => {
+            let v = fb.ray_query_proceed(query)?;
+            define(cx, at, v)
+        }
+        RqOp::CandidateType => {
+            let v = fb.ray_query_get(query, RayQueryValue::Type, false)?;
+            define(cx, at, v)
+        }
+        RqOp::IftWord => {
+            let w = match st.table {
+                None => u32c(fb, FunctionHandle::RESERVED_WORD)?,
+                Some(t) => {
+                    let index = fb.ray_query_get(
+                        query,
+                        RayQueryValue::InstanceShaderBindingTableRecordOffset,
+                        false,
+                    )?;
+                    let (entry, unbound) = match t {
+                        StoredTable::Slot(view, base_var) => {
+                            let base = fb.load(base_var, MemAccess::default())?;
+                            ift_word_slot(fb, (view, base), index)?
+                        }
+                        StoredTable::Address(bda_var) => {
+                            let bda = fb.load(bda_var, MemAccess::default())?;
+                            ift_word_bda(fb, bda, index)?
+                        }
+                    };
+                    let def_tri = u32c(fb, FunctionHandle::RESERVED_WORD)?;
+                    fb.select(unbound, def_tri, entry)?
+                }
+            };
+            define(cx, at, w)
+        }
+        RqOp::Confirm => fb.ray_query_confirm(query),
+        RqOp::Generate => {
+            let hit_v = *args
+                .get(1)
+                .ok_or_else(|| cx.fail("RqOp::Generate without hit distance argument"))?;
+            let hit_t = operand(cx, fb, hit_v)?;
+            fb.ray_query_generate(query, hit_t)
+        }
+        RqOp::Builtin(b) => {
+            let val = match b {
+                RqBuiltin::PrimitiveId => {
+                    fb.ray_query_get(query, RayQueryValue::PrimitiveIndex, false)?
+                }
+                RqBuiltin::GeometryId => {
+                    fb.ray_query_get(query, RayQueryValue::GeometryIndex, false)?
+                }
+                RqBuiltin::InstanceId => {
+                    fb.ray_query_get(query, RayQueryValue::InstanceId, false)?
+                }
+                RqBuiltin::UserInstanceId => {
+                    fb.ray_query_get(query, RayQueryValue::InstanceCustomIndex, false)?
+                }
+                RqBuiltin::Distance => fb.ray_query_get(query, RayQueryValue::T, false)?,
+                RqBuiltin::Origin => {
+                    fb.ray_query_get(query, RayQueryValue::ObjectRayOrigin, false)?
+                }
+                RqBuiltin::Direction => {
+                    fb.ray_query_get(query, RayQueryValue::ObjectRayDirection, false)?
+                }
+                RqBuiltin::MinDistance => fb.load(st.tmin_var, MemAccess::default())?,
+                RqBuiltin::MaxDistance => {
+                    let ct = fb.ray_query_get(query, RayQueryValue::Type, true)?;
+                    let zero = u32c(fb, 0)?;
+                    let hit = fb.binary(BinOp::INotEqual, ct, zero)?;
+                    let com_t = fb.ray_query_get(query, RayQueryValue::T, true)?;
+                    let tmax = fb.load(st.tmax_var, MemAccess::default())?;
+                    fb.select(hit, com_t, tmax)?
+                }
+                RqBuiltin::BarycentricCoord => {
+                    fb.ray_query_get(query, RayQueryValue::Barycentrics, false)?
+                }
+                RqBuiltin::FrontFacing => {
+                    let hw = fb.ray_query_get(query, RayQueryValue::FrontFace, false)?;
+                    let ccw = fb.load(st.ccw_var, MemAccess::default())?;
+                    fb.binary(BinOp::LogicalNotEqual, hw, ccw)?
+                }
+                RqBuiltin::CurveParameter => f32v(fb, 0.0)?,
+                RqBuiltin::Time => match st.motion_time_var {
+                    Some(v) => fb.load(v, MemAccess::default())?,
+                    None => f32v(fb, 0.0)?,
+                },
+                RqBuiltin::WorldSpaceOrigin => fb.load(st.origin_var, MemAccess::default())?,
+                RqBuiltin::WorldSpaceDirection => {
+                    fb.load(st.direction_var, MemAccess::default())?
+                }
+                RqBuiltin::ObjectToWorldCol(col) => {
+                    let m = fb.ray_query_get(query, RayQueryValue::ObjectToWorld, false)?;
+                    fb.composite_extract(m, &[u32::from(col)])?
+                }
+                RqBuiltin::WorldToObjectCol(col) => {
+                    let m = fb.ray_query_get(query, RayQueryValue::WorldToObject, false)?;
+                    fb.composite_extract(m, &[u32::from(col)])?
+                }
+            };
+            define(cx, at, val)
+        }
+        RqOp::Init(_) | RqOp::Finish(_) => {
+            Err(cx.fail("unexpected Init/Finish routed to emit_rq_step"))
+        }
+    }
+}
+
+fn emit_rq_finish(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    at: InstId,
+    p: &RqFinishPlan,
+) -> BResult<()> {
+    let Some(st) = cx.ray_queries.get(&p.init).copied() else {
+        return Err(cx.fail("RqOp::Finish references an unknown init instruction"));
+    };
+    let query = st.query;
+    let go = fb.load(st.go_var, MemAccess::default())?;
+    let ccw = fb.load(st.ccw_var, MemAccess::default())?;
+    let (record_ty, zero, fields) = record_fields(cx, fb, p.tags, &p.record)?;
+    let levels = p.levels.is_some();
+    let mlas = p.levels.as_deref().is_some_and(|l| l.mlas);
+    let (no, nought) = (bool_c(fb, false)?, u32c(fb, 0)?);
+    let mut fault = None;
+    let merged = fb.if_(
+        &mut fault,
+        go,
+        Box::new(
+            move |fb: &mut FunctionBuilder<'_>, fault: &mut Option<ResultField>| {
+                let (record, hit) =
+                    committed(fb, query, &fields, ccw, record_ty, mlas, None, fault)?;
+                let mut out = vec![record];
+                if levels {
+                    if mlas {
+                        let lvl_cnt =
+                            fb.ray_query_get(query, RayQueryValue::InstanceLevelAmdx, true)?;
+                        out.extend([hit, lvl_cnt]);
+                    } else {
+                        let id = fb.ray_query_get(query, RayQueryValue::InstanceId, true)?;
+                        let user =
+                            fb.ray_query_get(query, RayQueryValue::InstanceCustomIndex, true)?;
+                        out.extend([hit, id, user]);
+                    }
+                }
+                Ok(ArmEnd::FallThrough(out))
+            },
+        ),
+        Some(Box::new(
+            move |_: &mut FunctionBuilder<'_>, _: &mut Option<ResultField>| {
+                let mut out = vec![zero];
+                if levels {
+                    if mlas {
+                        out.extend([no, nought]);
+                    } else {
+                        out.extend([no, nought, nought]);
+                    }
+                }
+                Ok(ArmEnd::FallThrough(out))
+            },
+        )),
+    )?;
+    if let Some(f) = fault {
+        return Err(cx.fail(format!(
+            "an intersect record field {f:?} this family refuses"
+        )));
+    }
+    match merged.0.first() {
+        Some(x) => define(cx, at, *x)?,
+        None => return Err(cx.fail("an RqOp::Finish without a result")),
+    }
+    store_levels_from_merged(cx, fb, query, &merged.0, p.levels.as_deref())
+}
+
+fn intersect(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    at: InstId,
+    p: &IntersectPlan,
+) -> BResult<()> {
+    let ray = prepare_ray(cx, fb, at, p.tags, p.accel, p.table)?;
+    let query = ray.query;
+    let sidecar_desc = match p.sidecar {
+        Some(slot) => Some(cx.push_field(fb, PushField::RtSidecarAddress(slot))?),
+        None => None,
     };
     let sidecar = if let Some(desc) = sidecar_desc {
         let lo = fb.composite_extract(desc, &[0, 0])?;
@@ -461,7 +978,7 @@ fn intersect(
         let fzero = f32v(fb, 0.0)?;
         let bfalse = bool_c(fb, false)?;
         let btrue = bool_c(fb, true)?;
-        let best_t = local_var_init(fb, f32_, tmax)?;
+        let best_t = local_var_init(fb, f32_, ray.tmax)?;
         let (curve_param, curve_hit) = if p.tags.curve_data {
             (
                 Some(local_var_init(fb, f32_, fzero)?),
@@ -484,12 +1001,12 @@ fn intersect(
             bda,
             curve_off,
             motion_off,
-            tmin,
+            tmin: ray.tmin,
             best_t,
             curve_data: p.tags.curve_data,
             curve_param,
             curve_hit,
-            motion_time,
+            motion_time: ray.motion_time,
             motion_bary,
             motion_ff,
             motion_hit,
@@ -498,56 +1015,20 @@ fn intersect(
         None
     };
     let rt_ift = p.rt_ift;
-    let (flags, cull_all, ccw) = flags(fb, &settings)?;
-    let valid = ray_valid(fb, origin, direction, tmin, tmax)?;
-    let traced = fb.unary(UnOp::LogicalNot, cull_all)?;
-    let go = fb.binary(BinOp::LogicalAnd, valid, traced)?;
-    let Some(record_ty) = arith::spirv_type(fb.module(), &p.record)? else {
-        return Err(cx.fail("an intersect record without a lowered type"));
-    };
-    let zero = fb.module().constant(Constant::Null { ty: record_ty })?;
-    let zero = fb.module().const_value(zero)?;
-    let query = fb.ray_query()?;
-    let ray = RayInit {
-        accel,
-        flags,
-        cull_mask,
-        origin,
-        tmin,
-        direction,
-        tmax,
-    };
-    let fields: Vec<(ResultField, TypeId)> = {
-        let parts: &[DemoteTy] = match &p.record {
-            DemoteTy::Composite(parts) => parts,
-            _ => return Err(cx.fail("an intersect record that is no composite")),
-        };
-        let mut out = Vec::with_capacity(parts.len());
-        let shape = p.tags.result();
-        for (f, part) in shape
-            .fields()
-            .filter(|f| *f != ResultField::PrimitiveData)
-            .zip(parts.iter())
-        {
-            let Some(ty) = arith::spirv_type(fb.module(), part)? else {
-                return Err(cx.fail("an intersect record member without a type"));
-            };
-            out.push((f, ty));
-        }
-        out
-    };
-    // A multi-level intersector also carries out the hit and its instance ids (1-level fallback)
-    // or hardware level count (SPV_AMDX_multi_level_acceleration_structure).
+    let (record_ty, zero, fields) = record_fields(cx, fb, p.tags, &p.record)?;
     let levels = p.levels.is_some();
     let mlas = p.levels.as_deref().is_some_and(|l| l.mlas);
     let (no, nought) = (bool_c(fb, false)?, u32c(fb, 0)?);
     let mut fault = None;
+    let go = ray.go;
+    let ccw = ray.ccw;
+    let table = ray.table;
     let merged = fb.if_(
         &mut fault,
         go,
         Box::new(
             move |fb: &mut FunctionBuilder<'_>, fault: &mut Option<ResultField>| {
-                fb.ray_query_initialize(query, ray)?;
+                initialize_ray(fb, &ray)?;
                 traverse(fb, query, table, rt_ift, sidecar)?;
                 let (record, hit) =
                     committed(fb, query, &fields, ccw, record_ty, mlas, sidecar, fault)?;
@@ -590,71 +1071,7 @@ fn intersect(
         Some(x) => define(cx, at, *x)?,
         None => return Err(cx.fail("an intersect traversal without a result")),
     }
-    let Some(ids) = p.levels.as_deref() else {
-        return Ok(());
-    };
-    if ids.mlas {
-        let [_, hit, lvl_cnt] = merged.0.as_slice() else {
-            return Err(cx.fail("a multi-level AMDX traversal without its level count"));
-        };
-        let (hit, lvl_cnt) = (*hit, *lvl_cnt);
-        let slots = ids.slots.clone();
-        fb.if_(
-            cx,
-            hit,
-            Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
-                for (k, (inst_store, user_store)) in slots.into_iter().enumerate() {
-                    let k_val = u32c(fb, k as u32)?;
-                    let in_lvl = fb.binary(BinOp::ULessThan, k_val, lvl_cnt)?;
-                    fb.if_(
-                        cx,
-                        in_lvl,
-                        Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
-                            let id_k = fb.ray_query_get_at_level(
-                                query,
-                                RayQueryAtLevelValue::InstanceId,
-                                true,
-                                k_val,
-                            )?;
-                            let user_k = fb.ray_query_get_at_level(
-                                query,
-                                RayQueryAtLevelValue::InstanceCustomIndex,
-                                true,
-                                k_val,
-                            )?;
-                            local::emit_intrinsic_store(cx, fb, &inst_store, id_k)?;
-                            local::emit_intrinsic_store(cx, fb, &user_store, user_k)?;
-                            Ok(ArmEnd::FallThrough(Vec::new()))
-                        }),
-                        None,
-                    )?;
-                }
-                Ok(ArmEnd::FallThrough(Vec::new()))
-            }),
-            None,
-        )?;
-        return Ok(());
-    }
-    let [_, hit, id, user] = merged.0.as_slice() else {
-        return Err(cx.fail("a multi-level traversal without its ids"));
-    };
-    let (hit, id, user) = (*hit, *id, *user);
-    let Some((inst_store, user_store)) = ids.slots.first().cloned() else {
-        return Err(cx.fail("a multi-level traversal without its first id slot"));
-    };
-    // A hit traversed one instance (the binder builds one level): Metal writes its ids at the first
-    // element of each array; a miss writes none.
-    fb.if_(
-        cx,
-        hit,
-        Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
-            local::emit_intrinsic_store(cx, fb, &inst_store, id)?;
-            local::emit_intrinsic_store(cx, fb, &user_store, user)?;
-            Ok(ArmEnd::FallThrough(Vec::new()))
-        }),
-        None,
-    )?;
-    Ok(())
+    store_levels_from_merged(cx, fb, query, &merged.0, p.levels.as_deref())
 }
 
 /// Word `word` of `view`, or 0 at or past its bound range `len` (in words).
@@ -671,13 +1088,12 @@ fn contained_word(
     fb.select(inb, w, zero)
 }
 
-/// Whether the intersection function table (`view`, its words starting at word `base`) accepts
-/// the query's candidate triangle: [`entry_accepts`] at the candidate instance's
+/// Whether the intersection function table accepts the query's candidate triangle at its
 /// shader-binding-table record offset.
 fn table_accepts(
     fb: &mut FunctionBuilder<'_>,
     query: SValue,
-    table: (View, SValue),
+    table: BoundTable,
     rt_ift: bool,
 ) -> BResult<SValue> {
     let index = fb.ray_query_get(
@@ -685,21 +1101,76 @@ fn table_accepts(
         RayQueryValue::InstanceShaderBindingTableRecordOffset,
         false,
     )?;
-    entry_accepts(fb, table, index, rt_ift)
+    match table {
+        BoundTable::Slot(view, base) => entry_accepts(fb, (view, base), index, rt_ift),
+        BoundTable::Address(bda) => bda_entry_accepts(fb, bda, index, rt_ift),
+    }
 }
 
-/// Whether the table (`view`, its words starting at word `base`, laid out as `pipeline::table`
-/// says) accepts a candidate triangle at entry `index`: the table is unbound (its present word
-/// is [`FunctionHandle::NULL_WORD`], as in a zero-filled neutral buffer), or `index` is below
-/// its size and the entry's word is [`FunctionHandle::RESERVED_WORD`], the opaque triangle
-/// function (or any non-null handle when `rt_ift` is enabled). Every word is read within the bound
-/// range; an entry past the size or the range reads as null.
-fn entry_accepts(
+/// Read `(entry_word, unbound)` from an intersection function table at 64-bit device address `bda`.
+fn ift_word_bda(
+    fb: &mut FunctionBuilder<'_>,
+    bda: SValue,
+    index: SValue,
+) -> BResult<(SValue, SValue)> {
+    let z64 = u64c(fb, 0)?;
+    let non_null = fb.binary(BinOp::INotEqual, bda, z64)?;
+    let pair = fb.if_(
+        &mut (),
+        non_null,
+        Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            let u32_ = fb.uint_ty(32)?;
+            let present = bda_load(fb, bda, u32_, 4)?;
+            let unbound = is(fb, present, FunctionHandle::NULL_WORD)?;
+            let c4 = u64c(fb, 4)?;
+            let size_addr = fb.binary(BinOp::IAdd, bda, c4)?;
+            let size = bda_load(fb, size_addr, u32_, 4)?;
+            let in_table = fb.binary(BinOp::ULessThan, index, size)?;
+            let not_unbound = fb.unary(UnOp::LogicalNot, unbound)?;
+            let read_entry = fb.binary(BinOp::LogicalAnd, not_unbound, in_table)?;
+            let entry = fb.if_(
+                &mut (),
+                read_entry,
+                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                    let c2 = u64c(fb, 2)?;
+                    let c4 = u64c(fb, 4)?;
+                    let idx64 = u32_to_u64(fb, index)?;
+                    let word_idx = fb.binary(BinOp::IAdd, c2, idx64)?;
+                    let byte_off = fb.binary(BinOp::IMul, word_idx, c4)?;
+                    let addr = fb.binary(BinOp::IAdd, bda, byte_off)?;
+                    Ok(ArmEnd::FallThrough(vec![bda_load(fb, addr, u32_, 4)?]))
+                }),
+                Some(Box::new(|fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                    Ok(ArmEnd::FallThrough(vec![u32c(
+                        fb,
+                        FunctionHandle::NULL_WORD,
+                    )?]))
+                })),
+            )?;
+            let null = u32c(fb, FunctionHandle::NULL_WORD)?;
+            let word = entry.0.first().copied().unwrap_or(null);
+            Ok(ArmEnd::FallThrough(vec![word, unbound]))
+        }),
+        Some(Box::new(|fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            Ok(ArmEnd::FallThrough(vec![
+                u32c(fb, FunctionHandle::NULL_WORD)?,
+                bool_c(fb, true)?,
+            ]))
+        })),
+    )?;
+    let null = u32c(fb, FunctionHandle::NULL_WORD)?;
+    let t_true = bool_c(fb, true)?;
+    let w = pair.0.first().copied().unwrap_or(null);
+    let u = pair.0.get(1).copied().unwrap_or(t_true);
+    Ok((w, u))
+}
+
+/// Read `(entry_word, unbound)` from an intersection function table buffer view (`view`, starting at `base`).
+fn ift_word_slot(
     fb: &mut FunctionBuilder<'_>,
     (view, base): (View, SValue),
     index: SValue,
-    rt_ift: bool,
-) -> BResult<SValue> {
+) -> BResult<(SValue, SValue)> {
     let global = fb.module().global_value(view.global)?;
     let len = fb.array_length(global, 0)?;
     let at_present = word_after(fb, base, PRESENT_WORD)?;
@@ -716,12 +1187,46 @@ fn entry_accepts(
     let null = u32c(fb, FunctionHandle::NULL_WORD)?;
     let entry = fb.select(in_table, entry, null)?;
     let unbound = is(fb, present, FunctionHandle::NULL_WORD)?;
+    Ok((entry, unbound))
+}
+
+fn accept_entry_word(
+    fb: &mut FunctionBuilder<'_>,
+    entry: SValue,
+    unbound: SValue,
+    rt_ift: bool,
+) -> BResult<SValue> {
     let accepted = if rt_ift {
+        let null = u32c(fb, FunctionHandle::NULL_WORD)?;
         fb.binary(BinOp::INotEqual, entry, null)?
     } else {
         is(fb, entry, FunctionHandle::RESERVED_WORD)?
     };
     fb.binary(BinOp::LogicalOr, unbound, accepted)
+}
+
+/// Whether the table at 64-bit device address `bda` (words `[present, size, entry_0, ...]`) accepts
+/// a candidate triangle at entry `index`; a null device address is treated as an unbound table.
+fn bda_entry_accepts(
+    fb: &mut FunctionBuilder<'_>,
+    bda: SValue,
+    index: SValue,
+    rt_ift: bool,
+) -> BResult<SValue> {
+    let (entry, unbound) = ift_word_bda(fb, bda, index)?;
+    accept_entry_word(fb, entry, unbound, rt_ift)
+}
+
+/// Whether the table (`view`, its words starting at word `base`, laid out as `pipeline::table`
+/// says) accepts a candidate triangle at entry `index`.
+fn entry_accepts(
+    fb: &mut FunctionBuilder<'_>,
+    slot: (View, SValue),
+    index: SValue,
+    rt_ift: bool,
+) -> BResult<SValue> {
+    let (entry, unbound) = ift_word_slot(fb, slot, index)?;
+    accept_entry_word(fb, entry, unbound, rt_ift)
 }
 
 /// Word `base + word`.
@@ -1160,7 +1665,7 @@ fn emit_motion_aabb_candidate(
 fn traverse(
     fb: &mut FunctionBuilder<'_>,
     query: SValue,
-    table: Option<(View, SValue)>,
+    table: Option<BoundTable>,
     rt_ift: bool,
     sidecar: Option<SidecarState>,
 ) -> BResult<()> {
@@ -1346,11 +1851,7 @@ fn committed(
                 if let Some(cp) = sidecar.and_then(|s| s.curve_param) {
                     fb.load(cp, MemAccess::default())?
                 } else {
-                    *fault = Some(*f);
-                    let zero = fb.module().constant(Constant::Null { ty: record_ty })?;
-                    let zero = fb.module().const_value(zero)?;
-                    let no = bool_c(fb, false)?;
-                    return Ok((zero, no));
+                    f32v(fb, 0.0)?
                 }
             }
             ResultField::PrimitiveData => {

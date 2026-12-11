@@ -446,6 +446,10 @@ enum	metal2vulkan-air::abi::DepthQualifier	#[derive(Clone, Copy, Debug, PartialE
 enum	metal2vulkan-air::abi::Filter	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Filter
 enum	metal2vulkan-air::abi::ImageblockKind	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ImageblockKind
 enum	metal2vulkan-air::abi::Interpolation	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Interpolation
+enum	metal2vulkan-air::abi::IntersectionGeometry	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum IntersectionGeometry
+enum	metal2vulkan-air::abi::IntersectionInputAttr	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum IntersectionInputAttr
+enum	metal2vulkan-air::abi::IntersectionOutputRole	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum IntersectionOutputRole
+enum	metal2vulkan-air::abi::IntersectionParamKind	#[derive(Clone, Debug, PartialEq, Eq)] pub enum IntersectionParamKind
 enum	metal2vulkan-air::abi::LinkageSignatureKind	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum LinkageSignatureKind
 enum	metal2vulkan-air::abi::MemberKind	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum MemberKind
 enum	metal2vulkan-air::abi::MeshFieldRole	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum MeshFieldRole
@@ -532,6 +536,8 @@ enum	metal2vulkan-air::intrinsics::Query	#[derive(Clone, Copy, Debug, PartialEq,
 enum	metal2vulkan-air::intrinsics::RenderState	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum RenderState
 enum	metal2vulkan-air::intrinsics::ResultField	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum ResultField
 enum	metal2vulkan-air::intrinsics::Rounding	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum Rounding
+enum	metal2vulkan-air::intrinsics::RqBuiltin	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum RqBuiltin
+enum	metal2vulkan-air::intrinsics::RqOp	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum RqOp
 enum	metal2vulkan-air::intrinsics::SamplerOp	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum SamplerOp
 enum	metal2vulkan-air::intrinsics::Sign	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum Sign
 enum	metal2vulkan-air::intrinsics::SimdMatrix	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum SimdMatrix
@@ -803,6 +809,7 @@ field	metal2vulkan-air::abi::AirAbi.core_image_kernels	pub core_image_kernels: V
 field	metal2vulkan-air::abi::AirAbi.entries	pub entries: Vec<EntryPoint>
 field	metal2vulkan-air::abi::AirAbi.function_constants	pub function_constants: Vec<FunctionConstantDecl>
 field	metal2vulkan-air::abi::AirAbi.global_bindings	pub global_bindings: Vec<GlobalBinding>
+field	metal2vulkan-air::abi::AirAbi.intersection_functions	pub intersection_functions: Vec<IntersectionFunction>
 field	metal2vulkan-air::abi::AirAbi.language	pub language: Option<LanguageVersion>
 field	metal2vulkan-air::abi::AirAbi.limits	pub limits: ModuleLimits
 field	metal2vulkan-air::abi::AirAbi.linkage_signature	pub linkage_signature: Option<LinkageSignature>
@@ -864,6 +871,17 @@ field	metal2vulkan-air::abi::IndirectArg.name	pub name: Option<DiagName>
 field	metal2vulkan-air::abi::IndirectArg.ordinal	pub ordinal: u32
 field	metal2vulkan-air::abi::IndirectArg.role	pub role: ParamRole
 field	metal2vulkan-air::abi::IndirectArg.ty	pub ty: ArgTypeInfo
+field	metal2vulkan-air::abi::IntersectionFunction.func	pub func: FuncId
+field	metal2vulkan-air::abi::IntersectionFunction.geometry	pub geometry: IntersectionGeometry
+field	metal2vulkan-air::abi::IntersectionFunction.name	pub name: DiagName
+field	metal2vulkan-air::abi::IntersectionFunction.outputs	pub outputs: Vec<IntersectionOutput>
+field	metal2vulkan-air::abi::IntersectionFunction.params	pub params: Vec<IntersectionParam>
+field	metal2vulkan-air::abi::IntersectionFunction.tags	pub tags: IntersectTags
+field	metal2vulkan-air::abi::IntersectionOutput.name	pub name: Option<DiagName>
+field	metal2vulkan-air::abi::IntersectionOutput.role	pub role: IntersectionOutputRole
+field	metal2vulkan-air::abi::IntersectionOutput.type_name	pub type_name: Option<DiagName>
+field	metal2vulkan-air::abi::IntersectionParam.kind	pub kind: IntersectionParamKind
+field	metal2vulkan-air::abi::IntersectionParam.param	pub param: u32
 field	metal2vulkan-air::abi::LinkageSignature.kind	pub kind: LinkageSignatureKind
 field	metal2vulkan-air::abi::LinkageSignature.operands	pub operands: u32
 field	metal2vulkan-air::abi::Member.array_len	pub array_len: u32
@@ -5755,6 +5773,9 @@ method	metal2vulkan-air::intrinsics::NumTy::with_elem	pub const fn with_elem(sel
 method	metal2vulkan-air::intrinsics::Pack::signature	pub fn signature(&self) -> Signature
 method	metal2vulkan-air::intrinsics::PointerSpace::signature	pub fn signature(&self) -> Signature
 method	metal2vulkan-air::intrinsics::ResultField::operand	pub const fn operand(self) -> Operand
+method	metal2vulkan-air::intrinsics::RqBuiltin::operand	pub const fn operand(self) -> Operand
+method	metal2vulkan-air::intrinsics::RqBuiltin::suffix	pub fn suffix(self) -> &'static str
+method	metal2vulkan-air::intrinsics::RqOp::signature	pub fn signature(&self) -> Signature
 method	metal2vulkan-air::intrinsics::SamplerOp::signature	pub fn signature(&self) -> Signature
 method	metal2vulkan-air::intrinsics::Sign::parse	pub fn parse(token: &str) -> Option<Sign>
 method	metal2vulkan-air::intrinsics::Signature::matches	pub fn matches(&self, types: &TypeTable, fn_ty: TypeId) -> bool
@@ -6293,8 +6314,11 @@ method	metal2vulkan::device::Device::compile_compute_pipeline	pub fn compile_com
 method	metal2vulkan::device::Device::compile_function	pub fn compile_function(&self, f: &FunctionDescriptor, inp: &LoweringInputs, b: &Budget) -> Result<CompiledFunction, Error>
 method	metal2vulkan::device::Device::compile_function_from_entries	pub fn compile_function_from_entries(&self, f: &FunctionDescriptor, inp: &LoweringInputs, b: &Budget, entries: &StageEntries) -> Result<CompiledFunction, Error>
 method	metal2vulkan::device::Device::compile_mesh_pipeline	pub fn compile_mesh_pipeline(&self, d: &MeshPipelineDescriptor, b: &Budget) -> Result<RenderPipeline, Error>
+method	metal2vulkan::device::Device::compile_mesh_pipeline_variant	pub fn compile_mesh_pipeline_variant(&self, d: &MeshPipelineDescriptor, v: &VariantKey, b: &Budget) -> Result<RenderPipeline, Error>
 method	metal2vulkan::device::Device::compile_render_pipeline	pub fn compile_render_pipeline(&self, d: &RenderPipelineDescriptor, b: &Budget) -> Result<RenderPipeline, Error>
+method	metal2vulkan::device::Device::compile_render_pipeline_variant	pub fn compile_render_pipeline_variant(&self, d: &RenderPipelineDescriptor, v: &VariantKey, b: &Budget) -> Result<RenderPipeline, Error>
 method	metal2vulkan::device::Device::compile_tile_pipeline	pub fn compile_tile_pipeline(&self, d: &TileRenderPipelineDescriptor, b: &Budget) -> Result<ComputePipeline, Error>
+method	metal2vulkan::device::Device::compile_tile_pipeline_variant	pub fn compile_tile_pipeline_variant(&self, d: &TileRenderPipelineDescriptor, v: &VariantKey, b: &Budget) -> Result<ComputePipeline, Error>
 method	metal2vulkan::device::Device::compute_pipeline_key	pub fn compute_pipeline_key(&self, d: &ComputePipelineDescriptor) -> crate::cache::PipelineKey
 method	metal2vulkan::device::Device::from_queries	pub fn from_queries(desc: DeviceDescription, policy: DevicePolicy) -> Result<Device, Error>
 method	metal2vulkan::device::Device::function_compile_key	pub fn function_compile_key(&self, f: &FunctionDescriptor, inp: &LoweringInputs) -> FunctionCompileKey
@@ -6734,6 +6758,9 @@ struct	metal2vulkan-air::abi::GlobalBinding	#[derive(Clone, Debug, PartialEq, Eq
 struct	metal2vulkan-air::abi::Half	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Half(pub u16)
 struct	metal2vulkan-air::abi::ImageblockArg	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct ImageblockArg
 struct	metal2vulkan-air::abi::IndirectArg	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct IndirectArg
+struct	metal2vulkan-air::abi::IntersectionFunction	#[derive(Clone, Debug, PartialEq, Eq)] pub struct IntersectionFunction
+struct	metal2vulkan-air::abi::IntersectionOutput	#[derive(Clone, Debug, PartialEq, Eq)] pub struct IntersectionOutput
+struct	metal2vulkan-air::abi::IntersectionParam	#[derive(Clone, Debug, PartialEq, Eq)] pub struct IntersectionParam
 struct	metal2vulkan-air::abi::LanguageVersion	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct LanguageVersion(pub Version)
 struct	metal2vulkan-air::abi::LinkageSignature	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct LinkageSignature
 struct	metal2vulkan-air::abi::Member	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct Member
@@ -7387,6 +7414,33 @@ variant	metal2vulkan-air::abi::ImageblockKind::Explicit	Explicit
 variant	metal2vulkan-air::abi::ImageblockKind::Implicit	Implicit
 variant	metal2vulkan-air::abi::Interpolation::Flat	Flat
 variant	metal2vulkan-air::abi::Interpolation::Smooth	Smooth { sampling: Sampling, perspective: bool }
+variant	metal2vulkan-air::abi::IntersectionGeometry::BoundingBox	BoundingBox
+variant	metal2vulkan-air::abi::IntersectionGeometry::Curve	Curve
+variant	metal2vulkan-air::abi::IntersectionGeometry::Triangle	Triangle
+variant	metal2vulkan-air::abi::IntersectionInputAttr::BarycentricCoord	BarycentricCoord
+variant	metal2vulkan-air::abi::IntersectionInputAttr::CurveParameter	CurveParameter
+variant	metal2vulkan-air::abi::IntersectionInputAttr::Direction	Direction
+variant	metal2vulkan-air::abi::IntersectionInputAttr::Distance	Distance
+variant	metal2vulkan-air::abi::IntersectionInputAttr::FrontFacing	FrontFacing
+variant	metal2vulkan-air::abi::IntersectionInputAttr::GeometryId	GeometryId
+variant	metal2vulkan-air::abi::IntersectionInputAttr::InstanceId	InstanceId
+variant	metal2vulkan-air::abi::IntersectionInputAttr::MaxDistance	MaxDistance
+variant	metal2vulkan-air::abi::IntersectionInputAttr::MinDistance	MinDistance
+variant	metal2vulkan-air::abi::IntersectionInputAttr::ObjectToWorldTransform	ObjectToWorldTransform
+variant	metal2vulkan-air::abi::IntersectionInputAttr::Origin	Origin
+variant	metal2vulkan-air::abi::IntersectionInputAttr::PrimitiveId	PrimitiveId
+variant	metal2vulkan-air::abi::IntersectionInputAttr::Time	Time
+variant	metal2vulkan-air::abi::IntersectionInputAttr::UserInstanceId	UserInstanceId
+variant	metal2vulkan-air::abi::IntersectionInputAttr::WorldSpaceDirection	WorldSpaceDirection
+variant	metal2vulkan-air::abi::IntersectionInputAttr::WorldSpaceOrigin	WorldSpaceOrigin
+variant	metal2vulkan-air::abi::IntersectionInputAttr::WorldToObjectTransform	WorldToObjectTransform
+variant	metal2vulkan-air::abi::IntersectionOutputRole::AcceptIntersection	AcceptIntersection
+variant	metal2vulkan-air::abi::IntersectionOutputRole::ContinueSearch	ContinueSearch
+variant	metal2vulkan-air::abi::IntersectionOutputRole::Distance	Distance
+variant	metal2vulkan-air::abi::IntersectionParamKind::Attribute	Attribute { attr: IntersectionInputAttr, unused: bool }
+variant	metal2vulkan-air::abi::IntersectionParamKind::Padding	Padding
+variant	metal2vulkan-air::abi::IntersectionParamKind::Payload	Payload { size: u32, layout: Option<StructRef>, unused: bool }
+variant	metal2vulkan-air::abi::IntersectionParamKind::Resource	Resource(ParamBinding)
 variant	metal2vulkan-air::abi::LinkageSignatureKind::LinkedConstants	LinkedConstants
 variant	metal2vulkan-air::abi::LinkageSignatureKind::StitchingModules	StitchingModules
 variant	metal2vulkan-air::abi::MemberKind::Indirect	Indirect(IndirectArg)
@@ -7684,6 +7738,7 @@ variant	metal2vulkan-air::intrinsics::AirIntrinsic::Math	Math(Math)
 variant	metal2vulkan-air::intrinsics::AirIntrinsic::Mesh	Mesh(Mesh)
 variant	metal2vulkan-air::intrinsics::AirIntrinsic::Pack	Pack(Pack)
 variant	metal2vulkan-air::intrinsics::AirIntrinsic::PointerSpace	PointerSpace(PointerSpace)
+variant	metal2vulkan-air::intrinsics::AirIntrinsic::RayQuery	RayQuery(RqOp)
 variant	metal2vulkan-air::intrinsics::AirIntrinsic::Sampler	Sampler(SamplerOp)
 variant	metal2vulkan-air::intrinsics::AirIntrinsic::SimdMatrix	SimdMatrix(SimdMatrix)
 variant	metal2vulkan-air::intrinsics::AirIntrinsic::SimdgroupSize	SimdgroupSize(SimdgroupSize)
@@ -8079,6 +8134,31 @@ variant	metal2vulkan-air::intrinsics::Rounding::Down	Down
 variant	metal2vulkan-air::intrinsics::Rounding::Even	Even
 variant	metal2vulkan-air::intrinsics::Rounding::Up	Up
 variant	metal2vulkan-air::intrinsics::Rounding::Zero	Zero
+variant	metal2vulkan-air::intrinsics::RqBuiltin::BarycentricCoord	BarycentricCoord
+variant	metal2vulkan-air::intrinsics::RqBuiltin::CurveParameter	CurveParameter
+variant	metal2vulkan-air::intrinsics::RqBuiltin::Direction	Direction
+variant	metal2vulkan-air::intrinsics::RqBuiltin::Distance	Distance
+variant	metal2vulkan-air::intrinsics::RqBuiltin::FrontFacing	FrontFacing
+variant	metal2vulkan-air::intrinsics::RqBuiltin::GeometryId	GeometryId
+variant	metal2vulkan-air::intrinsics::RqBuiltin::InstanceId	InstanceId
+variant	metal2vulkan-air::intrinsics::RqBuiltin::MaxDistance	MaxDistance
+variant	metal2vulkan-air::intrinsics::RqBuiltin::MinDistance	MinDistance
+variant	metal2vulkan-air::intrinsics::RqBuiltin::ObjectToWorldCol	ObjectToWorldCol(u8)
+variant	metal2vulkan-air::intrinsics::RqBuiltin::Origin	Origin
+variant	metal2vulkan-air::intrinsics::RqBuiltin::PrimitiveId	PrimitiveId
+variant	metal2vulkan-air::intrinsics::RqBuiltin::Time	Time
+variant	metal2vulkan-air::intrinsics::RqBuiltin::UserInstanceId	UserInstanceId
+variant	metal2vulkan-air::intrinsics::RqBuiltin::WorldSpaceDirection	WorldSpaceDirection
+variant	metal2vulkan-air::intrinsics::RqBuiltin::WorldSpaceOrigin	WorldSpaceOrigin
+variant	metal2vulkan-air::intrinsics::RqBuiltin::WorldToObjectCol	WorldToObjectCol(u8)
+variant	metal2vulkan-air::intrinsics::RqOp::Builtin	Builtin(RqBuiltin)
+variant	metal2vulkan-air::intrinsics::RqOp::CandidateType	CandidateType
+variant	metal2vulkan-air::intrinsics::RqOp::Confirm	Confirm
+variant	metal2vulkan-air::intrinsics::RqOp::Finish	Finish(Intersect)
+variant	metal2vulkan-air::intrinsics::RqOp::Generate	Generate
+variant	metal2vulkan-air::intrinsics::RqOp::IftWord	IftWord
+variant	metal2vulkan-air::intrinsics::RqOp::Init	Init(Intersect)
+variant	metal2vulkan-air::intrinsics::RqOp::Proceed	Proceed
 variant	metal2vulkan-air::intrinsics::SamplerOp::GetReadSampler	GetReadSampler
 variant	metal2vulkan-air::intrinsics::Sign::Signed	Signed
 variant	metal2vulkan-air::intrinsics::Sign::Unsigned	Unsigned
@@ -8170,6 +8250,7 @@ variant	metal2vulkan-air::ir::AddrSpace::Device	Device = 1
 variant	metal2vulkan-air::ir::AddrSpace::Generic	Generic = 8
 variant	metal2vulkan-air::ir::AddrSpace::MeshOutput	MeshOutput = 7
 variant	metal2vulkan-air::ir::AddrSpace::ObjectData	ObjectData = 6
+variant	metal2vulkan-air::ir::AddrSpace::RayData	RayData = 5
 variant	metal2vulkan-air::ir::AddrSpace::Thread	Thread = 0
 variant	metal2vulkan-air::ir::AddrSpace::Threadgroup	Threadgroup = 3
 variant	metal2vulkan-air::ir::AddrSpace::ThreadgroupImageblock	ThreadgroupImageblock = 4

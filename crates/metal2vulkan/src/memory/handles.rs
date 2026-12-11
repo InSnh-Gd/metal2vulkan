@@ -537,7 +537,14 @@ pub fn domain(
             if c != class {
                 return Err(not_implemented(Feature::HandleAsPointer));
             }
-            if !matches!(class, HandleClass::Texture | HandleClass::Sampler) || !heap_roots(roots) {
+            if !matches!(
+                class,
+                HandleClass::Texture
+                    | HandleClass::Sampler
+                    | HandleClass::AccelerationStructure
+                    | HandleClass::IntersectionTable
+            ) || !heap_roots(roots)
+            {
                 return Err(not_implemented(Feature::ArgumentBufferTextures));
             }
             return Ok(Domain::Heap);
@@ -546,13 +553,18 @@ pub fn domain(
     candidates(e, mp, v, class, m).map(Domain::Static)
 }
 
-/// The class of `v` when it is a heap texture or sampler handle (the value of an instruction
-/// whose every root is `Dynamic` or null, with a `Dynamic` one).
+/// The class of `v` when it is a heap handle (the value of an instruction whose every root is
+/// `Dynamic` or null, with a `Dynamic` one).
 pub fn heap_handle(mp: &MemoryPlan, v: Value) -> Option<HandleClass> {
     match (v, mp.repr(v)?) {
         (Value::Inst(_), Repr::Handle { class, cands })
-            if matches!(class, HandleClass::Texture | HandleClass::Sampler)
-                && heap_roots(mp.roots(cands)) =>
+            if matches!(
+                class,
+                HandleClass::Texture
+                    | HandleClass::Sampler
+                    | HandleClass::AccelerationStructure
+                    | HandleClass::IntersectionTable
+            ) && heap_roots(mp.roots(cands)) =>
         {
             Some(class)
         }

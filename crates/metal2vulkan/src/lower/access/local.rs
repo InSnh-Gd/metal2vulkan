@@ -124,7 +124,7 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, GlslOp, MemAccess, StorageClass, Type as SType,
+    BinOp, ConstBits, Constant, ConvOp, GlslOp, MemAccess, StorageClass, Type as SType,
 };
 
 use super::emit::index_u32;
@@ -197,6 +197,10 @@ pub struct TypedAccess {
     /// An access of a held matrix's elements 0 and 1, or of one of them: the path ends at the
     /// fragment, which the access loads or stores as is, or one lane of.
     pub part: Option<alloca::FragmentPart>,
+    /// When the access type is a [`alloca::same_width_bitcast`] partner of the storage leaf type
+    /// (`f32` <-> `u32`, `vecN<f32>` <-> `vecN<u32>`), the SPIR-V target type to `OpBitcast` to:
+    /// the access type on a load, or the storage leaf type on a store.
+    pub cast_to: Option<DemoteTy>,
 }
 
 impl TypedAccess {
@@ -224,9 +228,10 @@ impl TypedAccess {
             Some(DemoteTy::Composite(chunks)) => 12u32.saturating_add(chunks.len() as u32),
             _ => 0,
         };
-        // A held element's lane index.
+        // A held element's lane index, plus a same-width bitcast where present.
         let lane = u32::from(matches!(self.part, Some(alloca::FragmentPart::Lane(_)))) * 4;
-        chain + dynamic + clamp + fragment + lane + 16
+        let cast = u32::from(self.cast_to.is_some()) * 4;
+        chain + dynamic + clamp + fragment + lane + cast + 16
     }
 }
 
@@ -571,10 +576,25 @@ fn fragments(cx: &SelectCx<'_>, home: Home) -> bool {
     }
 }
 
+/// The canonical storage home backing `home`: for a typed alloca that shares a disjoint-lifetime
+/// `Private` variable with an earlier identical-type alloca (`AllocaPlan::slot`), returns that
+/// canonical `Home::Alloca(slot)`.
+fn storage_home(cx: &SelectCx<'_>, home: Home) -> Home {
+    match home {
+        Home::Alloca(i) => cx
+            .memory
+            .typed_allocas
+            .get(i as usize)
+            .map_or(home, |a| Home::Alloca(a.slot)),
+        _ => home,
+    }
+}
+
 /// Record that the function uses `home`: an arena ([`use_arena`]), or a typed object whose type
 /// (and initializer) is rebuilt once, in work and ledger bytes linear in its distinct types and
 /// constants. The rebuilt type and initializer stay on the ledger: the plan holds them.
 fn use_home(cx: &mut SelectCx<'_>, home: Home, m: &mut Meter) -> Result<(), Error> {
+    let home = storage_home(cx, home);
     if let Home::Arena(a) = home {
         return use_arena(cx, a);
     }
@@ -1826,7 +1846,7 @@ fn typed_access(
     ty: TypeId,
     m: &mut Meter,
 ) -> Result<TypedAccess, Error> {
-    typed_access_offset(cx, home, (ptr, reader), value, ty, 0, m)
+    typed_access_offset(cx, home, (ptr, reader), value, value.is_some(), ty, 0, m)
 }
 
 fn typed_access_offset(
@@ -1834,6 +1854,7 @@ fn typed_access_offset(
     home: Home,
     (ptr, reader): (Value, Option<InstId>),
     value: Option<Value>,
+    is_store: bool,
     ty: TypeId,
     byte_offset: u32,
     m: &mut Meter,
@@ -1875,7 +1896,7 @@ fn typed_access_offset(
         true => alloca::fragment_path(cx.entry, &cx.memory.layouts, obj, count, shape, ty),
         false => None,
     };
-    let (path, fragment, part) = match part {
+    let (path, fragment, part, cast_to) = match part {
         Some((path, part, matrix)) => {
             let whole = crate::lower::arith::lowered_type(cx.entry, cx.profile, matrix)?;
             let pair = fragment::fragment_form(&whole)
@@ -1890,11 +1911,12 @@ fn typed_access_offset(
             if !fits {
                 return Err(refuse());
             }
-            (path, None, Some(part))
+            (path, None, Some(part), None)
         }
         None => {
-            let path = alloca::path(cx.entry, &cx.memory.layouts, obj, count, shape, ty)
-                .ok_or_else(refuse)?;
+            let (path, leaf_ty) =
+                alloca::path_leaf(cx.entry, &cx.memory.layouts, obj, count, shape, ty)
+                    .ok_or_else(refuse)?;
             // A typed object holds a simdgroup matrix only as its fragment, which is accessed
             // whole or by its held elements: the memory plan typed no object whose matrices
             // hold more (`memory::fragment`).
@@ -1902,10 +1924,19 @@ fn typed_access_offset(
             let fragment = match (fragment::is_matrix(types, ty), fragments(cx, home)) {
                 (false, false) => None,
                 (false, true) if !fragment::enters_matrix(types, obj, &path.steps) => None,
-                (true, true) => Some(held),
+                (true, true) => Some(held.clone()),
                 _ => return Err(cx.invariant("an access into a simdgroup matrix's fragment")),
             };
-            (path, fragment, None)
+            let cast_to = if leaf_ty == ty {
+                None
+            } else if is_store {
+                Some(crate::lower::arith::lowered_type(
+                    cx.entry, cx.profile, leaf_ty,
+                )?)
+            } else {
+                Some(held)
+            };
+            (path, fragment, None, cast_to)
         }
     };
     // A typed threadgroup object's index is contained as the arena's accesses are ([`contained`]).
@@ -1917,8 +1948,9 @@ fn typed_access_offset(
     };
     let ptr = local_ptr(cx, ptr, home)?;
     let value = stored_value(cx, value)?;
+    let storage = storage_home(cx, home);
     Ok(TypedAccess {
-        home,
+        home: storage,
         ptr,
         value,
         path,
@@ -1927,6 +1959,7 @@ fn typed_access_offset(
         volatile: false,
         fragment,
         part,
+        cast_to,
     })
 }
 
@@ -1988,7 +2021,7 @@ pub fn intrinsic_store_offset(
             byte_offset,
         }),
         Some(home @ Home::Alloca(_)) => Ok(IntrinsicStore::Typed {
-            access: typed_access_offset(cx, home, (ptr, None), None, ty, byte_offset, m)?,
+            access: typed_access_offset(cx, home, (ptr, None), None, true, ty, byte_offset, m)?,
             byte_offset,
         }),
         Some(Home::Constant(_) | Home::Shared(_)) | None => Err(refuse()),
@@ -2669,13 +2702,20 @@ fn emit_typed_at(
         }
         _ => (plain, plain),
     };
-    // A matrix held as its fragment stores elements 0 and 1.
-    let stored = match (stored, &a.fragment) {
-        (Some(v), Some(_)) => {
+    // A matrix held as its fragment stores elements 0 and 1; a same-width bitcast store converts
+    // the stored value to the storage leaf type.
+    let stored = match (stored, &a.fragment, &a.cast_to) {
+        (Some(v), Some(_), _) => {
             let first = fb.composite_extract(v, &[0])?;
             Some(fb.vector_shuffle(first, first, &[0, 1])?)
         }
-        (stored, _) => stored,
+        (Some(v), None, Some(to)) => {
+            let Some(ty) = crate::lower::arith::spirv_type(fb.module(), to)? else {
+                return Err(cx.fail("a typed store bitcast target does not type"));
+            };
+            Some(fb.convert(ConvOp::Bitcast, v, ty)?)
+        }
+        (stored, _, _) => stored,
     };
     match (stored, ok) {
         (None, ok) => {
@@ -2689,6 +2729,15 @@ fn emit_typed_at(
                     let z = fb.module().const_value(z)?;
                     fb.select(ok, v, z)?
                 }
+            };
+            let v = match &a.cast_to {
+                Some(to) => {
+                    let Some(ty) = crate::lower::arith::spirv_type(fb.module(), to)? else {
+                        return Err(cx.fail("a typed load bitcast target does not type"));
+                    };
+                    fb.convert(ConvOp::Bitcast, v, ty)?
+                }
+                None => v,
             };
             match &a.fragment {
                 Some(d) => rebuild(cx, fb, d, v).map(Some),
