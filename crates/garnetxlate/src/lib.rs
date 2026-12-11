@@ -3,6 +3,7 @@
 // C ABI FFI entry points validate raw pointers (nullness/bounds) at runtime.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod abi_v5;
 mod air_inspect;
 pub mod device_profile;
 mod metadata;
@@ -40,7 +41,10 @@ use metal2vulkan::pipeline::{
 };
 use metal2vulkan::{vk, Budget};
 
-pub use device_profile::{GarnetxV4DeviceProfile, GARNETX_ABI_VERSION};
+pub use abi_v5::*;
+pub use device_profile::{
+    GarnetxV4DeviceProfile, GarnetxV5DeviceProfile, GARNETX_ABI_VERSION, GARNETX_V5_ABI_VERSION,
+};
 
 pub const GARNETX_RC_OK: i32 = 0;
 pub const GARNETX_RC_REFUSED: i32 = 1;
@@ -58,6 +62,8 @@ pub const GARNETX_V4_OPT_NO_FOLD_MATMUL2D: u32 = 1 << 6;
 pub const GARNETX_V4_OPT_NATIVE_FASTPATH: u32 = 1 << 7;
 /// Disables rasterization on render pipelines (`MTLRenderPipelineDescriptor.rasterizationEnabled = NO`).
 pub const GARNETX_V4_OPT_RASTERIZATION_DISABLED: u32 = 1 << 8;
+/// Lowers compute kernels for partial threadgroups (`LoweringInputs::partial_threadgroups`).
+pub const GARNETX_V4_OPT_PARTIAL_THREADGROUPS: u32 = 1 << 9;
 
 pub const GARNETX_V4_MAX_VERTEX_LAYOUTS: u32 = 31;
 pub const GARNETX_V4_MAX_VERTEX_ATTRIBUTES: u32 = 31;
@@ -68,12 +74,12 @@ pub const GARNETX_V4_STAGE_IN_INDEX_TYPE_SHIFT: u32 = 8;
 pub const GARNETX_V4_STAGE_IN_INDEX_TYPE_MASK: u32 = 0x1;
 pub const GARNETX_V4_STAGE_IN_RESERVED_VALID_MASK: u32 = 0x11F;
 
-const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
-const MAX_LINKED_MODULES: usize = 128;
+pub(crate) const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_LINKED_MODULES: usize = 128;
 /// Default wall-clock budget per translation when `GarnetxV4CompileOptions::timeout_ms == 0`.
 /// Gives large shaders headroom under background QoS throttling while keeping hang protection
 /// fail-closed alongside deterministic work and memory caps.
-const DEFAULT_TIMEOUT_MS: u32 = 45_000;
+pub(crate) const DEFAULT_TIMEOUT_MS: u32 = 45_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -115,7 +121,7 @@ pub struct GarnetxV4LinkedModule {
 
 /// Opaque, immutable, thread-safe handle to a parsed/decoded AIR or `.metallib` module.
 pub struct GarnetxV4Module {
-    inner: Arc<CachedModule>,
+    pub(crate) inner: Arc<CachedModule>,
 }
 
 #[repr(C)]
@@ -220,7 +226,7 @@ fn clear_err(err: *mut c_char, err_len: usize) {
     }
 }
 
-fn alloc_out_buffer(data: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) {
+pub(crate) fn alloc_out_buffer(data: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) {
     let boxed: Box<[u8]> = data.into_boxed_slice();
     let len = boxed.len();
     let raw = Box::into_raw(boxed) as *mut u8;
@@ -240,7 +246,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn ffi_guard(
+pub(crate) fn ffi_guard(
     err: *mut c_char,
     err_len: usize,
     f: impl FnOnce() -> Result<(), (i32, String)>,
@@ -259,7 +265,11 @@ fn ffi_guard(
     }
 }
 
-fn read_bytes<'a>(ptr: *const u8, len: usize, label: &str) -> Result<&'a [u8], (i32, String)> {
+pub(crate) fn read_bytes<'a>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> Result<&'a [u8], (i32, String)> {
     if ptr.is_null() || len == 0 || len > MAX_INPUT_BYTES {
         return Err((
             GARNETX_RC_BAD_ARGS,
@@ -269,7 +279,7 @@ fn read_bytes<'a>(ptr: *const u8, len: usize, label: &str) -> Result<&'a [u8], (
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-fn read_opt_utf8<'a>(
+pub(crate) fn read_opt_utf8<'a>(
     ptr: *const u8,
     len: usize,
     label: &str,
@@ -303,7 +313,7 @@ fn read_profile(
     Ok((device, extras, p))
 }
 
-fn read_vertex_descriptor(
+pub(crate) fn read_vertex_descriptor(
     ptr: *const GarnetxV4VertexDescriptor,
 ) -> Result<Option<VertexDescriptor>, (i32, String)> {
     if ptr.is_null() {
@@ -391,7 +401,7 @@ fn read_vertex_descriptor(
     Ok(Some(out))
 }
 
-fn read_stage_input_descriptor(
+pub(crate) fn read_stage_input_descriptor(
     ptr: *const GarnetxV4VertexDescriptor,
 ) -> Result<Option<StageInputDescriptor>, (i32, String)> {
     if ptr.is_null() {
@@ -533,7 +543,7 @@ fn read_options(
     Ok(o)
 }
 
-fn pixel_format_from_raw(raw: u32) -> Result<PixelFormat, (i32, String)> {
+pub(crate) fn pixel_format_from_raw(raw: u32) -> Result<PixelFormat, (i32, String)> {
     PixelFormat::ALL
         .iter()
         .copied()
@@ -584,7 +594,7 @@ fn select_function(library: &Library, name: Option<&str>) -> Result<Function, (i
     }
 }
 
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+pub(crate) fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for w in words {
         bytes.extend_from_slice(&w.to_le_bytes());
@@ -656,19 +666,19 @@ pub extern "C" fn garnetx_v4_inspect_air(
 }
 
 #[derive(Clone)]
-struct CachedDecoded {
-    decoded: Arc<metal2vulkan_air::Decoded>,
-    caps: air_inspect::AirCapabilitySummary,
-    has_matmul2d_decl: bool,
-    has_conv2d_decl: bool,
+pub(crate) struct CachedDecoded {
+    pub(crate) decoded: Arc<metal2vulkan_air::Decoded>,
+    pub(crate) caps: air_inspect::AirCapabilitySummary,
+    pub(crate) has_matmul2d_decl: bool,
+    pub(crate) has_conv2d_decl: bool,
 }
 
-struct CachedModule {
-    library: Library,
+pub(crate) struct CachedModule {
+    pub(crate) library: Library,
     /// Bare AIR module (bitcode wrapper or raw bitcode): decoded once at creation.
-    whole: Option<CachedDecoded>,
+    pub(crate) whole: Option<CachedDecoded>,
     /// Multi-function `.metallib`: lazily decoded per function index (lock-free on hit).
-    slots: Box<[OnceLock<CachedDecoded>]>,
+    pub(crate) slots: Box<[OnceLock<CachedDecoded>]>,
 }
 
 // Compile-time assertion that GarnetxV4Module is safe to share across concurrent worker threads.
@@ -678,7 +688,7 @@ const _: fn() = || {
 };
 
 impl CachedModule {
-    fn parse(bytes: &[u8], budget: &Budget) -> Result<Self, (i32, String)> {
+    pub(crate) fn parse(bytes: &[u8], budget: &Budget) -> Result<Self, (i32, String)> {
         let parsed = metal2vulkan_air::container::parse(bytes)
             .map_err(|e| (GARNETX_RC_REFUSED, e.to_string()))?;
         match parsed {
@@ -763,7 +773,7 @@ impl CachedModule {
         Ok(cd)
     }
 
-    fn select_and_decode(
+    pub(crate) fn select_and_decode(
         &self,
         name: Option<&str>,
         budget: &Budget,
@@ -779,7 +789,7 @@ impl CachedModule {
     }
 }
 
-enum CowCached<'a> {
+pub(crate) enum CowCached<'a> {
     Borrowed(&'a CachedModule),
     Owned(CachedModule),
 }
@@ -793,7 +803,7 @@ impl<'a> CowCached<'a> {
     }
 }
 
-enum LinkedEntry<'a> {
+pub(crate) enum LinkedEntry<'a> {
     Parsed(&'a str, CowCached<'a>),
     RawFallback(&'a str, &'a [u8]),
 }
@@ -815,7 +825,7 @@ fn resolve_raw_linked<'a>(
     Ok(out)
 }
 
-fn resolve_handle_linked<'a>(
+pub(crate) fn resolve_handle_linked<'a>(
     linked_slice: &'a [GarnetxV4LinkedHandle],
 ) -> Result<Vec<LinkedEntry<'a>>, (i32, String)> {
     let mut out = Vec::with_capacity(linked_slice.len());
@@ -847,7 +857,7 @@ fn attach_predecoded_if_needed(
     }
 }
 
-fn populate_linked_library_resolved(
+pub(crate) fn populate_linked_library_resolved(
     linked_entries: &[LinkedEntry<'_>],
     budget: &Budget,
 ) -> Result<Option<(LinkedFunctions, DynamicLibraries)>, (i32, String)> {
@@ -885,7 +895,10 @@ fn populate_linked_library_resolved(
             matched = true;
         }
         for (idx, info) in cm.library.functions().enumerate() {
-            if matches!(info.stage, FunctionStage::Visible | FunctionStage::Exported) {
+            if matches!(
+                info.stage,
+                FunctionStage::Visible | FunctionStage::Exported | FunctionStage::Intersection
+            ) {
                 if seen_fns.insert(info.name.to_owned()) {
                     if let Ok(lfn) = cm.library.function_at(idx as u32) {
                         lf.functions
@@ -970,7 +983,12 @@ fn expand_linked_sources_resolved<'a>(
                     }
                 } else {
                     for (idx, info) in cm.library.functions().enumerate() {
-                        if matches!(info.stage, FunctionStage::Visible | FunctionStage::Exported) {
+                        if matches!(
+                            info.stage,
+                            FunctionStage::Visible
+                                | FunctionStage::Exported
+                                | FunctionStage::Intersection
+                        ) {
                             let fname = info.name.to_owned();
                             if let Ok(lfn) = cm.library.function_at(idx as u32) {
                                 push_fn(fname, lfn)?;
@@ -1012,7 +1030,7 @@ fn push_expanded_linked<'a>(
     }
 }
 
-fn try_emit_matmul2d_from_decoded(
+pub(crate) fn try_emit_matmul2d_from_decoded(
     decoded: &metal2vulkan_air::Decoded,
     entry: Option<&str>,
     prof: &GarnetxV4DeviceProfile,
@@ -1071,7 +1089,7 @@ fn emit_matched_matmul2d(
     Ok((spv, meta))
 }
 
-fn try_emit_conv2d_from_decoded(
+pub(crate) fn try_emit_conv2d_from_decoded(
     decoded: &metal2vulkan_air::Decoded,
     entry: Option<&str>,
     prof: &GarnetxV4DeviceProfile,
@@ -1129,7 +1147,7 @@ fn emit_matched_conv2d(
     Ok((spv, meta))
 }
 
-fn try_emit_marker_from_decoded(
+pub(crate) fn try_emit_marker_from_decoded(
     decoded: &metal2vulkan_air::Decoded,
     entry: &str,
     prof: &GarnetxV4DeviceProfile,
@@ -1246,7 +1264,9 @@ fn translate_stage_core(
     let rt_curves = (options.flags & GARNETX_V4_OPT_RT_CURVES) != 0 && entry_cd.caps.uses_ray_query;
     let rt_motion = (options.flags & GARNETX_V4_OPT_RT_MOTION) != 0 && entry_cd.caps.uses_ray_query;
     let rt_ift = (options.flags & GARNETX_V4_OPT_RT_IFT) != 0 && entry_cd.caps.uses_ray_query;
-    let custom_inputs = wide_buffers || rt_curves || rt_motion || rt_ift;
+    let partial_threadgroups = (options.flags & GARNETX_V4_OPT_PARTIAL_THREADGROUPS) != 0
+        && stage == FunctionStage::Kernel;
+    let custom_inputs = wide_buffers || rt_curves || rt_motion || rt_ift || partial_threadgroups;
     let stage_input = if stage == FunctionStage::Kernel {
         read_stage_input_descriptor(options.vertex_descriptor)?
     } else {
@@ -1276,6 +1296,7 @@ fn translate_stage_core(
         && !wide_buffers
         && !open_cl
         && !no_fold_matmul2d
+        && !partial_threadgroups
         && stage_input.is_none()
         && options.raster_samples == 0
         && linked_entries.is_empty();
@@ -1337,6 +1358,7 @@ fn translate_stage_core(
                     push_expanded_linked(&mut entry_desc, &expanded, &constants);
                     let mut inputs = LoweringInputs::new();
                     inputs.open_cl_mode = open_cl;
+                    inputs.partial_threadgroups = partial_threadgroups;
                     inputs.stage_input = stage_input.clone();
                     let (compiled_res, _) =
                         device.profile().compile_entry(&entry_desc, &inputs, budget);
@@ -1358,6 +1380,7 @@ fn translate_stage_core(
                 inputs.rt_curves = rt_curves;
                 inputs.rt_motion = rt_motion;
                 inputs.rt_ift = rt_ift;
+                inputs.partial_threadgroups = partial_threadgroups;
                 inputs.stage_input = stage_input.clone();
                 if wide_buffers {
                     for idx in 0..31u32 {
@@ -1385,6 +1408,7 @@ fn translate_stage_core(
             inputs.rt_curves = rt_curves;
             inputs.rt_motion = rt_motion;
             inputs.rt_ift = rt_ift;
+            inputs.partial_threadgroups = partial_threadgroups;
             inputs.stage_input = stage_input.clone();
             if wide_buffers {
                 for idx in 0..31u32 {
@@ -1439,6 +1463,7 @@ fn translate_stage_core(
     inputs.rt_curves = rt_curves;
     inputs.rt_motion = rt_motion;
     inputs.rt_ift = rt_ift;
+    inputs.partial_threadgroups = partial_threadgroups;
     inputs.stage_input = stage_input;
     if wide_buffers {
         let pstage = match stage {
@@ -6248,5 +6273,216 @@ entry:
         );
         garnetx_free(vspv4, vlen4);
         garnetx_free(meta4, mlen4);
+    }
+
+    #[test]
+    fn opt_partial_threadgroups_lowers_oblivious_and_observing_kernels() {
+        const PARTIAL_LL: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+@tg = internal addrspace(3) global [64 x i32] undef, align 4
+
+define void @k_oblivious(ptr addrspace(1) %out, i32 %pos) local_unnamed_addr {
+entry:
+  %idx = zext i32 %pos to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx
+  store i32 %pos, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+define void @k_observing(ptr addrspace(1) %out, i32 %pos, i32 %t, i32 %n) local_unnamed_addr {
+entry:
+  %tz = zext i32 %t to i64
+  %pa = getelementptr inbounds [64 x i32], ptr addrspace(3) @tg, i64 0, i64 %tz
+  store i32 %t, ptr addrspace(3) %pa, align 4
+  tail call void @air.wg.barrier(i32 2, i32 1) #0
+  %t1 = add i32 %t, 1
+  %u = urem i32 %t1, %n
+  %uz = zext i32 %u to i64
+  %pu = getelementptr inbounds [64 x i32], ptr addrspace(3) @tg, i64 0, i64 %uz
+  %got = load i32, ptr addrspace(3) %pu, align 4
+  %pz = zext i32 %pos to i64
+  %po = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %pz
+  store i32 %got, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32) #0
+attributes #0 = { convergent mustprogress nounwind willreturn }
+
+!air.kernel = !{!0, !1}
+!air.version = !{!20}
+!air.language_version = !{!21}
+!0 = !{ptr @k_oblivious, !10, !11}
+!1 = !{ptr @k_observing, !10, !12}
+!10 = !{}
+!11 = !{!100, !101}
+!12 = !{!100, !101, !102, !103}
+!100 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!101 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"pos"}
+!102 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
+!103 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}
+!20 = !{i32 2, i32 8, i32 0}
+!21 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+        let bc = assemble_ir_to_bitcode(PARTIAL_LL);
+        let prof = GarnetxV4DeviceProfile::default_radv();
+        let plain_opts = GarnetxV4CompileOptions::default();
+        let partial_opts = GarnetxV4CompileOptions {
+            flags: GARNETX_V4_OPT_PARTIAL_THREADGROUPS,
+            ..GarnetxV4CompileOptions::default()
+        };
+
+        let translate =
+            |entry: &[u8], opts: &GarnetxV4CompileOptions| -> (Vec<u8>, serde_json::Value) {
+                let (mut spv, mut slen) = (ptr::null_mut(), 0usize);
+                let (mut meta, mut mlen) = (ptr::null_mut(), 0usize);
+                let mut err = [0i8; 512];
+                let rc = garnetx_v4_translate_stage(
+                    bc.as_ptr(),
+                    bc.len(),
+                    entry.as_ptr(),
+                    entry.len(),
+                    ptr::null(),
+                    0,
+                    &prof,
+                    opts,
+                    &mut spv,
+                    &mut slen,
+                    &mut meta,
+                    &mut mlen,
+                    err.as_mut_ptr(),
+                    err.len(),
+                );
+                assert_eq!(
+                    rc,
+                    GARNETX_RC_OK,
+                    "translate_stage({}) failed: {}",
+                    String::from_utf8_lossy(entry),
+                    unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+                );
+                let spv_bytes = unsafe { slice::from_raw_parts(spv, slen) }.to_vec();
+                let meta_bytes = unsafe { slice::from_raw_parts(meta, mlen) }.to_vec();
+                garnetx_free(spv, slen);
+                garnetx_free(meta, mlen);
+                check_spv_header_and_val(&spv_bytes);
+                let mj: serde_json::Value =
+                    serde_json::from_slice(&meta_bytes).expect("valid meta JSON");
+                (spv_bytes, mj)
+            };
+
+        // 1. Plain (flag OFF) must leave partial_threadgroups and grid_tiles disabled.
+        let (obl_plain_spv, obl_plain_meta) = translate(b"k_oblivious", &plain_opts);
+        assert_eq!(obl_plain_meta["bind_plan"]["uses_partial_threadgroups"], 0);
+        assert_eq!(obl_plain_meta["bind_plan"]["uses_grid_tiles"], 0);
+
+        let (obs_plain_spv, obs_plain_meta) = translate(b"k_observing", &plain_opts);
+        assert_eq!(obs_plain_meta["bind_plan"]["uses_partial_threadgroups"], 0);
+        assert_eq!(obs_plain_meta["bind_plan"]["uses_grid_tiles"], 0);
+
+        // 2. Flag ON on partition-oblivious kernel -> PartialThreadgroups + GridTiles + DispatchRegion push field.
+        let (obl_ptg_spv, obl_ptg_meta) = translate(b"k_oblivious", &partial_opts);
+        assert_ne!(obl_plain_spv, obl_ptg_spv);
+        assert_eq!(obl_ptg_meta["bind_plan"]["uses_partial_threadgroups"], 1);
+        assert_eq!(obl_ptg_meta["bind_plan"]["uses_grid_tiles"], 1);
+        assert!(obl_ptg_meta["bind_plan"]["stages"][0]["push"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["kind"] == 7)); // RDNA4X_V4_PF_DISPATCH_REGION
+
+        // 3. Flag ON on partition-observing kernel -> PartialThreadgroups (no GridTiles) + DispatchRegion push field.
+        let (obs_ptg_spv, obs_ptg_meta) = translate(b"k_observing", &partial_opts);
+        assert_ne!(obs_plain_spv, obs_ptg_spv);
+        assert_eq!(obs_ptg_meta["bind_plan"]["uses_partial_threadgroups"], 1);
+        assert_eq!(obs_ptg_meta["bind_plan"]["uses_grid_tiles"], 0);
+        assert!(obs_ptg_meta["bind_plan"]["stages"][0]["push"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["kind"] == 7));
+    }
+
+    #[test]
+    fn translate_atomic_float32_add_enables_radv_features_and_validates_spirv() {
+        let ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @k_f32_add(ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %p = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  %old = call float @air.atomic.global.add.f32(ptr addrspace(1) %p, float 1.0, i32 0, i32 0, i32 2, i1 true)
+  %p1 = getelementptr inbounds float, ptr addrspace(1) %out, i64 1
+  store float %old, ptr addrspace(1) %p1, align 4
+  ret void
+}
+
+declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i32, i1)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k_f32_add, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+!air.version = !{!90}
+!air.language_version = !{!91}
+!90 = !{i32 2, i32 8, i32 0}
+!91 = !{!"Metal", i32 3, i32 1, i32 0}
+"#;
+        let bc = assemble_ir_to_bitcode(ll);
+
+        let translate_with = |prof: &GarnetxV4DeviceProfile| -> Vec<u8> {
+            let mut spv: *mut u8 = ptr::null_mut();
+            let mut slen = 0usize;
+            let mut meta: *mut u8 = ptr::null_mut();
+            let mut mlen = 0usize;
+            let mut err = [0 as c_char; 512];
+            let rc = garnetx_v4_translate_stage(
+                bc.as_ptr(),
+                bc.len(),
+                b"k_f32_add".as_ptr(),
+                9,
+                ptr::null(),
+                0,
+                prof,
+                ptr::null(),
+                &mut spv,
+                &mut slen,
+                &mut meta,
+                &mut mlen,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(
+                rc,
+                GARNETX_RC_OK,
+                "{}",
+                unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+            );
+            let spv_bytes = unsafe { slice::from_raw_parts(spv, slen) }.to_vec();
+            garnetx_free(spv, slen);
+            garnetx_free(meta, mlen);
+            check_spv_header_and_val(&spv_bytes);
+            spv_bytes
+        };
+
+        let base_prof = GarnetxV4DeviceProfile::default_radv();
+        let mut float32_prof = base_prof;
+        float32_prof.feature_flags |= device_profile::FEAT_ATOMIC_FLOAT32;
+
+        let (dev, ex) = device_profile::build_device(&float32_prof).expect("atomic float32 device");
+        assert!(dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&metal2vulkan::device::VkFeature::ShaderBufferFloat32AtomicAdd));
+        let (base_dev, base_ex) = device_profile::build_device(&base_prof).expect("base device");
+        assert_ne!(
+            device_profile::profile_fingerprint_bytes(&dev, ex),
+            device_profile::profile_fingerprint_bytes(&base_dev, base_ex)
+        );
+        let _spv = translate_with(&float32_prof);
     }
 }

@@ -6,7 +6,7 @@ use metal2vulkan::library::CompiledFunction;
 use metal2vulkan::pipeline::{
     Axis, BindingSource, ComputePipeline, ComputePipelineMetalInfo, GraphicsState,
     PipelineInterface, PipelineLayout, PrecisionNote, PushField, PushLoc, RenderPipeline,
-    RuntimeDependency, RuntimeFact, SlotClass, SlotInterface, SlotRef, SpecKey,
+    RuntimeDependency, RuntimeFact, SampledType, SlotClass, SlotInterface, SlotRef, SpecKey,
     SpecializationLayout, Stage, StageModule, VertexInputState, VertexStride,
 };
 use metal2vulkan::vk;
@@ -14,8 +14,9 @@ use serde::Serialize;
 
 use crate::air_inspect::AirCapabilitySummary;
 use crate::device_profile::{
-    profile_fingerprint_bytes, GarnetProfileExtras, GarnetxV4DeviceProfile,
-    FEAT_COMPUTE_FULL_SUBGROUPS, FEAT_SUBGROUP_SIZE_CONTROL, GARNETX_ABI_VERSION,
+    profile_fingerprint_bytes, profile_fingerprint_v5_bytes, GarnetProfileExtras,
+    GarnetxV4DeviceProfile, FEAT_COMPUTE_FULL_SUBGROUPS, FEAT_SUBGROUP_SIZE_CONTROL,
+    GARNETX_ABI_VERSION,
 };
 
 fn spirv_uses_group_non_uniform(words: &[u32]) -> bool {
@@ -80,6 +81,8 @@ fn stage_label(stage: vk::ShaderStage) -> &'static str {
         vk::ShaderStage::TESSELLATION_EVALUATION => "tess_eval",
         vk::ShaderStage::FRAGMENT => "fragment",
         vk::ShaderStage::COMPUTE => "compute",
+        vk::ShaderStage::TASK_EXT => "object",
+        vk::ShaderStage::MESH_EXT => "mesh",
         _ => "stage",
     }
 }
@@ -100,6 +103,8 @@ fn vk_stage_to_id(stage: vk::ShaderStage) -> u32 {
         vk::ShaderStage::VERTEX => 0,
         vk::ShaderStage::FRAGMENT => 1,
         vk::ShaderStage::COMPUTE => 2,
+        vk::ShaderStage::TASK_EXT => 3,
+        vk::ShaderStage::MESH_EXT => 4,
         _ => 2,
     }
 }
@@ -224,6 +229,8 @@ pub struct BindPlanV4 {
     pub needs_zero_address: u32,
     pub uses_multi_level_rt: u32,
     pub max_rt_levels: u32,
+    pub uses_partial_threadgroups: u32,
+    pub uses_grid_tiles: u32,
     pub set0: Vec<BindSet0EntryV4>,
     pub constexpr_samplers: Vec<BindConstexprSamplerV4>,
     pub stages: Vec<BindStagePlanV4>,
@@ -493,6 +500,15 @@ fn build_bind_plan(
         }
     }
 
+    let uses_partial_threadgroups = u32::from(
+        deps.iter()
+            .any(|d| matches!(d.fact, RuntimeFact::PartialThreadgroups)),
+    );
+    let uses_grid_tiles = u32::from(
+        deps.iter()
+            .any(|d| matches!(d.fact, RuntimeFact::GridTiles)),
+    );
+
     BindPlanV4 {
         push_window: profile.push_window(),
         push_range_offset,
@@ -504,6 +520,8 @@ fn build_bind_plan(
         needs_zero_address: u32::from(interface_needs_zero_address(interface)),
         uses_multi_level_rt: u32::from(caps.uses_multi_level_rt),
         max_rt_levels: caps.max_rt_levels,
+        uses_partial_threadgroups,
+        uses_grid_tiles,
         set0,
         constexpr_samplers,
         stages: stage_plans,
@@ -548,6 +566,270 @@ pub struct PipelineMetaV4<'a> {
     pub graphics: Option<&'a GraphicsState>,
     pub variant_bits: u32,
     pub bind_plan: BindPlanV4,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v5_runtime_facts: Option<V5RuntimeFacts>,
+}
+
+/// Per-slot runtime fact entry in ABI v5 metadata (`v5_runtime_facts.slots`).
+/// Field names and integer encodings match `src/garnet-metal/garnet_xlate_v5.h`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct V5FactSlot {
+    pub fact: u32,
+    pub stage: u32,
+    pub class: u32,
+    pub index: u32,
+    pub flags: u32,
+}
+
+/// Compact runtime-fact summary emitted in ABI v5 `.meta.json` under `v5_runtime_facts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct V5RuntimeFacts {
+    pub mask: u64,
+    pub color_write_mask: u32,
+    pub tile_imageblock_bytes: u32,
+    pub tile_sized: u32,
+    pub writes_depth: u32,
+    pub reads_barycentric: u32,
+    pub payload_bytes: u32,
+    pub slots: Vec<V5FactSlot>,
+}
+
+const V5_FACT_BIT_SRGB_TEXTURE: u32 = 0;
+const V5_FACT_BIT_SRGB_STORAGE: u32 = 1;
+const V5_FACT_BIT_STORAGE_TEX_FORMAT: u32 = 2;
+const V5_FACT_BIT_CONSTEXPR_SAMPLED: u32 = 3;
+const V5_FACT_BIT_CUBIC_SAMPLER: u32 = 4;
+const V5_FACT_BIT_ANISOTROPIC_SAMPLER: u32 = 5;
+const V5_FACT_BIT_TEXEL_BUFFER_PARTS: u32 = 6;
+const V5_FACT_BIT_TEXTURE_SWIZZLE: u32 = 7;
+const V5_FACT_BIT_CROSS_CLASS_READS: u32 = 8;
+const V5_FACT_BIT_OPENCL_LINE_TEXTURE: u32 = 9;
+const V5_FACT_BIT_SIMDGROUP_EMULATION: u32 = 10;
+const V5_FACT_BIT_FUNCTION_TABLE_RANGE: u32 = 11;
+const V5_FACT_BIT_DEPTH_CLAMP_RANGE: u32 = 12;
+const V5_FACT_BIT_ROTATED_WEIGHTS: u32 = 13;
+const V5_FACT_BIT_AMPLIFICATION_DRAWS: u32 = 14;
+const V5_FACT_BIT_PARTIAL_THREADGROUPS: u32 = 15;
+const V5_FACT_BIT_GRID_TILES: u32 = 16;
+const V5_FACT_BIT_FLAT_GRID: u32 = 17;
+const V5_FACT_BIT_FOLDED_GROUPS: u32 = 18;
+const V5_FACT_BIT_REPLAY_BINDINGS: u32 = 19;
+const V5_FACT_BIT_STENCIL_BIT_DRAWS: u32 = 20;
+const V5_FACT_BIT_ROBUST_STORAGE_BUFFERS: u32 = 21;
+const V5_FACT_BIT_TILE_FUNCTION: u32 = 22;
+const V5_FACT_BIT_IMAGEBLOCK_EXPLICIT: u32 = 23;
+const V5_FACT_BIT_ZEROED_DROPPED_COLORS: u32 = 24;
+const V5_FACT_BIT_QUAD_PRIMITIVE_IDS: u32 = 25;
+const V5_FACT_BIT_PRIVATE_LIST: u32 = 26;
+const V5_FACT_BIT_REGION_VIEWPORTS: u32 = 27;
+
+fn sampled_type_id(st: SampledType) -> u32 {
+    match st {
+        SampledType::Float => 0,
+        SampledType::Uint => 1,
+        SampledType::Sint => 2,
+        SampledType::Uint64 => 3,
+        _ => 0,
+    }
+}
+
+fn push_unique_fact_slot(slots: &mut Vec<V5FactSlot>, fact: u32, slot: SlotRef, flags: u32) {
+    let entry = V5FactSlot {
+        fact,
+        stage: stage_id(slot.stage),
+        class: slot_class_id(slot.class),
+        index: slot.index,
+        flags,
+    };
+    if !slots.iter().any(|s| {
+        s.fact == entry.fact
+            && s.stage == entry.stage
+            && s.class == entry.class
+            && s.index == entry.index
+    }) {
+        slots.push(entry);
+    }
+}
+
+pub fn extract_v5_runtime_facts(
+    deps: &[RuntimeDependency],
+    graphics: Option<&GraphicsState>,
+    interface: &PipelineInterface,
+    explicit_payload_bytes: u32,
+) -> V5RuntimeFacts {
+    let mut facts = V5RuntimeFacts {
+        payload_bytes: explicit_payload_bytes,
+        ..V5RuntimeFacts::default()
+    };
+
+    if let Some(g) = graphics {
+        facts.color_write_mask = g.color_outputs & 0xFF;
+        if g.writes_depth {
+            facts.writes_depth = 1;
+            facts.mask |= 1u64 << V5_FACT_BIT_DEPTH_CLAMP_RANGE;
+        }
+        if g.reads_barycentric_coord {
+            facts.reads_barycentric = 1;
+            facts.mask |= 1u64 << V5_FACT_BIT_ROTATED_WEIGHTS;
+        }
+        if g.reads_primitive_id {
+            facts.mask |= 1u64 << V5_FACT_BIT_QUAD_PRIMITIVE_IDS;
+        }
+        if g.max_vertex_amplification_count > 1 {
+            facts.mask |= 1u64 << V5_FACT_BIT_AMPLIFICATION_DRAWS;
+        }
+    }
+
+    for dep in deps {
+        match dep.fact {
+            RuntimeFact::SrgbTexture { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_SRGB_TEXTURE;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_SRGB_TEXTURE, slot, 0);
+            }
+            RuntimeFact::StorageTextureFormat { slot }
+            | RuntimeFact::StorageTextureNumericType { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_STORAGE_TEX_FORMAT;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_STORAGE_TEX_FORMAT, slot, 0);
+            }
+            RuntimeFact::ConstexprSampled { slot, modes } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_CONSTEXPR_SAMPLED;
+                let packed = (modes[0] as u32 & 0xF)
+                    | ((modes[1] as u32 & 0xF) << 4)
+                    | ((modes[2] as u32 & 0xF) << 8);
+                push_unique_fact_slot(
+                    &mut facts.slots,
+                    V5_FACT_BIT_CONSTEXPR_SAMPLED,
+                    slot,
+                    packed,
+                );
+            }
+            RuntimeFact::CubicSampler { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_CUBIC_SAMPLER;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_CUBIC_SAMPLER, slot, 0);
+            }
+            RuntimeFact::AnisotropicSampler { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_ANISOTROPIC_SAMPLER;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_ANISOTROPIC_SAMPLER, slot, 0);
+            }
+            RuntimeFact::TexelBufferParts { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_TEXEL_BUFFER_PARTS;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_TEXEL_BUFFER_PARTS, slot, 0);
+            }
+            RuntimeFact::TextureSwizzle { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_TEXTURE_SWIZZLE;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_TEXTURE_SWIZZLE, slot, 0);
+            }
+            RuntimeFact::CrossClassReads { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_CROSS_CLASS_READS;
+                let declared = match interface.slots.get(&slot) {
+                    Some(SlotInterface::Texture(t)) => sampled_type_id(t.sampled_type),
+                    _ => 0,
+                };
+                push_unique_fact_slot(
+                    &mut facts.slots,
+                    V5_FACT_BIT_CROSS_CLASS_READS,
+                    slot,
+                    declared,
+                );
+            }
+            RuntimeFact::OpenClLineTexture { slot } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_OPENCL_LINE_TEXTURE;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_OPENCL_LINE_TEXTURE, slot, 0);
+            }
+            RuntimeFact::SimdgroupEmulation { .. } | RuntimeFact::EmulatedSimdgroups => {
+                facts.mask |= 1u64 << V5_FACT_BIT_SIMDGROUP_EMULATION;
+            }
+            RuntimeFact::FunctionTableRange { .. } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_FUNCTION_TABLE_RANGE;
+            }
+            RuntimeFact::DepthClampRange => {
+                facts.mask |= 1u64 << V5_FACT_BIT_DEPTH_CLAMP_RANGE;
+            }
+            RuntimeFact::RotatedWeights => {
+                facts.mask |= 1u64 << V5_FACT_BIT_ROTATED_WEIGHTS;
+            }
+            RuntimeFact::AmplificationDraws { .. } | RuntimeFact::AmplificationCount => {
+                facts.mask |= 1u64 << V5_FACT_BIT_AMPLIFICATION_DRAWS;
+            }
+            RuntimeFact::PartialThreadgroups | RuntimeFact::PartialObjectThreadgroups => {
+                facts.mask |= 1u64 << V5_FACT_BIT_PARTIAL_THREADGROUPS;
+            }
+            RuntimeFact::GridTiles => {
+                facts.mask |= 1u64 << V5_FACT_BIT_GRID_TILES;
+            }
+            RuntimeFact::FlatGrid | RuntimeFact::CallThreadgroups => {
+                facts.mask |= 1u64 << V5_FACT_BIT_FLAT_GRID;
+            }
+            RuntimeFact::FoldedGroups => {
+                facts.mask |= 1u64 << V5_FACT_BIT_FOLDED_GROUPS;
+            }
+            RuntimeFact::ReplayBindings | RuntimeFact::MergedDraws => {
+                facts.mask |= 1u64 << V5_FACT_BIT_REPLAY_BINDINGS;
+            }
+            RuntimeFact::StencilBitDraws => {
+                facts.mask |= 1u64 << V5_FACT_BIT_STENCIL_BIT_DRAWS;
+            }
+            RuntimeFact::RobustStorageBuffers => {
+                facts.mask |= 1u64 << V5_FACT_BIT_ROBUST_STORAGE_BUFFERS;
+            }
+            RuntimeFact::TileFunction => {
+                facts.mask |= 1u64 << V5_FACT_BIT_TILE_FUNCTION;
+            }
+            RuntimeFact::TileImageblock { data_size, .. }
+            | RuntimeFact::AliasedImageblock { data_size } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_IMAGEBLOCK_EXPLICIT;
+                facts.tile_imageblock_bytes = facts.tile_imageblock_bytes.max(data_size);
+            }
+            RuntimeFact::ImageblockSize { cell_bytes } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_IMAGEBLOCK_EXPLICIT;
+                facts.tile_imageblock_bytes = facts.tile_imageblock_bytes.max(cell_bytes);
+            }
+            RuntimeFact::TileThreadgroup { tile_sized } => {
+                if tile_sized {
+                    facts.tile_sized = 1;
+                }
+            }
+            RuntimeFact::ZeroedColor { .. } | RuntimeFact::DroppedColor { .. } => {
+                facts.mask |= 1u64 << V5_FACT_BIT_ZEROED_DROPPED_COLORS;
+            }
+            RuntimeFact::QuadPrimitiveIds => {
+                facts.mask |= 1u64 << V5_FACT_BIT_QUAD_PRIMITIVE_IDS;
+            }
+            RuntimeFact::PrivateList => {
+                facts.mask |= 1u64 << V5_FACT_BIT_PRIVATE_LIST;
+            }
+            RuntimeFact::RegionViewports => {
+                facts.mask |= 1u64 << V5_FACT_BIT_REGION_VIEWPORTS;
+            }
+            RuntimeFact::ObjectThreadgroupArena { payload, .. } => {
+                if let Some(bytes) = payload {
+                    facts.payload_bytes = facts.payload_bytes.max(bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Surface texture slots for bind-time sRGB / extended-range / swizzled-storage detection
+    // under IdentityDomains (where metal2vulkan handles standard sRGB via gpuResourceID views
+    // but GarnetMetal still triggers BGRA10_XR/BGR10_XR/srgb_storage/swizzled_storage variants).
+    for (&slot, iface) in &interface.slots {
+        if let SlotInterface::Texture(tex) = iface {
+            if tex.storage {
+                if tex.sampled_type == SampledType::Float {
+                    facts.mask |= 1u64 << V5_FACT_BIT_SRGB_STORAGE;
+                    push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_SRGB_STORAGE, slot, 0);
+                }
+                facts.mask |= 1u64 << V5_FACT_BIT_TEXTURE_SWIZZLE;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_TEXTURE_SWIZZLE, slot, 1);
+            } else if !tex.depth_compare && tex.sampled_type == SampledType::Float {
+                facts.mask |= 1u64 << V5_FACT_BIT_SRGB_TEXTURE;
+                push_unique_fact_slot(&mut facts.slots, V5_FACT_BIT_SRGB_TEXTURE, slot, 0);
+            }
+        }
+    }
+
+    facts
 }
 
 #[derive(Serialize)]
@@ -633,6 +915,52 @@ pub fn serialize_compute_meta(
         graphics: None,
         variant_bits: pipeline.variant_bits,
         bind_plan,
+        v5_runtime_facts: None,
+    };
+    serde_json::to_vec(&meta).map_err(|e| e.to_string())
+}
+
+pub fn serialize_compute_meta_v5(
+    device: &Device,
+    raw_profile: &GarnetxV4DeviceProfile,
+    pipeline: &ComputePipeline,
+    caps: &AirCapabilitySummary,
+    device_extras: GarnetProfileExtras,
+    kind: &'static str,
+) -> Result<Vec<u8>, String> {
+    let profile = device.profile();
+    let bind_plan = build_bind_plan(
+        profile,
+        raw_profile,
+        caps,
+        &[&pipeline.stage],
+        &pipeline.layout,
+        &pipeline.interface,
+        &pipeline.dependencies,
+        None,
+    );
+    let v5_facts = extract_v5_runtime_facts(&pipeline.dependencies, None, &pipeline.interface, 0);
+    let meta = PipelineMetaV4 {
+        abi_version: GARNETX_ABI_VERSION,
+        kind,
+        profile_fingerprint: hex(&profile_fingerprint_v5_bytes(device, device_extras)),
+        push_window: profile.push_window(),
+        binds_kernel_buffers: profile.binds_kernel_buffers(),
+        private_arena_slot_bytes: extract_private_arena_slot_bytes(&pipeline.dependencies),
+        needs_zero_address: interface_needs_zero_address(&pipeline.interface),
+        uses_multi_level_rt: caps.uses_multi_level_rt,
+        max_rt_levels: caps.max_rt_levels,
+        device_multi_level_rt_enabled: device_extras.multi_level_rt,
+        stages: vec![make_stage_meta(&pipeline.stage, raw_profile)],
+        layout: &pipeline.layout,
+        interface: &pipeline.interface,
+        dependencies: &pipeline.dependencies,
+        metal_info: Some(&pipeline.metal_info),
+        vertex_input: None,
+        graphics: None,
+        variant_bits: pipeline.variant_bits,
+        bind_plan,
+        v5_runtime_facts: Some(v5_facts),
     };
     serde_json::to_vec(&meta).map_err(|e| e.to_string())
 }
@@ -680,6 +1008,63 @@ pub fn serialize_render_meta(
         graphics: Some(&pipeline.graphics),
         variant_bits: pipeline.variant_bits,
         bind_plan,
+        v5_runtime_facts: None,
+    };
+    serde_json::to_vec(&meta).map_err(|e| e.to_string())
+}
+
+pub fn serialize_render_meta_v5(
+    device: &Device,
+    raw_profile: &GarnetxV4DeviceProfile,
+    pipeline: &RenderPipeline,
+    caps: &AirCapabilitySummary,
+    device_extras: GarnetProfileExtras,
+    kind: &'static str,
+    explicit_payload_bytes: u32,
+) -> Result<Vec<u8>, String> {
+    let profile = device.profile();
+    let stage_refs: Vec<&StageModule> = pipeline.stages.iter().collect();
+    let bind_plan = build_bind_plan(
+        profile,
+        raw_profile,
+        caps,
+        &stage_refs,
+        &pipeline.layout,
+        &pipeline.interface,
+        &pipeline.dependencies,
+        Some(&pipeline.vertex_input),
+    );
+    let v5_facts = extract_v5_runtime_facts(
+        &pipeline.dependencies,
+        Some(&pipeline.graphics),
+        &pipeline.interface,
+        explicit_payload_bytes,
+    );
+    let meta = PipelineMetaV4 {
+        abi_version: GARNETX_ABI_VERSION,
+        kind,
+        profile_fingerprint: hex(&profile_fingerprint_v5_bytes(device, device_extras)),
+        push_window: profile.push_window(),
+        binds_kernel_buffers: profile.binds_kernel_buffers(),
+        private_arena_slot_bytes: extract_private_arena_slot_bytes(&pipeline.dependencies),
+        needs_zero_address: interface_needs_zero_address(&pipeline.interface),
+        uses_multi_level_rt: caps.uses_multi_level_rt,
+        max_rt_levels: caps.max_rt_levels,
+        device_multi_level_rt_enabled: device_extras.multi_level_rt,
+        stages: pipeline
+            .stages
+            .iter()
+            .map(|s| make_stage_meta(s, raw_profile))
+            .collect(),
+        layout: &pipeline.layout,
+        interface: &pipeline.interface,
+        dependencies: &pipeline.dependencies,
+        metal_info: None,
+        vertex_input: Some(&pipeline.vertex_input),
+        graphics: Some(&pipeline.graphics),
+        variant_bits: pipeline.variant_bits,
+        bind_plan,
+        v5_runtime_facts: Some(v5_facts),
     };
     serde_json::to_vec(&meta).map_err(|e| e.to_string())
 }
@@ -819,6 +1204,8 @@ fn serialize_wmma_slot_slice_meta(
         needs_zero_address: 0,
         uses_multi_level_rt: 0,
         max_rt_levels: 0,
+        uses_partial_threadgroups: 0,
+        uses_grid_tiles: 0,
         set0,
         constexpr_samplers: Vec::new(),
         stages: vec![BindStagePlanV4 {

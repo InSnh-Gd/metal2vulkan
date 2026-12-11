@@ -2415,3 +2415,90 @@ fn compute_stage_input_descriptor_translates_validates_and_fails_closed() {
         );
     }
 }
+
+#[test]
+fn cycles_metalrt_five_kernels_link_fourteen_intersection_mtlbs_and_validate() {
+    let Ok(dir_str) = std::env::var("GARNET_CYCLES_AIR_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir_str);
+    if !dir.is_dir() {
+        return;
+    }
+    let kernels = [
+        "cycles_metal_integrator_intersect_closest",
+        "cycles_metal_integrator_intersect_dedicated_light",
+        "cycles_metal_integrator_intersect_shadow",
+        "cycles_metal_integrator_intersect_subsurface",
+        "cycles_metal_integrator_intersect_volume_stack",
+    ];
+    let mut isect_files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("air")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("__intersection__"))
+        })
+        .map(|p| {
+            let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+            (stem, std::fs::read(&p).unwrap())
+        })
+        .collect();
+    isect_files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        isect_files.len(),
+        14,
+        "expected all 14 Cycles __intersection__*.air files"
+    );
+
+    let linked_mods: Vec<GarnetxV4LinkedModule> = isect_files
+        .iter()
+        .map(|(sym, data)| GarnetxV4LinkedModule {
+            symbol: sym.as_ptr(),
+            symbol_len: sym.len(),
+            air: data.as_ptr(),
+            air_len: data.len(),
+        })
+        .collect();
+
+    let mut profile = GarnetxV4DeviceProfile::default_radv();
+    profile.feature_flags = (1u64 << 62) - 1;
+    let opts = GarnetxV4CompileOptions {
+        flags: GARNETX_V4_OPT_RT_CURVES | GARNETX_V4_OPT_RT_MOTION | GARNETX_V4_OPT_RT_IFT,
+        ..GarnetxV4CompileOptions::default()
+    };
+
+    for k in kernels {
+        let path = dir.join(format!("{k}.air"));
+        let bytes = std::fs::read(&path).unwrap();
+        let mut spv_ptr = ptr::null_mut();
+        let mut spv_len = 0usize;
+        let mut meta_ptr = ptr::null_mut();
+        let mut meta_len = 0usize;
+        let mut err = [0i8; 1024];
+        let rc = garnetx_v4_translate_stage(
+            bytes.as_ptr(),
+            bytes.len(),
+            k.as_ptr(),
+            k.len(),
+            linked_mods.as_ptr(),
+            linked_mods.len(),
+            &profile,
+            &opts,
+            &mut spv_ptr,
+            &mut spv_len,
+            &mut meta_ptr,
+            &mut meta_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc, GARNETX_RC_OK, "{k} failed: {}", err_str(&err));
+        let spv = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+        run_spirv_val(spv);
+        garnetx_free(spv_ptr, spv_len);
+        garnetx_free(meta_ptr, meta_len);
+    }
+}

@@ -12,6 +12,7 @@ use metal2vulkan::device::{
 use metal2vulkan::vk;
 
 pub const GARNETX_ABI_VERSION: u32 = 4;
+pub const GARNETX_V5_ABI_VERSION: u32 = 5;
 
 pub const FEAT_BUFFER_DEVICE_ADDRESS: u64 = 1 << 0;
 pub const FEAT_SHADER_INT64: u64 = 1 << 1;
@@ -56,8 +57,28 @@ pub const FEAT_INT_DOT_PRODUCT: u64 = 1 << 39;
 /// Inverted opt-out polarity (0 = `ShaderStorageImageMultisample` enabled, default on RDNA 4).
 pub const FEAT_NO_STORAGE_IMAGE_MULTISAMPLE: u64 = 1 << 40;
 pub const FEAT_DYNAMIC_RENDERING_LOCAL_READ: u64 = 1 << 41;
+pub const FEAT_ATOMIC_FLOAT32: u64 = 1 << 42;
+pub const FEAT_ATOMIC_FLOAT32_MINMAX: u64 = 1 << 43;
+pub const FEAT_COMPUTE_DERIVATIVES: u64 = 1 << 44;
+pub const FEAT_MAINTENANCE8: u64 = 1 << 45;
+pub const FEAT_MAXIMAL_RECONVERGENCE: u64 = 1 << 46;
+pub const FEAT_SUBGROUP_UNIFORM_CF: u64 = 1 << 47;
+pub const FEAT_SHADER_FMA: u64 = 1 << 48;
+pub const FEAT_SUBGROUP_ROTATE: u64 = 1 << 49;
+pub const FEAT_WORKGROUP_EXPLICIT_LAYOUT: u64 = 1 << 50;
+pub const FEAT_SHADER_QUAD_CONTROL: u64 = 1 << 51;
+pub const FEAT_ROAA_COLOR: u64 = 1 << 52;
+pub const FEAT_ATTACHMENT_FEEDBACK_LOOP: u64 = 1 << 53;
+pub const FEAT_SHADER_STENCIL_EXPORT: u64 = 1 << 54;
+pub const FEAT_PROVOKING_VERTEX_LAST: u64 = 1 << 55;
+pub const FEAT_BORDER_COLOR_SWIZZLE: u64 = 1 << 56;
+pub const FEAT_DEPTH_CLAMP_CLIP: u64 = 1 << 57;
+pub const FEAT_SHADER_FLOAT64: u64 = 1 << 58;
+pub const FEAT_STORAGE_IO16_PC: u64 = 1 << 59;
+pub const FEAT_ATOMIC_FLOAT16: u64 = 1 << 60;
+pub const FEAT_IMAGE_INT64_ATOMICS: u64 = 1 << 61;
 
-const KNOWN_FEATURE_MASK: u64 = (1 << 42) - 1;
+const KNOWN_FEATURE_MASK: u64 = (1 << 62) - 1;
 const FEAT_MATRIX_MASK: u64 = FEAT_COOPERATIVE_MATRIX
     | FEAT_SHADER_BFLOAT16
     | FEAT_SHADER_FLOAT8
@@ -71,6 +92,8 @@ pub struct GarnetProfileExtras {
     pub multi_level_rt: bool,
     pub matrix_feature_bits: u64,
     pub simd_wmma_disabled: bool,
+    pub feature_flags_hi: u64,
+    pub vk_property_flags: u32,
 }
 
 fn parse_simd_wmma_disabled(val: Option<&std::ffi::OsStr>) -> bool {
@@ -177,6 +200,132 @@ impl GarnetxV4DeviceProfile {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GarnetxV5DeviceProfile {
+    pub struct_size: u32,
+    pub version: u32,
+    pub api_version: u32,
+    pub max_push_constants_size: u32,
+    pub subgroup_size: u32,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    pub max_compute_shared_memory_size: u32,
+    pub max_compute_workgroup_invocations: u32,
+    pub max_compute_workgroup_size_x: u32,
+    pub max_compute_workgroup_size_y: u32,
+    pub max_compute_workgroup_size_z: u32,
+    pub min_storage_buffer_offset_alignment: u32,
+    pub max_storage_buffer_range: u32,
+    pub feature_flags_lo: u64,
+    pub feature_flags_hi: u64,
+    pub vk_property_flags: u32,
+    pub reserved: u32,
+}
+
+impl GarnetxV5DeviceProfile {
+    /// Conservative RDNA 4 / RADV baseline v5 profile matching Mesa RADV Vulkan 1.3+.
+    pub fn default_radv() -> Self {
+        Self::from_v4(&GarnetxV4DeviceProfile::default_radv())
+    }
+
+    /// Promote a v4 device profile to ABI v5 with zeroed extension/property words.
+    pub fn from_v4(v4: &GarnetxV4DeviceProfile) -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            version: GARNETX_V5_ABI_VERSION,
+            api_version: v4.api_version,
+            max_push_constants_size: v4.max_push_constants_size,
+            subgroup_size: v4.subgroup_size,
+            min_subgroup_size: v4.min_subgroup_size,
+            max_subgroup_size: v4.max_subgroup_size,
+            max_compute_shared_memory_size: v4.max_compute_shared_memory_size,
+            max_compute_workgroup_invocations: v4.max_compute_workgroup_invocations,
+            max_compute_workgroup_size_x: v4.max_compute_workgroup_size_x,
+            max_compute_workgroup_size_y: v4.max_compute_workgroup_size_y,
+            max_compute_workgroup_size_z: v4.max_compute_workgroup_size_z,
+            min_storage_buffer_offset_alignment: v4.min_storage_buffer_offset_alignment,
+            max_storage_buffer_range: v4.max_storage_buffer_range,
+            feature_flags_lo: v4.feature_flags,
+            feature_flags_hi: 0,
+            vk_property_flags: 0,
+            reserved: 0,
+        }
+    }
+
+    /// Lower to the equivalent v4 profile view (after validating v5-specific fields).
+    pub fn to_v4(&self) -> GarnetxV4DeviceProfile {
+        GarnetxV4DeviceProfile {
+            struct_size: size_of::<GarnetxV4DeviceProfile>() as u32,
+            version: GARNETX_ABI_VERSION,
+            api_version: self.api_version,
+            max_push_constants_size: self.max_push_constants_size,
+            subgroup_size: self.subgroup_size,
+            min_subgroup_size: self.min_subgroup_size,
+            max_subgroup_size: self.max_subgroup_size,
+            max_compute_shared_memory_size: self.max_compute_shared_memory_size,
+            max_compute_workgroup_invocations: self.max_compute_workgroup_invocations,
+            max_compute_workgroup_size_x: self.max_compute_workgroup_size_x,
+            max_compute_workgroup_size_y: self.max_compute_workgroup_size_y,
+            max_compute_workgroup_size_z: self.max_compute_workgroup_size_z,
+            min_storage_buffer_offset_alignment: self.min_storage_buffer_offset_alignment,
+            max_storage_buffer_range: self.max_storage_buffer_range,
+            feature_flags: self.feature_flags_lo,
+            reserved: 0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.struct_size as usize != size_of::<Self>() {
+            return Err(format!(
+                "GarnetxV5DeviceProfile struct_size {} != expected {}",
+                self.struct_size,
+                size_of::<Self>()
+            ));
+        }
+        if self.version != GARNETX_V5_ABI_VERSION {
+            return Err(format!(
+                "GarnetxV5DeviceProfile version {} != expected {}",
+                self.version, GARNETX_V5_ABI_VERSION
+            ));
+        }
+        if self.reserved != 0 {
+            return Err("GarnetxV5DeviceProfile reserved field must be 0".to_owned());
+        }
+        if (self.feature_flags_lo & !KNOWN_FEATURE_MASK) != 0 {
+            return Err(format!(
+                "GarnetxV5DeviceProfile contains unknown feature_flags_lo bits {:#x}",
+                self.feature_flags_lo & !KNOWN_FEATURE_MASK
+            ));
+        }
+        if self.feature_flags_hi != 0 {
+            return Err(format!(
+                "GarnetxV5DeviceProfile contains unknown feature_flags_hi bits {:#x}",
+                self.feature_flags_hi
+            ));
+        }
+        if self.vk_property_flags != 0 {
+            return Err(format!(
+                "GarnetxV5DeviceProfile contains unknown vk_property_flags bits {:#x}",
+                self.vk_property_flags
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Build a validated `DeviceDescription` and `Device` from `GarnetxV5DeviceProfile`.
+pub fn build_device_v5(
+    profile: &GarnetxV5DeviceProfile,
+) -> Result<(Device, GarnetProfileExtras), String> {
+    profile.validate()?;
+    let v4 = profile.to_v4();
+    let (device, mut extras) = build_device(&v4)?;
+    extras.feature_flags_hi = profile.feature_flags_hi;
+    extras.vk_property_flags = profile.vk_property_flags;
+    Ok((device, extras))
+}
+
 fn decode_api_version(raw: u32) -> ApiVersion {
     if raw == 0 {
         return ApiVersion::V1_3;
@@ -246,11 +395,14 @@ fn build_device_with_simd_wmma_override(
         VkFeature::ImageCubeArray,
         VkFeature::IndependentBlend,
         VkFeature::DualSrcBlend,
+        VkFeature::LogicOp,
+        VkFeature::AlphaToOne,
         VkFeature::SampleRateShading,
         VkFeature::DepthClamp,
         VkFeature::FillModeNonSolid,
         VkFeature::ShaderClipDistance,
         VkFeature::ShaderCullDistance,
+        VkFeature::ShaderTessellationAndGeometryPointSize,
         VkFeature::ShaderOutputLayer,
         VkFeature::ShaderOutputViewportIndex,
         VkFeature::MultiViewport,
@@ -267,6 +419,7 @@ fn build_device_with_simd_wmma_override(
         VkFeature::ShaderDemoteToHelperInvocation,
         VkFeature::ShaderTerminateInvocation,
         VkFeature::ExtendedDynamicState,
+        VkFeature::ExtendedDynamicState2,
         VkFeature::RobustImageAccess,
         VkFeature::ShaderUniformBufferArrayDynamicIndexing,
         VkFeature::ShaderSampledImageArrayDynamicIndexing,
@@ -417,6 +570,11 @@ fn build_device_with_simd_wmma_override(
                 api,
                 VkFeature::MultiLevelAccelerationStructureAmdx,
             );
+        }
+    }
+    if (f & FEAT_MESH_SHADER) != 0 {
+        for feat in [VkFeature::TaskShader, VkFeature::MeshShader] {
+            enable_feature(&mut features, &mut extensions, api, feat);
         }
     }
     if (f & FEAT_TESSELLATION) != 0 {
@@ -575,6 +733,133 @@ fn build_device_with_simd_wmma_override(
                 VkFeature::ShaderBFloat16CooperativeMatrix,
             );
         }
+    }
+
+    const EXTENDED_FEATURES: &[(u64, &[VkFeature])] = &[
+        (
+            FEAT_ATOMIC_FLOAT32,
+            &[
+                VkFeature::ShaderBufferFloat32Atomics,
+                VkFeature::ShaderBufferFloat32AtomicAdd,
+                VkFeature::ShaderSharedFloat32Atomics,
+                VkFeature::ShaderSharedFloat32AtomicAdd,
+                VkFeature::ShaderImageFloat32Atomics,
+                VkFeature::ShaderImageFloat32AtomicAdd,
+            ],
+        ),
+        (
+            FEAT_ATOMIC_FLOAT32_MINMAX,
+            &[
+                VkFeature::ShaderBufferFloat32AtomicMinMax,
+                VkFeature::ShaderSharedFloat32AtomicMinMax,
+                VkFeature::ShaderImageFloat32AtomicMinMax,
+            ],
+        ),
+        (
+            FEAT_COMPUTE_DERIVATIVES,
+            &[
+                VkFeature::ComputeDerivativeGroupLinear,
+                VkFeature::ComputeDerivativeGroupQuads,
+            ],
+        ),
+        (FEAT_MAINTENANCE8, &[VkFeature::Maintenance8]),
+        (
+            FEAT_MAXIMAL_RECONVERGENCE,
+            &[VkFeature::ShaderMaximalReconvergence],
+        ),
+        (
+            FEAT_SUBGROUP_UNIFORM_CF,
+            &[VkFeature::ShaderSubgroupUniformControlFlow],
+        ),
+        (
+            FEAT_SHADER_FMA,
+            &[VkFeature::ShaderFmaFloat32, VkFeature::ShaderFmaFloat16],
+        ),
+        (
+            FEAT_SUBGROUP_ROTATE,
+            &[
+                VkFeature::ShaderSubgroupRotate,
+                VkFeature::ShaderSubgroupRotateClustered,
+            ],
+        ),
+        (
+            FEAT_WORKGROUP_EXPLICIT_LAYOUT,
+            &[
+                VkFeature::WorkgroupMemoryExplicitLayout,
+                VkFeature::WorkgroupMemoryExplicitLayout8BitAccess,
+                VkFeature::WorkgroupMemoryExplicitLayout16BitAccess,
+                VkFeature::WorkgroupMemoryExplicitLayoutScalarBlockLayout,
+            ],
+        ),
+        (
+            FEAT_ROAA_COLOR,
+            &[VkFeature::RasterizationOrderColorAttachmentAccess],
+        ),
+        (
+            FEAT_ATTACHMENT_FEEDBACK_LOOP,
+            &[VkFeature::AttachmentFeedbackLoopLayout],
+        ),
+        (
+            FEAT_PROVOKING_VERTEX_LAST,
+            &[VkFeature::ProvokingVertexLast],
+        ),
+        (
+            FEAT_BORDER_COLOR_SWIZZLE,
+            &[
+                VkFeature::BorderColorSwizzle,
+                VkFeature::BorderColorSwizzleFromImage,
+            ],
+        ),
+        (
+            FEAT_DEPTH_CLAMP_CLIP,
+            &[VkFeature::DepthClampControl, VkFeature::DepthClipEnable],
+        ),
+        (FEAT_SHADER_FLOAT64, &[VkFeature::ShaderFloat64]),
+        (
+            FEAT_STORAGE_IO16_PC,
+            &[
+                VkFeature::StorageInputOutput16,
+                VkFeature::StoragePushConstant8,
+                VkFeature::StoragePushConstant16,
+            ],
+        ),
+    ];
+    for &(flag, feats) in EXTENDED_FEATURES {
+        if (f & flag) != 0 {
+            for &feat in feats {
+                enable_feature(&mut features, &mut extensions, api, feat);
+            }
+        }
+    }
+    if (f & FEAT_SHADER_QUAD_CONTROL) != 0 && (f & FEAT_MAXIMAL_RECONVERGENCE) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderQuadControl,
+        );
+    }
+    if (f & FEAT_SHADER_STENCIL_EXPORT) != 0 {
+        enable_extension(&mut extensions, api, VkExtension::ExtShaderStencilExport);
+    }
+    if (f & FEAT_ATOMIC_FLOAT16) != 0 && (f & FEAT_SHADER_FLOAT16) != 0 {
+        for feat in [
+            VkFeature::ShaderBufferFloat16Atomics,
+            VkFeature::ShaderBufferFloat16AtomicAdd,
+            VkFeature::ShaderSharedFloat16Atomics,
+            VkFeature::ShaderSharedFloat16AtomicAdd,
+            VkFeature::ShaderSharedFloat16AtomicMinMax,
+        ] {
+            enable_feature(&mut features, &mut extensions, api, feat);
+        }
+    }
+    if (f & FEAT_IMAGE_INT64_ATOMICS) != 0 && (f & FEAT_SHADER_INT64) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderImageInt64Atomics,
+        );
     }
 
     desc.features = features;
@@ -774,6 +1059,9 @@ fn build_device_with_simd_wmma_override(
     sg.supported_stages = vk::ShaderStageFlags::VERTEX
         | vk::ShaderStageFlags::FRAGMENT
         | vk::ShaderStageFlags::COMPUTE;
+    if (f & FEAT_MESH_SHADER) != 0 {
+        sg.supported_stages |= vk::ShaderStageFlags::TASK_EXT | vk::ShaderStageFlags::MESH_EXT;
+    }
     sg.supported_operations = vk::SubgroupFeatureFlags::BASIC
         | vk::SubgroupFeatureFlags::VOTE
         | vk::SubgroupFeatureFlags::ARITHMETIC
@@ -844,6 +1132,8 @@ fn build_device_with_simd_wmma_override(
         multi_level_rt: (f & FEAT_MULTI_LEVEL_RT) != 0,
         matrix_feature_bits: f & FEAT_MATRIX_MASK,
         simd_wmma_disabled: no_simd_wmma,
+        feature_flags_hi: 0,
+        vk_property_flags: 0,
     };
     let device = Device::from_queries(desc, DevicePolicy::default()).map_err(|e| e.to_string())?;
     Ok((device, extras))
@@ -875,6 +1165,20 @@ pub fn profile_fingerprint_bytes(device: &Device, extras: GarnetProfileExtras) -
     profile_fingerprint_with_wmma_version(device, extras, garnet_wmma_spv::WMMA_VERSION)
 }
 
+/// Computes the 32-byte ABI v5 device profile fingerprint, folding the v4 profile fingerprint
+/// together with ABI v5 extension/property words.
+pub fn profile_fingerprint_v5_bytes(device: &Device, extras: GarnetProfileExtras) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let v4 = profile_fingerprint_bytes(device, extras);
+    let mut hasher = Sha256::new();
+    hasher.update(b"garnetx-v5-profile\0");
+    hasher.update(GARNETX_V5_ABI_VERSION.to_le_bytes());
+    hasher.update(v4);
+    hasher.update(extras.feature_flags_hi.to_le_bytes());
+    hasher.update(extras.vk_property_flags.to_le_bytes());
+    hasher.finalize().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,9 +1200,10 @@ mod tests {
             "WMMA_VERSION must fold into fingerprint"
         );
 
-        // Each extended feature bit (31..=41) must validate and yield a distinct fingerprint.
+        // Each extended feature bit (17, 31..=61) must validate and yield a distinct fingerprint.
         let mut seen = vec![fp_base];
         for bit in [
+            FEAT_MESH_SHADER,
             FEAT_COOPERATIVE_MATRIX,
             FEAT_SHADER_BFLOAT16,
             FEAT_SHADER_FLOAT8,
@@ -910,6 +1215,26 @@ mod tests {
             FEAT_INT_DOT_PRODUCT,
             FEAT_NO_STORAGE_IMAGE_MULTISAMPLE,
             FEAT_DYNAMIC_RENDERING_LOCAL_READ,
+            FEAT_ATOMIC_FLOAT32,
+            FEAT_ATOMIC_FLOAT32_MINMAX,
+            FEAT_COMPUTE_DERIVATIVES,
+            FEAT_MAINTENANCE8,
+            FEAT_MAXIMAL_RECONVERGENCE,
+            FEAT_SUBGROUP_UNIFORM_CF,
+            FEAT_SHADER_FMA,
+            FEAT_SUBGROUP_ROTATE,
+            FEAT_WORKGROUP_EXPLICIT_LAYOUT,
+            FEAT_MAXIMAL_RECONVERGENCE | FEAT_SHADER_QUAD_CONTROL,
+            FEAT_ROAA_COLOR,
+            FEAT_ATTACHMENT_FEEDBACK_LOOP,
+            FEAT_SHADER_STENCIL_EXPORT,
+            FEAT_PROVOKING_VERTEX_LAST,
+            FEAT_BORDER_COLOR_SWIZZLE,
+            FEAT_DEPTH_CLAMP_CLIP,
+            FEAT_SHADER_FLOAT64,
+            FEAT_STORAGE_IO16_PC,
+            FEAT_ATOMIC_FLOAT16,
+            FEAT_IMAGE_INT64_ATOMICS,
             FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8,
         ] {
             let mut p = base_p;
@@ -923,9 +1248,50 @@ mod tests {
             seen.push(fp);
         }
 
-        // Unknown feature bits above bit 41 remain rejected.
+        // All 62 known feature bits enabled together must succeed and satisfy Device::from_queries.
+        let mut all_p = base_p;
+        all_p.feature_flags = KNOWN_FEATURE_MASK;
+        let (all_dev, all_ex) = build_device(&all_p).expect("all 62 feature bits must validate");
+        assert!(all_dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::TaskShader));
+        assert!(all_dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::MeshShader));
+        assert!(all_dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderBufferFloat32AtomicAdd));
+        assert!(all_dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderBufferFloat16AtomicAdd));
+        assert!(all_dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderImageInt64Atomics));
+        assert!(all_dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderQuadControl));
+        assert!(all_dev
+            .profile()
+            .enabled()
+            .extensions
+            .contains(&VkExtension::ExtShaderStencilExport));
+        assert!(!seen.contains(&profile_fingerprint_bytes(&all_dev, all_ex)));
+
+        // Unknown feature bits above bit 61 remain rejected.
         let mut bad = base_p;
-        bad.feature_flags |= 1u64 << 42;
+        bad.feature_flags |= 1u64 << 62;
         assert!(bad.validate().is_err());
     }
 
@@ -1039,5 +1405,23 @@ mod tests {
             fp_on, fp_off,
             "kill-switch must invalidate cache fingerprint"
         );
+    }
+
+    #[test]
+    fn baseline_radv_profile_enables_logic_op_and_core_opengl_features() {
+        let p = GarnetxV4DeviceProfile::default_radv();
+        let (dev, _) = build_device(&p).expect("default RADV profile");
+        let enabled = &dev.profile().enabled().features;
+        for feat in [
+            VkFeature::LogicOp,
+            VkFeature::AlphaToOne,
+            VkFeature::ExtendedDynamicState2,
+            VkFeature::ShaderTessellationAndGeometryPointSize,
+        ] {
+            assert!(
+                enabled.contains(&feat),
+                "default RADV profile must enable {feat:?}"
+            );
+        }
     }
 }
