@@ -394,6 +394,10 @@ pub enum VkFeature {
     /// `VK_KHR_shader_bfloat16`'s `shaderBFloat16CooperativeMatrix`: bfloat16 elements in
     /// cooperative matrices (`SPV_KHR_bfloat16`, `BFloat16CooperativeMatrixKHR`).
     ShaderBFloat16CooperativeMatrix,
+    /// `VK_EXT_shader_float8`'s `shaderFloat8CooperativeMatrix`: 8-bit float (`Float8E4M3EXT` /
+    /// `Float8E5M2EXT`) elements in cooperative matrices (`SPV_EXT_float8`,
+    /// `Float8CooperativeMatrixEXT`).
+    ShaderFloat8CooperativeMatrix,
 }
 
 /// A Vulkan device extension the new core can require.

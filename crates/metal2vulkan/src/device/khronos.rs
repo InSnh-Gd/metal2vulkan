@@ -1585,6 +1585,10 @@ pub(super) const FEATURE_MEMBERS: &[(&str, VkFeature)] = {
         ("shaderFmaFloat16", F::ShaderFmaFloat16),
         ("shaderFmaFloat32", F::ShaderFmaFloat32),
         ("shaderFloat8", F::ShaderFloat8),
+        (
+            "shaderFloat8CooperativeMatrix",
+            F::ShaderFloat8CooperativeMatrix,
+        ),
         ("synchronization2", F::Synchronization2),
         ("extendedDynamicState", F::ExtendedDynamicState),
         ("extendedDynamicState2", F::ExtendedDynamicState2),

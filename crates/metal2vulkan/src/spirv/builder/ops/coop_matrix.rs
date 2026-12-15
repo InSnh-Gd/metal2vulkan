@@ -70,10 +70,18 @@ impl FunctionBuilder<'_> {
             return Err(err(op, OperandRule::Class(class)));
         }
         let pointee_ok = match self.mb().types().get(pointee)? {
-            Type::Int { .. } | Type::Float { .. } | Type::BFloat16 => true,
+            Type::Int { .. }
+            | Type::Float { .. }
+            | Type::BFloat16
+            | Type::Float8E4M3
+            | Type::Float8E5M2 => true,
             Type::Vector { elem, .. } => matches!(
                 self.mb().types().get(*elem)?,
-                Type::Int { .. } | Type::Float { .. } | Type::BFloat16
+                Type::Int { .. }
+                    | Type::Float { .. }
+                    | Type::BFloat16
+                    | Type::Float8E4M3
+                    | Type::Float8E5M2
             ),
             _ => false,
         };

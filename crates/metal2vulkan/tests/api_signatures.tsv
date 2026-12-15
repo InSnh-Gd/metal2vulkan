@@ -9249,6 +9249,7 @@ variant	metal2vulkan::device::VkFeature::ShaderDrawParameters	ShaderDrawParamete
 variant	metal2vulkan::device::VkFeature::ShaderFloat16	ShaderFloat16
 variant	metal2vulkan::device::VkFeature::ShaderFloat64	ShaderFloat64
 variant	metal2vulkan::device::VkFeature::ShaderFloat8	ShaderFloat8
+variant	metal2vulkan::device::VkFeature::ShaderFloat8CooperativeMatrix	ShaderFloat8CooperativeMatrix
 variant	metal2vulkan::device::VkFeature::ShaderFmaFloat16	ShaderFmaFloat16
 variant	metal2vulkan::device::VkFeature::ShaderFmaFloat32	ShaderFmaFloat32
 variant	metal2vulkan::device::VkFeature::ShaderImageFloat32AtomicAdd	ShaderImageFloat32AtomicAdd

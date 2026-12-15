@@ -917,6 +917,7 @@ feature_sources! { c, x;
     ShaderFmaFloat16 => on(c.shader_fma.shader_fma_float16);
     ShaderFmaFloat32 => on(c.shader_fma.shader_fma_float32);
     ShaderFloat8 => on(c.shader_float8.shader_float8);
+    ShaderFloat8CooperativeMatrix => on(c.shader_float8.shader_float8_cooperative_matrix);
     CooperativeMatrix => on(c.cooperative_matrix.cooperative_matrix);
     ShaderBFloat16Type => on(c.shader_bfloat16.shader_bfloat16_type);
     ShaderBFloat16CooperativeMatrix => on(c.shader_bfloat16.shader_bfloat16_cooperative_matrix);

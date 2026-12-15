@@ -1775,7 +1775,7 @@ fn finish(
     // The threadgroup arena's words, now that every access and the tier are known.
     access::local::choose_words(&mut cx, tier);
     // Plan `2×2` `8×8` -> `16×16×16` Wave32 WMMA coalescing when supported by the target profile.
-    simd::wmma_coalesce::plan(&mut cx, &sel.strategy, &slots, tier);
+    simd::wmma_coalesce::plan(&mut cx, &sel.strategy, &slots, tier, m);
     let requirement = if cx.families.simd.quad_free {
         subgroup::quad_requirement(stage, &p.fields().subgroup)
     } else {

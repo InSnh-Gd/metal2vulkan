@@ -991,6 +991,7 @@ codec_enum! {
         CooperativeMatrix,
         ShaderBFloat16Type,
         ShaderBFloat16CooperativeMatrix,
+        ShaderFloat8CooperativeMatrix,
     }
     VkExtension {
         ExtRobustness2, ExtImageRobustness, ExtShaderAtomicFloat, ExtShaderAtomicFloat2,

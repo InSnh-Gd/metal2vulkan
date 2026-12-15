@@ -36,9 +36,20 @@ impl FunctionBuilder<'_> {
                 }
                 let mut total = 0u32;
                 for (i, t) in part_tys.iter().enumerate() {
-                    let n = match self.num_of(*t)? {
-                        Some(x) if x.elem == elem => x.n,
-                        _ => return Err(err(OP, OperandRule::Mismatch(index(i)))),
+                    let n = if *t == elem {
+                        1
+                    } else if let Type::Vector {
+                        elem: sub_elem,
+                        len: sub_len,
+                    } = self.mb().types().get(*t)?
+                    {
+                        if *sub_elem == elem {
+                            *sub_len
+                        } else {
+                            return Err(err(OP, OperandRule::Mismatch(index(i))));
+                        }
+                    } else {
+                        return Err(err(OP, OperandRule::Mismatch(index(i))));
                     };
                     total += u32::from(n);
                 }

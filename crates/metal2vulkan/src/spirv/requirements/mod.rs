@@ -449,7 +449,7 @@ impl Deriver<'_> {
                 continue;
             }
             match self.ty(t)? {
-                Type::Int { width: 8, .. } => out.w8 = true,
+                Type::Int { width: 8, .. } | Type::Float8E4M3 | Type::Float8E5M2 => out.w8 = true,
                 Type::Int { width: 16, .. } | Type::Float { width: 16 } | Type::BFloat16 => {
                     out.w16 = true
                 }
@@ -510,15 +510,28 @@ impl Deriver<'_> {
                     self.ext(SpirvExtension::KhrBfloat16);
                     self.feat(VkFeature::ShaderBFloat16Type);
                 }
+                Type::Float8E4M3 | Type::Float8E5M2 => {
+                    self.cap(Cap::Float8EXT);
+                    self.ext(SpirvExtension::ExtFloat8);
+                    self.feat(VkFeature::ShaderFloat8);
+                }
                 Type::CoopMatrix(cm) => {
                     self.cap(Cap::CooperativeMatrixKHR);
                     self.ext(SpirvExtension::KhrCooperativeMatrix);
                     self.feat(VkFeature::CooperativeMatrix);
                     self.vulkan_memory_model = true;
-                    if matches!(self.ty(cm.elem)?, Type::BFloat16) {
-                        self.cap(Cap::BFloat16CooperativeMatrixKHR);
-                        self.ext(SpirvExtension::KhrBfloat16);
-                        self.feat(VkFeature::ShaderBFloat16CooperativeMatrix);
+                    match self.ty(cm.elem)? {
+                        Type::BFloat16 => {
+                            self.cap(Cap::BFloat16CooperativeMatrixKHR);
+                            self.ext(SpirvExtension::KhrBfloat16);
+                            self.feat(VkFeature::ShaderBFloat16CooperativeMatrix);
+                        }
+                        Type::Float8E4M3 | Type::Float8E5M2 => {
+                            self.cap(Cap::Float8CooperativeMatrixEXT);
+                            self.ext(SpirvExtension::ExtFloat8);
+                            self.feat(VkFeature::ShaderFloat8CooperativeMatrix);
+                        }
+                        _ => {}
                     }
                 }
                 Type::RuntimeArray { stride: None, .. } => {

@@ -1358,6 +1358,8 @@ impl Ser<'_> {
             }
             Type::Float { width } => w.inst(Op::TypeFloat, &[id, u32::from(*width)]),
             Type::BFloat16 => w.inst(Op::TypeFloat, &[id, 16, 0]),
+            Type::Float8E4M3 => w.inst(Op::TypeFloat, &[id, 8, 4214]),
+            Type::Float8E5M2 => w.inst(Op::TypeFloat, &[id, 8, 4215]),
             Type::CoopMatrix(cm) => w.inst(
                 Op::TypeCooperativeMatrixKHR,
                 &[

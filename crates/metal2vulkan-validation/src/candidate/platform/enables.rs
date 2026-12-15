@@ -1161,6 +1161,8 @@ members! {
     ShaderFma.shader_fma.shader_fma_float16 => Some(F::ShaderFmaFloat16);
     ShaderFma.shader_fma.shader_fma_float32 => Some(F::ShaderFmaFloat32);
     ShaderFloat8.shader_float8.shader_float8 => Some(F::ShaderFloat8);
+    ShaderFloat8.shader_float8.shader_float8_cooperative_matrix =>
+        Some(F::ShaderFloat8CooperativeMatrix);
     CooperativeMatrix.cooperative_matrix.cooperative_matrix => Some(F::CooperativeMatrix);
     ShaderBfloat16.shader_bfloat16.shader_bfloat16_type => Some(F::ShaderBFloat16Type);
     ShaderBfloat16.shader_bfloat16.shader_bfloat16_cooperative_matrix =>

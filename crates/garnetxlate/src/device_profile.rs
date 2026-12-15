@@ -734,6 +734,22 @@ fn build_device_with_simd_wmma_override(
             );
         }
     }
+    if (f & FEAT_SHADER_FLOAT8) != 0 {
+        enable_feature(
+            &mut features,
+            &mut extensions,
+            api,
+            VkFeature::ShaderFloat8,
+        );
+        if (f & FEAT_COOPERATIVE_MATRIX) != 0 && !no_simd_wmma {
+            enable_feature(
+                &mut features,
+                &mut extensions,
+                api,
+                VkFeature::ShaderFloat8CooperativeMatrix,
+            );
+        }
+    }
 
     const EXTENDED_FEATURES: &[(u64, &[VkFeature])] = &[
         (
@@ -1356,7 +1372,7 @@ mod tests {
         assert!(parse_simd_wmma_disabled(Some(OsStr::new("1"))));
 
         let mut p = GarnetxV4DeviceProfile::default_radv();
-        p.feature_flags |= FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16;
+        p.feature_flags |= FEAT_COOPERATIVE_MATRIX | FEAT_SHADER_BFLOAT16 | FEAT_SHADER_FLOAT8;
 
         let (dev_on, ex_on) =
             build_device_with_simd_wmma_override(&p, parse_simd_wmma_disabled(None))
@@ -1377,6 +1393,16 @@ mod tests {
             .enabled()
             .features
             .contains(&VkFeature::ShaderBFloat16CooperativeMatrix));
+        assert!(dev_on
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderFloat8));
+        assert!(dev_on
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderFloat8CooperativeMatrix));
         let fp_on = profile_fingerprint_bytes(&dev_on, ex_on);
 
         let (dev_off, ex_off) = build_device_with_simd_wmma_override(
@@ -1400,6 +1426,16 @@ mod tests {
             .enabled()
             .features
             .contains(&VkFeature::ShaderBFloat16Type));
+        assert!(!dev_off
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderFloat8CooperativeMatrix));
+        assert!(dev_off
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::ShaderFloat8));
         let fp_off = profile_fingerprint_bytes(&dev_off, ex_off);
         assert_ne!(
             fp_on, fp_off,

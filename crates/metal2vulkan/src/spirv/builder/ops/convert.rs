@@ -83,13 +83,33 @@ impl FunctionBuilder<'_> {
             | ConvOp::SConvert
             | ConvOp::FConvert => {
                 let from_ty = self.value_ty(a)?;
-                let bf16_fconvert = op == ConvOp::FConvert
-                    && matches!(
-                        (self.mb().types().get(from_ty)?, self.mb().types().get(to)?),
-                        (Type::BFloat16, Type::Float { width: 32 })
-                            | (Type::Float { width: 32 }, Type::BFloat16)
-                    );
-                if !bf16_fconvert {
+                let alt_float_fconvert = op == ConvOp::FConvert && {
+                    let unwrap_vec = |tid: TypeId| -> BResult<(Type, u8)> {
+                        match self.mb().types().get(tid)? {
+                            Type::Vector { elem, len } => {
+                                Ok((self.mb().types().get(*elem)?.clone(), *len))
+                            }
+                            other => Ok((other.clone(), 1)),
+                        }
+                    };
+                    let (ft, fn_) = unwrap_vec(from_ty)?;
+                    let (tt, tn) = unwrap_vec(to)?;
+                    fn_ == tn
+                        && matches!(
+                            (&ft, &tt),
+                            (Type::BFloat16, Type::Float { width: 32 })
+                                | (Type::Float { width: 32 }, Type::BFloat16)
+                                | (
+                                    Type::Float8E4M3 | Type::Float8E5M2,
+                                    Type::Float { width: 16 | 32 }
+                                )
+                                | (
+                                    Type::Float { width: 16 | 32 },
+                                    Type::Float8E4M3 | Type::Float8E5M2
+                                )
+                        )
+                };
+                if !alt_float_fconvert {
                     let from_float = matches!(
                         op,
                         ConvOp::ConvertFToU | ConvOp::ConvertFToS | ConvOp::FConvert
@@ -259,12 +279,39 @@ impl FunctionBuilder<'_> {
         if self.is_psb_ptr(ty)? {
             return Ok(Some(Cast::Ptr));
         }
-        if matches!(self.mb().types().get(ty)?, Type::BFloat16) {
-            return Ok(Some(Cast::Num {
-                bits: 16,
-                int: false,
-                n: 1,
-            }));
+        match self.mb().types().get(ty)? {
+            Type::BFloat16 => {
+                return Ok(Some(Cast::Num {
+                    bits: 16,
+                    int: false,
+                    n: 1,
+                }));
+            }
+            Type::Float8E4M3 | Type::Float8E5M2 => {
+                return Ok(Some(Cast::Num {
+                    bits: 8,
+                    int: false,
+                    n: 1,
+                }));
+            }
+            Type::Vector { elem, len } => match self.mb().types().get(*elem)? {
+                Type::BFloat16 => {
+                    return Ok(Some(Cast::Num {
+                        bits: 16 * u32::from(*len),
+                        int: false,
+                        n: *len,
+                    }));
+                }
+                Type::Float8E4M3 | Type::Float8E5M2 => {
+                    return Ok(Some(Cast::Num {
+                        bits: 8 * u32::from(*len),
+                        int: false,
+                        n: *len,
+                    }));
+                }
+                _ => {}
+            },
+            _ => {}
         }
         Ok(match self.num_of(ty)? {
             Some(x) if !x.is_bool() => Some(Cast::Num {
