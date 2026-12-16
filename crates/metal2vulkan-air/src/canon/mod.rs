@@ -821,6 +821,7 @@ pub fn specialize_dynamic(
         unrolled_alloca = true;
     }
     if unrolled_alloca {
+        body = unroll::merge_linear_blocks(body, m)?;
         let (forwarded, changed) = forward::forward(body, &mut parts, &params, m)?;
         body = if changed {
             let solved = solve(&forwarded, &mut parts, &fcs, &name, m)?;

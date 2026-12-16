@@ -2318,3 +2318,309 @@ fn wmma_fp8_native_and_from_fp8_widened_validate_and_fallback() {
         );
     }
 }
+
+/// Explicitly invoke `spirv-val --target-env vulkan1.4` on linked SPIR-V words.
+fn assert_spirv_val_vk14(words: &[u32], label: &str) {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let dir = crate::pipeline::testing::Scratch::new("wmma-val-vk14");
+    let path = dir.path().join(format!("{label}.spv"));
+    std::fs::write(&path, &bytes).expect("write spv");
+    let out = std::process::Command::new("spirv-val")
+        .arg("--target-env")
+        .arg("vulkan1.4")
+        .arg(&path)
+        .output()
+        .expect("run spirv-val --target-env vulkan1.4");
+    if !out.status.success() {
+        let dis = spirv_dis(words);
+        panic!(
+            "spirv-val --target-env vulkan1.4 failed for {label}:\n{}\n--- SPIR-V ---\n{dis}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Build an AIR kernel matching MLX Metal 3 `steel_gemm_fused_nn_{half,bfloat,float}_bm64_bn64_bk16_wm2_wn2`:
+/// - `alloca %"struct.mlx::steel::BlockMMA"` (`{ { [4 x <2 x float>] }, { [4 x <2 x float>] }, { [16 x <2 x float>] }, i16, i16, i16, i16 }`),
+/// - un-unrolled `kk = 0..16 step 8` (`!llvm.loop.unroll.full`) containing `air.simdgroup.barrier(0, 1)`,
+/// - un-unrolled `Atile.load` (`4×2`) and `Btile.load` (`4×2`) scalar threadgroup loads + `fpext` + dynamic `insertelement <2 x float>`,
+/// - un-unrolled `tile_matmad` (`4×4` serpentine) with `<2 x float> -> <64 x float>` chained `shufflevector`s
+///   around `air.simdgroup_matrix_8x8_multiply_accumulate.v64f32` and `<64 x float> -> <2 x float>` unpack stores.
+fn make_mlx_steel_block_mma_ir(elem_ty: &str, elem_align: u32, is_f32: bool) -> String {
+    let (load_a, load_b) = if is_f32 {
+        (
+            "  %a_f = load float, ptr addrspace(3) %pa_e, align 4".to_string(),
+            "  %b_f = load float, ptr addrspace(3) %pb_e, align 4".to_string(),
+        )
+    } else {
+        (
+            format!(
+                "  %a_raw = load {elem_ty}, ptr addrspace(3) %pa_e, align {elem_align}\n  %a_f = fpext {elem_ty} %a_raw to float"
+            ),
+            format!(
+                "  %b_raw = load {elem_ty}, ptr addrspace(3) %pb_e, align {elem_align}\n  %b_f = fpext {elem_ty} %b_raw to float"
+            ),
+        )
+    };
+    let pack_mask = "<i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>";
+    let blend_mask = "<i32 0, i32 1, i32 66, i32 67, i32 68, i32 69, i32 70, i32 71, i32 72, i32 73, i32 74, i32 75, i32 76, i32 77, i32 78, i32 79, i32 80, i32 81, i32 82, i32 83, i32 84, i32 85, i32 86, i32 87, i32 88, i32 89, i32 90, i32 91, i32 92, i32 93, i32 94, i32 95, i32 96, i32 97, i32 98, i32 99, i32 100, i32 101, i32 102, i32 103, i32 104, i32 105, i32 106, i32 107, i32 108, i32 109, i32 110, i32 111, i32 112, i32 113, i32 114, i32 115, i32 116, i32 117, i32 118, i32 119, i32 120, i32 121, i32 122, i32 123, i32 124, i32 125, i32 126, i32 127>";
+    format!(
+        r#"{AIR_HEADER}
+%"struct.mlx::steel::MMATile4" = type {{ [4 x <2 x float>] }}
+%"struct.mlx::steel::MMATile16" = type {{ [16 x <2 x float>] }}
+%"struct.mlx::steel::BlockMMA" = type {{ %"struct.mlx::steel::MMATile4", %"struct.mlx::steel::MMATile4", %"struct.mlx::steel::MMATile16", i16, i16, i16, i16 }}
+
+@tg_As = internal unnamed_addr addrspace(3) global [1536 x {elem_ty}] undef, align {elem_align}
+@tg_Bs = internal unnamed_addr addrspace(3) global [1152 x {elem_ty}] undef, align {elem_align}
+
+define void @mlx_steel_block_mma(ptr addrspace(1) noundef readonly %a_in, ptr addrspace(1) noundef readonly %b_in, ptr addrspace(1) noundef writeonly %d_out, ptr addrspace(2) noundef readonly %iters_ptr, i32 noundef %tid) local_unnamed_addr #0 {{
+entry:
+  %iters = load i32, ptr addrspace(2) %iters_ptr, align 4
+  %mma = alloca %"struct.mlx::steel::BlockMMA", align 8
+  %c0_ptr = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 2, i32 0, i64 0
+  store <2 x float> zeroinitializer, ptr %c0_ptr, align 8
+  %c1_ptr = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 2, i32 0, i64 1
+  %c_end = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 2, i32 0, i64 16
+  br label %zero_c
+
+zero_c:
+  %cp = phi ptr [ %c1_ptr, %entry ], [ %cp_next, %zero_c ]
+  store <2 x float> zeroinitializer, ptr %cp, align 8
+  %cp_next = getelementptr inbounds <2 x float>, ptr %cp, i64 1
+  %z_done = icmp eq ptr %cp_next, %c_end
+  br i1 %z_done, label %k_pre, label %zero_c
+
+k_pre:
+  %tid64 = zext i32 %tid to i64
+  %as_base = getelementptr inbounds [1536 x {elem_ty}], ptr addrspace(3) @tg_As, i64 0, i64 %tid64
+  %bs_base = getelementptr inbounds [1152 x {elem_ty}], ptr addrspace(3) @tg_Bs, i64 0, i64 %tid64
+  %has_k = icmp sgt i32 %iters, 0
+  br i1 %has_k, label %k_loop, label %epilogue
+
+k_loop:
+  %k_iv = phi i32 [ 0, %k_pre ], [ %k_next, %k_latch ]
+  %a_mat_k = phi <64 x float> [ undef, %k_pre ], [ %a_mat_n, %k_latch ]
+  %b_mat_k = phi <64 x float> [ undef, %k_pre ], [ %b_mat_n, %k_latch ]
+  %c_mat_k = phi <64 x float> [ undef, %k_pre ], [ %c_mat_n, %k_latch ]
+  call void @air.wg.barrier(i32 2, i32 1) #0
+  %pa_g = getelementptr inbounds {elem_ty}, ptr addrspace(1) %a_in, i64 %tid64
+  %va_g = load {elem_ty}, ptr addrspace(1) %pa_g, align {elem_align}
+  store {elem_ty} %va_g, ptr addrspace(3) %as_base, align {elem_align}
+  %pb_g = getelementptr inbounds {elem_ty}, ptr addrspace(1) %b_in, i64 %tid64
+  %vb_g = load {elem_ty}, ptr addrspace(1) %pb_g, align {elem_align}
+  store {elem_ty} %vb_g, ptr addrspace(3) %bs_base, align {elem_align}
+  call void @air.wg.barrier(i32 2, i32 1) #0
+  br label %kk_hdr
+
+kk_hdr:
+  %kk = phi i32 [ 0, %k_loop ], [ %kk_next, %kk_latch ]
+  %as_kk = phi ptr addrspace(3) [ %as_base, %k_loop ], [ %as_step, %kk_latch ]
+  %bs_kk = phi ptr addrspace(3) [ %bs_base, %k_loop ], [ %bs_step, %kk_latch ]
+  %a_mat_kk = phi <64 x float> [ %a_mat_k, %k_loop ], [ %a_mat_n, %kk_latch ]
+  %b_mat_kk = phi <64 x float> [ %b_mat_k, %k_loop ], [ %b_mat_n, %kk_latch ]
+  %c_mat_kk = phi <64 x float> [ %c_mat_k, %k_loop ], [ %c_mat_n, %kk_latch ]
+  call void @air.simdgroup.barrier(i32 0, i32 1) #0
+  br label %a_load_i
+
+a_load_i:
+  %ai = phi i32 [ 0, %kk_hdr ], [ %ai_next, %a_load_i_latch ]
+  %ai_off = mul nuw nsw i32 %ai, 384
+  %ai64 = zext i32 %ai to i64
+  %a_slot = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 0, i32 0, i64 %ai64
+  %ai_off64 = zext i32 %ai_off to i64
+  %pa_row = getelementptr inbounds {elem_ty}, ptr addrspace(3) %as_kk, i64 %ai_off64
+  %a_prev = load <2 x float>, ptr %a_slot, align 8
+  br label %a_load_j
+
+a_load_j:
+  %aj_c = phi i1 [ true, %a_load_i ], [ false, %a_load_j ]
+  %aj = phi i32 [ 0, %a_load_i ], [ 1, %a_load_j ]
+  %av = phi <2 x float> [ %a_prev, %a_load_i ], [ %av_next, %a_load_j ]
+  %aj64 = zext i32 %aj to i64
+  %pa_e = getelementptr inbounds {elem_ty}, ptr addrspace(3) %pa_row, i64 %aj64
+{load_a}
+  %av_next = insertelement <2 x float> %av, float %a_f, i32 %aj
+  br i1 %aj_c, label %a_load_j, label %a_load_i_latch, !llvm.loop !20
+
+a_load_i_latch:
+  store <2 x float> %av_next, ptr %a_slot, align 8
+  %ai_next = add nuw nsw i32 %ai, 1
+  %ai_done = icmp eq i32 %ai_next, 4
+  br i1 %ai_done, label %b_bar, label %a_load_i, !llvm.loop !20
+
+b_bar:
+  call void @air.simdgroup.barrier(i32 0, i32 1) #0
+  br label %b_load_i
+
+b_load_i:
+  %bi = phi i32 [ 0, %b_bar ], [ %bi_next, %b_load_i_latch ]
+  %bi64 = zext i32 %bi to i64
+  %b_slot = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 1, i32 0, i64 %bi64
+  %bi_off = shl nuw nsw i32 %bi, 4
+  %bi_off64 = zext i32 %bi_off to i64
+  %pb_row = getelementptr inbounds {elem_ty}, ptr addrspace(3) %bs_kk, i64 %bi_off64
+  %b_prev = load <2 x float>, ptr %b_slot, align 8
+  br label %b_load_j
+
+b_load_j:
+  %bj_c = phi i1 [ true, %b_load_i ], [ false, %b_load_j ]
+  %bj = phi i32 [ 0, %b_load_i ], [ 1, %b_load_j ]
+  %bv = phi <2 x float> [ %b_prev, %b_load_i ], [ %bv_next, %b_load_j ]
+  %bj64 = zext i32 %bj to i64
+  %pb_e = getelementptr inbounds {elem_ty}, ptr addrspace(3) %pb_row, i64 %bj64
+{load_b}
+  %bv_next = insertelement <2 x float> %bv, float %b_f, i32 %bj
+  br i1 %bj_c, label %b_load_j, label %b_load_i_latch, !llvm.loop !20
+
+b_load_i_latch:
+  store <2 x float> %bv_next, ptr %b_slot, align 8
+  %bi_next = add nuw nsw i32 %bi, 1
+  %bi_done = icmp eq i32 %bi_next, 4
+  br i1 %bi_done, label %mma_bar, label %b_load_i, !llvm.loop !20
+
+mma_bar:
+  call void @air.simdgroup.barrier(i32 0, i32 1) #0
+  br label %mma_m
+
+mma_m:
+  %mi = phi i32 [ 0, %mma_bar ], [ %mi_next, %mma_m_latch ]
+  %a_mat_m = phi <64 x float> [ %a_mat_kk, %mma_bar ], [ %a_mat_n, %mma_m_latch ]
+  %b_mat_m = phi <64 x float> [ %b_mat_kk, %mma_bar ], [ %b_mat_n, %mma_m_latch ]
+  %c_mat_m = phi <64 x float> [ %c_mat_kk, %mma_bar ], [ %c_mat_n, %mma_m_latch ]
+  %m_odd = and i32 %mi, 1
+  %m_even = icmp eq i32 %m_odd, 0
+  %m_row = shl nsw i32 %mi, 2
+  %mi64 = zext i32 %mi to i64
+  %a_m_ptr = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 0, i32 0, i64 %mi64
+  br label %mma_n
+
+mma_n:
+  %ni = phi i16 [ 0, %mma_m ], [ %ni_next, %mma_n ]
+  %a_mat_cur = phi <64 x float> [ %a_mat_m, %mma_m ], [ %a_mat_n, %mma_n ]
+  %b_mat_cur = phi <64 x float> [ %b_mat_m, %mma_m ], [ %b_mat_n, %mma_n ]
+  %c_mat_cur = phi <64 x float> [ %c_mat_m, %mma_m ], [ %c_mat_n, %mma_n ]
+  %n_rev = sub nuw nsw i16 3, %ni
+  %n_serp = select i1 %m_even, i16 %ni, i16 %n_rev
+  %n_s32 = sext i16 %n_serp to i32
+  %c_idx32 = add nsw i32 %m_row, %n_s32
+  %c_idx64 = sext i32 %c_idx32 to i64
+  %c_ptr = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 2, i32 0, i64 %c_idx64
+  %n_s64 = sext i16 %n_serp to i64
+  %b_n_ptr = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 1, i32 0, i64 %n_s64
+  %a_v2 = load <2 x float>, ptr %a_m_ptr, align 8
+  %a_w = shufflevector <2 x float> %a_v2, <2 x float> poison, <64 x i32> {pack_mask}
+  %a_mat_n = shufflevector <64 x float> %a_w, <64 x float> %a_mat_cur, <64 x i32> {blend_mask}
+  %b_v2 = load <2 x float>, ptr %b_n_ptr, align 8
+  %b_w = shufflevector <2 x float> %b_v2, <2 x float> poison, <64 x i32> {pack_mask}
+  %b_mat_n = shufflevector <64 x float> %b_w, <64 x float> %b_mat_cur, <64 x i32> {blend_mask}
+  %c_v2 = load <2 x float>, ptr %c_ptr, align 8
+  %c_w = shufflevector <2 x float> %c_v2, <2 x float> poison, <64 x i32> {pack_mask}
+  %c_mat_n = shufflevector <64 x float> %c_w, <64 x float> %c_mat_cur, <64 x i32> {blend_mask}
+  %d_mat = call <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float> %a_mat_n, <64 x float> %b_mat_n, <64 x float> %c_mat_n) #0
+  %d_v2 = shufflevector <64 x float> %d_mat, <64 x float> poison, <2 x i32> <i32 0, i32 1>
+  store <2 x float> %d_v2, ptr %c_ptr, align 8
+  %ni_next = add nuw nsw i16 %ni, 1
+  %ni_done = icmp eq i16 %ni_next, 4
+  br i1 %ni_done, label %mma_m_latch, label %mma_n, !llvm.loop !20
+
+mma_m_latch:
+  %mi_next = add nuw nsw i32 %mi, 1
+  %mi_done = icmp eq i32 %mi_next, 4
+  br i1 %mi_done, label %kk_latch, label %mma_m, !llvm.loop !20
+
+kk_latch:
+  %as_step = getelementptr inbounds {elem_ty}, ptr addrspace(3) %as_kk, i64 8
+  %bs_step = getelementptr inbounds {elem_ty}, ptr addrspace(3) %bs_kk, i64 576
+  %kk_shl = shl nsw i32 %kk, 16
+  %kk_add = add i32 %kk_shl, 524288
+  %kk_next = ashr exact i32 %kk_add, 16
+  %kk_more = icmp slt i32 %kk_add, 1048576
+  br i1 %kk_more, label %kk_hdr, label %k_latch, !llvm.loop !20
+
+k_latch:
+  %k_next = add nuw nsw i32 %k_iv, 1
+  %k_done = icmp eq i32 %k_next, %iters
+  br i1 %k_done, label %epilogue, label %k_loop
+
+epilogue:
+  %out_idx = phi i16 [ 0, %k_pre ], [ 0, %k_latch ], [ %out_next, %epilogue ]
+  %out64 = zext i16 %out_idx to i64
+  %ep_ptr = getelementptr inbounds %"struct.mlx::steel::BlockMMA", ptr %mma, i64 0, i32 2, i32 0, i64 0, i64 %out64
+  %ep_val = load float, ptr %ep_ptr, align 4
+  %d_ptr = getelementptr inbounds float, ptr addrspace(1) %d_out, i64 %out64
+  store float %ep_val, ptr addrspace(1) %d_ptr, align 4
+  %out_next = add nuw nsw i16 %out_idx, 1
+  %ep_done = icmp eq i16 %out_next, 32
+  br i1 %ep_done, label %exit, label %epilogue
+
+exit:
+  ret void
+}}
+
+declare void @air.wg.barrier(i32, i32) #0
+declare void @air.simdgroup.barrier(i32, i32) #0
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32(<64 x float>, <64 x float>, <64 x float>) #0
+
+!air.kernel = !{{!10}}
+!10 = !{{ptr @mlx_steel_block_mma, !11, !12}}
+!11 = !{{}}
+!12 = !{{!13, !14, !15, !16, !17}}
+!13 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 {elem_align}, !"air.arg_type_align_size", i32 {elem_align}, !"air.arg_type_name", !"{elem_ty}", !"air.arg_name", !"a_in"}}
+!14 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 {elem_align}, !"air.arg_type_align_size", i32 {elem_align}, !"air.arg_type_name", !"{elem_ty}", !"air.arg_name", !"b_in"}}
+!15 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"d_out"}}
+!16 = !{{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"iters"}}
+!17 = !{{i32 4, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+!20 = distinct !{{!20, !21}}
+!21 = !{{!"llvm.loop.unroll.full"}}
+{AIR_FOOTER_COMMON}
+"#
+    )
+}
+
+#[test]
+fn wmma_mlx_steel_gemm_fused_block_mma_unroll_and_shuffle_bridge_validate() {
+    let _guard = WMMA_ENV_LOCK.read().unwrap();
+    let prof = rdna4_wmma_profile(DevicePolicy::default());
+
+    for &(elem_ty, elem_align, label) in &[
+        ("half", 2u32, "mlx_steel_f16"),
+        ("bfloat", 2u32, "mlx_steel_bf16"),
+    ] {
+        let ir = make_mlx_steel_block_mma_ir(elem_ty, elem_align, false);
+        let Some(bc) = assemble_ir(&ir) else { return };
+        let (art, plan, _) = compile_kept(&bc, "mlx_steel_block_mma", &prof)
+            .unwrap_or_else(|e| panic!("{label}: compile failed: {e}"));
+        assert_eq!(
+            plan.families.simd.wmma.quads.len(),
+            4,
+            "{label}: expected 4 coalesced 16×16×16 WMMA quads (4×4 8×8 tile); plan={:#?}",
+            plan.families.simd.wmma
+        );
+        let (_, words) = link_and_validate(&art, &prof).expect("link mlx steel");
+        assert_spirv_val_vk14(&words, label);
+        let dis = spirv_dis(&words);
+        let wmma_count = dis.matches("OpCooperativeMatrixMulAddKHR").count();
+        assert_eq!(
+            wmma_count, 4,
+            "{label}: expected 4 OpCooperativeMatrixMulAddKHR instructions, got {wmma_count}:\n{dis}"
+        );
+    }
+
+    // Pure FP32 must stay on exact scalar `super::matrix` (0 OpCooperativeMatrixMulAddKHR).
+    let ir_f32 = make_mlx_steel_block_mma_ir("float", 4, true);
+    let Some(bc_f32) = assemble_ir(&ir_f32) else {
+        return;
+    };
+    let (art_f32, plan_f32, _) =
+        compile_kept(&bc_f32, "mlx_steel_block_mma", &prof).expect("mlx steel f32");
+    assert!(
+        plan_f32.families.simd.wmma.is_empty(),
+        "pure f32 steel_gemm_fused must remain on exact scalar matrix lowering"
+    );
+    let (_, words_f32) = link_and_validate(&art_f32, &prof).expect("link mlx steel f32");
+    assert_spirv_val_vk14(&words_f32, "mlx_steel_f32_exact");
+    assert!(!spirv_dis(&words_f32).contains("OpCooperativeMatrixMulAddKHR"));
+}

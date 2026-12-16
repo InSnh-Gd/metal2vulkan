@@ -311,6 +311,7 @@ pub(crate) struct WmmaQuad {
     pub out: QuadAccOut,
     pub m0_insts: [InstId; 4],
     pub m1_insts: [InstId; 4],
+    pub bridge_insts: Vec<InstId>,
     pub d_vals: [ValueId; 4],
 }
 
@@ -449,6 +450,9 @@ struct KPair {
     /// `fpext <64 x f16|bf16> to <64 x f32>` wrappers stripped from `m0`/`m1` A/B
     /// (`(fpext_val, fpext_inst, same_block)`).
     stripped_fpexts: [Option<(ValueId, InstId, bool)>; 4],
+    /// Intermediate `<64> -> <2> -> <64>` pack/unpack instructions bridging `m0 -> m1`
+    /// (suppressed together with `m0` when the quad is emitted).
+    bridge_insts: [Option<InstId>; 4],
 }
 
 /// Canonical pointer decomposition: `(root, dynamic_terms, const_byte_offset)`.
@@ -2936,8 +2940,9 @@ fn resolve_wmma_mac(
 }
 
 /// Canonicalize duplicate identical `MatrixStrategy::Load` instructions inside the same block
-/// (when no aliasing memory write/barrier intervenes between them) so un-CSE'd duplicate tile
-/// loads still form clean `2×2` grids.
+/// (when no aliasing memory write/barrier intervenes between them) and identical pure `<64 x T>`
+/// `ShuffleVector` pack instructions (e.g. MLX `thread_elements()` `<2 x float> -> <64 x float>`
+/// per-tile packs) so un-CSE'd duplicate tile operands still form clean `2×2` grids.
 fn canonicalize_block_loads(
     cx: &SelectCx<'_>,
     strategy: &[Option<Strategy>],
@@ -2945,10 +2950,26 @@ fn canonicalize_block_loads(
 ) -> BTreeMap<ValueId, ValueId> {
     let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut seen: Vec<(usize, ValueId, &Block)> = Vec::new();
+    let mut seen_shuffles: Vec<(ValueId, Value, Value, &[Option<u32>])> = Vec::new();
     for (pos, &id) in b_insts.iter().enumerate() {
         let Some(v) = cx.values.inst(id) else {
             continue;
         };
+        if let Some(inst) = cx.body.insts.get(id) {
+            if let InstKind::ShuffleVector { a, b, mask } = &inst.kind {
+                if mask.len() == 64 {
+                    if let Some(&(canon, _, _, _)) = seen_shuffles
+                        .iter()
+                        .find(|&&(_, sa, sb, sm)| sa == *a && sb == *b && sm == mask.as_ref())
+                    {
+                        map.insert(v, canon);
+                    } else {
+                        seen_shuffles.push((v, *a, *b, mask.as_ref()));
+                    }
+                    continue;
+                }
+            }
+        }
         let Some(MatrixStrategy::Load(blk)) = matrix_strategy(strategy, v) else {
             continue;
         };
@@ -2989,6 +3010,167 @@ fn canonicalize_block_loads(
         }
     }
     map
+}
+
+/// Trace `m1.operands[2]` back to its preceding MAC `m0` inside `block`, accepting either:
+/// - direct SSA chaining (`m1.operands[2] == v0` with `uses[v0] == [(block, id1)]`), or
+/// - MLX `thread_elements()` `<64 x T> -> <2 x T> -> <64 x T>` `shufflevector` / `insertelement`
+///   pack/unpack round-trips whose intermediate values have single in-block uses (returned as
+///   `bridge_insts` to suppress alongside `m0`).
+fn trace_acc_bridge(
+    cx: &SelectCx<'_>,
+    block: BlockId,
+    uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
+    mac_map: &BTreeMap<ValueId, (InstId, usize, ResolvedMac, Mac)>,
+    c_val: ValueId,
+    id1: InstId,
+) -> Option<(ValueId, [Option<InstId>; 4])> {
+    // Direct SSA chain: `m0 -> m1`.
+    if mac_map.contains_key(&c_val) {
+        if uses.get(&c_val).is_some_and(|u| u.as_slice() == [(block, id1)]) {
+            return Some((c_val, [None; 4]));
+        }
+        return None;
+    }
+
+    // Single-use `<64> -> <2> -> <64>` `shufflevector` round-trip:
+    //   %u0 = shufflevector <64 x T> %m0, poison, <0, 1>
+    //   %p0 = shufflevector <2 x T> %u0, poison, <0, 1, poison, ...>
+    let Value::Inst(pack_id) = value_of_id(cx, c_val)? else {
+        return None;
+    };
+    if uses.get(&c_val)?.as_slice() != [(block, id1)] {
+        return None;
+    }
+    let pack_inst = cx.body.insts.get(pack_id)?;
+    match &pack_inst.kind {
+        InstKind::ShuffleVector { a, mask, .. } => {
+            if mask.len() != 64
+                || mask.first().copied() != Some(Some(0))
+                || mask.get(1).copied() != Some(Some(1))
+                || !mask.iter().skip(2).all(Option::is_none)
+            {
+                return None;
+            }
+            let Value::Inst(unpack_id) = *a else {
+                return None;
+            };
+            let unpack_val = cx.values.inst(unpack_id)?;
+            if uses.get(&unpack_val)?.as_slice() != [(block, pack_id)] {
+                return None;
+            }
+            let InstKind::ShuffleVector {
+                a: m0_raw,
+                mask: umask,
+                ..
+            } = &cx.body.insts.get(unpack_id)?.kind
+            else {
+                return None;
+            };
+            if umask.as_ref() != [Some(0), Some(1)] {
+                return None;
+            }
+            let Value::Inst(m0_id) = *m0_raw else {
+                return None;
+            };
+            let v0 = cx.values.inst(m0_id)?;
+            if !mac_map.contains_key(&v0) {
+                return None;
+            }
+            if uses.get(&v0)?.as_slice() != [(block, unpack_id)] {
+                return None;
+            }
+            Some((v0, [Some(unpack_id), Some(pack_id), None, None]))
+        }
+        // `insertelement(insertelement(undef, extract(m0, 0), 0), extract(m0, 1), 1)` round-trip.
+        InstKind::InsertElement {
+            vec: prev_vec,
+            elt: e1,
+            idx: idx1,
+        } => {
+            let Some(LoweredConst::Scalar { bits: b1, .. }) = cx.constant(*idx1) else {
+                return None;
+            };
+            let Value::Inst(ins0_id) = *prev_vec else {
+                return None;
+            };
+            let ins0_val = cx.values.inst(ins0_id)?;
+            if uses.get(&ins0_val)?.as_slice() != [(block, pack_id)] {
+                return None;
+            }
+            let InstKind::InsertElement {
+                elt: e0,
+                idx: idx0,
+                ..
+            } = &cx.body.insts.get(ins0_id)?.kind
+            else {
+                return None;
+            };
+            let Some(LoweredConst::Scalar { bits: b0, .. }) = cx.constant(*idx0) else {
+                return None;
+            };
+            if !((b0 == 0 && b1 == 1) || (b0 == 1 && b1 == 0)) {
+                return None;
+            }
+            let (Value::Inst(ext0_id), Value::Inst(ext1_id)) = (*e0, *e1) else {
+                return None;
+            };
+            let (ext0_val, ext1_val) = (cx.values.inst(ext0_id)?, cx.values.inst(ext1_id)?);
+            if uses.get(&ext0_val)?.as_slice() != [(block, ins0_id)]
+                || uses.get(&ext1_val)?.as_slice() != [(block, pack_id)]
+            {
+                return None;
+            }
+            let (
+                InstKind::ExtractElement {
+                    vec: m0_a,
+                    idx: ei0,
+                },
+                InstKind::ExtractElement {
+                    vec: m0_b,
+                    idx: ei1,
+                },
+            ) = (
+                &cx.body.insts.get(ext0_id)?.kind,
+                &cx.body.insts.get(ext1_id)?.kind,
+            )
+            else {
+                return None;
+            };
+            if m0_a != m0_b {
+                return None;
+            }
+            let (
+                Some(LoweredConst::Scalar { bits: eb0, .. }),
+                Some(LoweredConst::Scalar { bits: eb1, .. }),
+            ) = (cx.constant(*ei0), cx.constant(*ei1))
+            else {
+                return None;
+            };
+            if eb0 != b0 || eb1 != b1 {
+                return None;
+            }
+            let Value::Inst(m0_id) = *m0_a else {
+                return None;
+            };
+            let v0 = cx.values.inst(m0_id)?;
+            if !mac_map.contains_key(&v0) {
+                return None;
+            }
+            let u0 = uses.get(&v0)?;
+            if u0.len() != 2
+                || !u0.contains(&(block, ext0_id))
+                || !u0.contains(&(block, ext1_id))
+            {
+                return None;
+            }
+            Some((
+                v0,
+                [Some(ext0_id), Some(ext1_id), Some(ins0_id), Some(pack_id)],
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Match `2×2` grids of `KPair`s inside one uniform basic block `block`, preferring geometrically
@@ -3048,7 +3230,9 @@ fn extract_block_quads(
         return Vec::new();
     }
 
-    // Step 2: Pair consecutive `m0 -> m1` MACs along accumulator chains (`k = 2t, 2t+1`).
+    // Step 2: Pair consecutive `m0 -> m1` MACs along accumulator chains (`k = 2t, 2t+1`),
+    // allowing direct SSA chaining or single-use `<64> -> <2> -> <64>` `shufflevector` /
+    // `insertelement` pack/unpack round-trips (MLX `thread_elements()`).
     let mut paired: BTreeSet<ValueId> = BTreeSet::new();
     let mut k_pairs: Vec<KPair> = Vec::new();
     for &v1 in &mac_order {
@@ -3058,7 +3242,11 @@ fn extract_block_quads(
         let Some(&(id1, pos1, res1, m1)) = mac_map.get(&v1) else {
             continue;
         };
-        let v0 = m1.operands[2];
+        let Some((v0, bridge_insts)) =
+            trace_acc_bridge(cx, block, uses, &mac_map, m1.operands[2], id1)
+        else {
+            continue;
+        };
         if paired.contains(&v0) {
             continue;
         }
@@ -3072,13 +3260,6 @@ fn extract_block_quads(
         if sync_segs.get(&id0) != sync_segs.get(&id1) {
             continue;
         }
-        // `m0`'s intermediate result must ONLY feed `m1`.
-        let Some(u0) = uses.get(&v0) else {
-            continue;
-        };
-        if u0.as_slice() != [(block, id1)] {
-            continue;
-        }
         paired.insert(v0);
         paired.insert(v1);
         k_pairs.push(KPair {
@@ -3089,8 +3270,8 @@ fn extract_block_quads(
             fmt: res1.fmt,
             a: [canon_of(res0.eff_a), canon_of(res1.eff_a)],
             b: [canon_of(res0.eff_b), canon_of(res1.eff_b)],
-            a_staged: [res0.staged_a, res1.staged_a],
-            b_staged: [res0.staged_b, res1.staged_b],
+            a_staged: [canon_of(res0.staged_a), canon_of(res1.staged_a)],
+            b_staged: [canon_of(res0.staged_b), canon_of(res1.staged_b)],
             c_in: m0.operands[2],
             stripped_fpexts: [
                 res0.stripped_fpexts[0],
@@ -3098,6 +3279,7 @@ fn extract_block_quads(
                 res1.stripped_fpexts[0],
                 res1.stripped_fpexts[1],
             ],
+            bridge_insts,
         });
     }
     if k_pairs.len() < 4 {
@@ -4053,6 +4235,11 @@ pub(crate) fn plan(
                 QuadAccOut::KeepTransient
             };
             let q_out_idx = plan.quads.len();
+            let bridge_insts: Vec<InstId> = q
+                .k_pairs
+                .iter()
+                .flat_map(|kp| kp.bridge_insts.into_iter().flatten())
+                .collect();
             plan.quads.push(WmmaQuad {
                 block: q.block,
                 emit_at: q.emit_at,
@@ -4063,6 +4250,7 @@ pub(crate) fn plan(
                 out,
                 m0_insts: q.k_pairs.map(|kp| kp.m0_inst),
                 m1_insts: q.k_pairs.map(|kp| kp.m1_inst),
+                bridge_insts,
                 d_vals: q.d_vals,
             });
             prev_emitted_idx = Some(q_out_idx);
@@ -4514,6 +4702,9 @@ fn finalize_plan_indices(
     for (qi, q) in plan.quads.iter().enumerate() {
         plan.quad_at.insert(q.emit_at, qi);
         for &id in &q.m0_insts {
+            plan.suppressed_insts.insert(id);
+        }
+        for &id in &q.bridge_insts {
             plan.suppressed_insts.insert(id);
         }
         for &id in &q.m1_insts {
