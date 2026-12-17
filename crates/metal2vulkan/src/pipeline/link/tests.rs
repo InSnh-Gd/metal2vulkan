@@ -1608,7 +1608,7 @@ fn an_evaluation_stage_s_outputs_fit_the_evaluation_output_limit() {
         x.limits.max_tessellation_evaluation_output_components = 3 * 4;
         x.limits.max_fragment_input_components = 3 * 4;
     });
-    let placed = varyings::assign(&[&es, &fs], &p).expect("within the evaluation limit");
+    let placed = varyings::assign(&[&es, &fs], false, &p).expect("within the evaluation limit");
     for (n, &name) in names.iter().enumerate() {
         assert_eq!(placed[&key(name)], (n as u32, 0), "{name}");
     }
@@ -1616,7 +1616,7 @@ fn an_evaluation_stage_s_outputs_fit_the_evaluation_output_limit() {
         x.limits.max_vertex_output_components = 3 * 4;
         x.limits.max_tessellation_evaluation_output_components = 2 * 4;
     });
-    match varyings::assign(&[&es, &fs], &p) {
+    match varyings::assign(&[&es, &fs], false, &p) {
         Err(Error::Unsupported(u)) => {
             assert_eq!(u.feature, Feature::InterfaceComponents);
             assert_eq!(

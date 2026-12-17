@@ -309,7 +309,7 @@ impl Library {
         Ok(Function {
             module: Arc::clone(&module.1),
             index,
-            predecoded: self.0.decoded.clone(),
+            predecoded: self.0.table.decoded.clone(),
         })
     }
 
@@ -401,6 +401,7 @@ impl Library {
             content_hash,
             functions: table,
             dynamic,
+            decoded: IgnoredDecoded(keep_decoded),
         });
         Ok(Library(Arc::new_cyclic(|library| LibraryInner {
             modules: (runs.into_iter())
@@ -419,7 +420,6 @@ impl Library {
                 .collect(),
             table,
             rest: rest.into(),
-            decoded: IgnoredDecoded(keep_decoded),
         })))
     }
 }

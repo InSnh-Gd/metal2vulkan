@@ -555,7 +555,7 @@ pub(crate) fn emit_load(
             let mut out = Vec::with_capacity(count);
             for k in 0..count {
                 let mk = lane_offset(fb, m0, (k as u32) * group.elem_bytes)?;
-                let mut prep = prepare(cx, fb, &target, mk, (group.elem_bytes, true))?;
+                let mut prep = prepare(cx, fb, &target, mk, (group.elem_bytes, true), false)?;
                 prep.mem = prep.mem.with(ops);
                 let lf = lane_leaf(scalar_leaf, group.is_half, k);
                 out.push(load_one(fb, &lf, prep)?);
@@ -596,7 +596,7 @@ pub(crate) fn emit_load(
         let mut out = Vec::with_capacity(if is_half { count * 2 } else { count });
         for k in 0..count {
             let mk = lane_offset(fb, m0, (k as u32) * elem_bytes)?;
-            let mut prep = prepare(cx, fb, &target, mk, (elem_bytes, true))?;
+            let mut prep = prepare(cx, fb, &target, mk, (elem_bytes, true), false)?;
             prep.mem = prep.mem.with(ops);
             let lf = lane_leaf(scalar_leaf, is_half, k);
             let v = load_one(fb, &lf, prep)?;
@@ -646,7 +646,7 @@ pub(crate) fn emit_store(
         if (c as i32).checked_add((total_bytes - 1) as i32).is_none() {
             for (k, &v) in vals.iter().enumerate() {
                 let mk = lane_offset(fb, m0, (k as u32) * group.elem_bytes)?;
-                let mut prep = prepare(cx, fb, &target, mk, (group.elem_bytes, false))?;
+                let mut prep = prepare(cx, fb, &target, mk, (group.elem_bytes, false), false)?;
                 prep.mem = prep.mem.with(ops);
                 let lf = lane_leaf(scalar_leaf, group.is_half, k);
                 if store_one(fb, &lf, prep, v)? {
@@ -683,7 +683,7 @@ pub(crate) fn emit_store(
     let slow: ArmFn<'_, (&mut EmitCx<'_>, bool)> = Box::new(move |fb, (cx, merged)| {
         for (k, &v) in vals_slow.iter().enumerate() {
             let mk = lane_offset(fb, m0, (k as u32) * elem_bytes)?;
-            let mut prep = prepare(cx, fb, &target, mk, (elem_bytes, false))?;
+            let mut prep = prepare(cx, fb, &target, mk, (elem_bytes, false), false)?;
             prep.mem = prep.mem.with(ops);
             let lf = lane_leaf(scalar_leaf, is_half, k);
             if store_one(fb, &lf, prep, v)? {

@@ -825,6 +825,10 @@ pub struct LoweringInputs {
     /// input; a function with no such access compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub texture_rows: bool,
+    /// Buffer slots forced to 64-bit physical storage buffer (BDA) addressing rather than 32-bit
+    /// storage buffer views (e.g., buffers larger than 2 GiB / 4 GiB).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub psb_slots: BTreeSet<SlotRef>,
     /// Enable Metal 3.1 curve ray-query lowering via Garnet's `'RTCV'` BDA sidecar buffer.
     #[cfg_attr(feature = "serde", serde(default))]
     pub rt_curves: bool,

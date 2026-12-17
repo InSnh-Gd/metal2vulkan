@@ -1005,9 +1005,6 @@ impl Planner<'_> {
     /// constant-blob globals stay static because wide pointers do not address the constant blob.
     fn wide_buffer_roots(&self, m: &mut Meter) -> Result<Vec<[Root; 2]>, Error> {
         let mut out = Vec::new();
-        if !self.addressed {
-            return Ok(out);
-        }
         const MIN_S32: i64 = -(1i64 << 31);
         const MAX_S32: i64 = (1i64 << 31) - 1;
         let stage = super::static_root::stage_of(self.e);

@@ -534,7 +534,7 @@ entry:
     ) else {
         return;
     };
-    let p = profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let p = profile("lavapipe").expect("profile");
     let count_ops = |m: &crate::spirv::ir::TypedModule| -> (usize, usize, usize, usize) {
         let mut rsqrt = 0;
         let mut sqrt = 0;
@@ -723,7 +723,7 @@ entry:
     ) else {
         return;
     };
-    let p = profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let p = profile("lavapipe").expect("profile");
     let count_guard = |m: &crate::spirv::ir::TypedModule| -> (usize, usize, usize) {
         let mut nclamp = 0;
         let mut fge = 0;

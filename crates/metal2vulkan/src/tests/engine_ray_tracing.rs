@@ -15,13 +15,20 @@
 //! A structure's instance count is the binder's push field: it translates on every profile, and the
 //! interpreter runs it over the binder's instantiated push bytes.
 
+use crate::budget::SPIRV_WORDS;
 use crate::device::requirements::VkFeature;
 use crate::device::DeviceProfile;
 use crate::error::{
     Capability, DiagName, Error, Feature, Location, LowerFamily, Needs, Unsupported,
 };
-use crate::pipeline::testing::{compile, llvm_assemble, AssembleError, Scratch};
-use crate::spirv::testing::committed_profiles;
+use crate::library::FunctionConstantValues;
+use crate::lower::select::LowerInputs;
+use crate::pipeline::compile::{compile_bitcode, compile_bitcode_linked, EntryRef, LinkedSource};
+use crate::pipeline::sym::PushField;
+use crate::pipeline::testing::{
+    compile, link_and_validate, llvm_assemble, meter, AssembleError, Scratch,
+};
+use crate::spirv::testing::{committed_profiles, spirv_dis};
 
 const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
@@ -1025,8 +1032,7 @@ fn radv_mlas_emits_spv_amdx_at_level_ops() {
     let Some(bc) = assemble("mlas-amdx", &multi_level_kernel("3", "instance")) else {
         return;
     };
-    let mut p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("lavapipe");
+    let mut p = crate::pipeline::testing::profile("lavapipe").expect("lavapipe");
     p.edit(|f| {
         f.enabled
             .features
@@ -1040,37 +1046,46 @@ fn radv_mlas_emits_spv_amdx_at_level_ops() {
         crate::pipeline::testing::link_standalone(&compiled, &p).expect("mlas links");
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     crate::spirv_binary::parse_bytes(&bytes).expect("mlas SPIR-V binary parses cleanly");
-    let insts = module_insts(&words);
+    let mut insts: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        assert!(count >= 1 && at + count <= words.len());
+        let op = words[at] & 0xffff;
+        insts.push((op, words[at + 1..at + count].to_vec()));
+        at += count;
+    }
     assert!(
-        insts.iter().any(|i| {
-            i.op == Op::Capability as u32
-                && i.operands == [SpvCap::RayQueryMultiLevelAccelerationStructureAMDX as u32]
+        insts.iter().any(|(op, operands)| {
+            *op == Op::Capability as u32
+                && operands.as_slice()
+                    == [SpvCap::RayQueryMultiLevelAccelerationStructureAMDX as u32]
         }),
         "missing RayQueryMultiLevelAccelerationStructureAMDX capability (5192)"
     );
     assert!(
         insts
             .iter()
-            .any(|i| i.op == Op::RayQueryGetIntersectionInstanceLevelAMDX as u32),
+            .any(|(op, _)| *op == Op::RayQueryGetIntersectionInstanceLevelAMDX as u32),
         "missing OpRayQueryGetIntersectionInstanceLevelAMDX (5197)"
     );
     assert!(
-        insts
-            .iter()
-            .any(|i| i.op == Op::RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX as u32),
+        insts.iter().any(|(op, _)| {
+            *op == Op::RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX as u32
+        }),
         "missing OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX (5198)"
     );
     assert!(
         insts
             .iter()
-            .any(|i| i.op == Op::RayQueryGetIntersectionInstanceIdAtLevelAMDX as u32),
+            .any(|(op, _)| *op == Op::RayQueryGetIntersectionInstanceIdAtLevelAMDX as u32),
         "missing OpRayQueryGetIntersectionInstanceIdAtLevelAMDX (5199)"
     );
     // Verify extension string is emitted.
     let ext_bytes: Vec<u8> = insts
         .iter()
-        .filter(|i| i.op == Op::Extension as u32)
-        .flat_map(|i| i.operands.iter().flat_map(|w| w.to_le_bytes()))
+        .filter(|(op, _)| *op == Op::Extension as u32)
+        .flat_map(|(_, operands)| operands.iter().flat_map(|w| w.to_le_bytes()))
         .collect();
     assert!(
         String::from_utf8_lossy(&ext_bytes).contains("SPV_AMDX_multi_level_acceleration_structure"),
@@ -1107,8 +1122,7 @@ fn opt_in_curves_emits_rtcv_sidecar_and_validates() {
     let Some(bc) = assemble("curves-optin", &text) else {
         return;
     };
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("lavapipe");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("lavapipe");
     let mut inputs = LowerInputs::new();
     inputs.rt_curves = true;
     let mut m = meter();
@@ -1162,8 +1176,7 @@ fn opt_in_motion_emits_rtmg_sidecar_and_validates() {
     let Some(bc) = assemble("motion-optin", &text) else {
         return;
     };
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("lavapipe");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("lavapipe");
     let mut inputs = LowerInputs::new();
     inputs.rt_motion = true;
     let mut m = meter();
@@ -1220,8 +1233,7 @@ fn opt_in_ift_function_buffer_validates() {
     let Some(bc) = assemble("ift-optin", &text) else {
         return;
     };
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("lavapipe");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("lavapipe");
     let mut inputs = LowerInputs::new();
     inputs.rt_ift = true;
     let mut m = meter();
@@ -1273,14 +1285,8 @@ fn m1_bda_accel_and_ift_word_convert_and_validate() {
     let Some(bc) = assemble("m1-bda-as", &text) else {
         return;
     };
-    let policy = DevicePolicy {
-        pointer_domain: crate::device::PointerDomain::Identity,
-        handle_domain: crate::device::HandleDomain::Identity,
-        ..DevicePolicy::RESIDENT_TABLES
-    };
-    let mut p = crate::pipeline::testing::profile("lavapipe", policy).expect("lavapipe");
+    let mut p = crate::pipeline::testing::profile("lavapipe").expect("lavapipe");
     p.edit(|f| {
-        f.leaf.int64 = true;
         f.enabled.features.insert(VkFeature::ShaderInt64);
     });
     let compiled = compile(&bc, "k", &p).expect("M1 BDA acceleration structure compiles");
@@ -1382,8 +1388,7 @@ fn m2_linked_triangle_and_bounding_box_intersection_validate() {
         return;
     };
 
-    let p = crate::pipeline::testing::profile("lavapipe", DevicePolicy::RESIDENT_TABLES)
-        .expect("lavapipe");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("lavapipe");
     let mut inputs = LowerInputs::new();
     inputs.rt_ift = true;
     let none = FunctionConstantValues::defaults();

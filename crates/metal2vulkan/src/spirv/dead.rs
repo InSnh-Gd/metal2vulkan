@@ -584,7 +584,6 @@ fn unread_types(
             }
             Type::Image(img) => mark(img.sampled_type, &mut stack),
             Type::SampledImage { image } => mark(*image, &mut stack),
-            Type::CoopMatrix(cm) => mark(cm.elem, &mut stack),
             _ => {}
         }
     }

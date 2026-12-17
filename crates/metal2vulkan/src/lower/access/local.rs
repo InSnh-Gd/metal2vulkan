@@ -638,6 +638,7 @@ fn flat_path(
     };
     Ok(TypedPath {
         steps: std::iter::once(leaf).chain(component).collect(),
+        tail: 0,
     })
 }
 

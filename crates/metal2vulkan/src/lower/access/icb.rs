@@ -555,10 +555,7 @@ fn store_u64(fb: &mut FunctionBuilder<'_>, base: SValue, offset: u64, val: SValu
 fn emit_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Address) -> BResult<SValue> {
     match a {
         Address::Null => k64(fb, 0),
-        Address::Wide(p) => {
-            let p = cx.operand(fb, *p)?;
-            dynamic::guest_address(cx, fb, p)
-        }
+        Address::Wide(p) => cx.operand(fb, *p),
         Address::Static { ptr, targets } => {
             let fat = cx.operand(fb, *ptr)?;
             dynamic::static_guest_address(cx, fb, targets, fat)
@@ -729,7 +726,11 @@ fn emit_legacy_indirect_draw(
             address,
             slot,
         } => {
-            let nil = load_u64(fb, records, u64::from(Records::NIL_AT), true)?;
+            let nil = {
+                let off = k64(fb, u64::from(Records::NIL_AT))?;
+                let at = fb.binary(BinOp::IAdd, records, off)?;
+                load_u64(fb, at, true)?
+            };
             let address = or_nil(fb, address, nil)?;
             let (count, first) = match fragment {
                 false => (vertex_slots, None),
@@ -760,7 +761,11 @@ fn emit_legacy_indirect_draw(
             let tri = k32(fb, 3)?;
             let is_tri = fb.binary(BinOp::IEqual, prim, tri)?;
             valid = fb.binary(BinOp::LogicalAnd, valid, is_tri)?;
-            let nil = load_u64(fb, records, u64::from(Records::NIL_AT), true)?;
+            let nil = {
+                let off = k64(fb, u64::from(Records::NIL_AT))?;
+                let at = fb.binary(BinOp::IAdd, records, off)?;
+                load_u64(fb, at, true)?
+            };
             let indices = or_nil(fb, indices, nil)?;
             stores.push((token, indices, 8));
             let (unit, ty) = match wide_indices {
@@ -802,7 +807,11 @@ fn emit_legacy_indirect_draw(
                 let to = fb.binary(BinOp::IAdd, token, at)?;
                 stores.push((to, x, 4));
             }
-            let reset = load_u64(fb, records, u64::from(Records::RESET_INDEX_AT), true)?;
+            let reset = {
+                let off = k64(fb, u64::from(Records::RESET_INDEX_AT))?;
+                let at = fb.binary(BinOp::IAdd, records, off)?;
+                load_u64(fb, at, true)?
+            };
             stores.push((token, reset, 8));
             let ty = k32(fb, Records::INDEX_UINT32)?;
             let zero = k32(fb, 0)?;
@@ -821,7 +830,11 @@ fn emit_legacy_indirect_draw(
             base_instance,
             factors,
         } => {
-            let nil = load_u64(fb, records, u64::from(Records::NIL_AT), true)?;
+            let nil = {
+                let off = k64(fb, u64::from(Records::NIL_AT))?;
+                let at = fb.binary(BinOp::IAdd, records, off)?;
+                load_u64(fb, at, true)?
+            };
             let factors = or_nil(fb, factors, nil)?;
             stores.push((token, factors, 8));
             let at = k64(fb, u64::from(PATCH_INDICES_AT))?;
@@ -845,7 +858,11 @@ fn emit_legacy_indirect_draw(
             stores.push((to, zero, 4));
         }
         LegacyOp::Reset => {
-            let reset = load_u64(fb, records, u64::from(Records::RESET_INDEX_AT), true)?;
+            let reset = {
+                let off = k64(fb, u64::from(Records::RESET_INDEX_AT))?;
+                let at = fb.binary(BinOp::IAdd, records, off)?;
+                load_u64(fb, at, true)?
+            };
             stores.push((token, reset, 8));
             let ty = k32(fb, Records::INDEX_UINT32)?;
             let zero = k32(fb, 0)?;

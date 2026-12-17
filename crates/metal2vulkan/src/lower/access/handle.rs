@@ -372,8 +372,8 @@ pub(crate) fn address_class(class: HandleClass) -> bool {
 }
 
 /// Whether this module lowers handles of `class` under `cx`.
-fn lowered_class(cx: &SelectCx<'_>, class: HandleClass) -> bool {
-    is_table_class(class) || (super::identity(cx.profile) && address_class(class))
+fn lowered_class(_cx: &SelectCx<'_>, class: HandleClass) -> bool {
+    is_table_class(class) || address_class(class)
 }
 
 /// The class of handle value `v`, if this module lowers it.
@@ -466,17 +466,14 @@ fn static_candidates(
 /// Handle operand `v` of a handle-valued instruction of class `class`.
 fn handle_operand(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<HandleOperand, Error> {
     if address_class(class) {
-        if !super::identity(cx.profile) {
-            return Err(refuse());
-        }
         if null_constant(cx, v) || is_null_roots(cx, v) {
             return Ok(HandleOperand::NullAddress);
         }
         if cx.param(v).is_some() || handle_class(cx, v) != Some(class) {
-            return Err(refuse());
+            return Err(refuse(AccessCause::HandleClass));
         }
         if handle_domain(cx, v, class)? != DomainKind::Heap {
-            return Err(refuse());
+            return Err(refuse(AccessCause::HandleClass));
         }
         return Ok(HandleOperand::Value(operand(cx, v)?));
     }
@@ -1163,7 +1160,7 @@ pub fn select(
                 Some(c) if address_class(c) => {
                     HandleStrategy::AddressLoad(Box::new(lookup_address(cx, *ptr, *align, m)?))
                 }
-                _ => return Err(refuse()),
+                _ => return Err(refuse(AccessCause::HandleUse)),
             }
         }
         // A handle loaded through a buffer pointer that can only be null, or the integer round
@@ -1301,13 +1298,6 @@ fn lookup_address(
     align: Option<crate::air::ir::Align>,
     m: &mut Meter,
 ) -> Result<IdLoad, Error> {
-    if !cx.profile.fields().leaf.int64 {
-        return Err(Unsupported::needs(
-            Feature::RayTracing,
-            crate::error::Capability::Feature(crate::device::VkFeature::ShaderInt64),
-        )
-        .into());
-    }
     let bytes = align.map_or(1, |a| a.bytes());
     handles::member_access(cx.entry, cx.memory, cx.body, ptr, bytes, m)?;
     let leaf = Leaf {
@@ -1572,6 +1562,7 @@ fn store_identity_handle(
                 coherence: None,
                 volatile: false,
                 blob: false,
+                speculative: false,
             })
         }
     };

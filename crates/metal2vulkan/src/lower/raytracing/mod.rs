@@ -1353,19 +1353,18 @@ fn null_table(cx: &mut SelectCx<'_>, at: InstId) -> Result<RayTracingStrategy, E
         if only_table(cx, r, v) {
             continue;
         }
-        let identity_forward = crate::lower::access::identity(cx.profile)
-            && matches!(
-                cx.body.insts.get(r).map(|i| &i.kind),
-                Some(
-                    InstKind::Select { .. }
-                        | InstKind::Cast {
-                            op: CastOp::Bitcast | CastOp::AddrSpaceCast,
-                            ..
-                        }
-                        | InstKind::Freeze(_)
-                        | InstKind::Phi { .. }
-                )
-            );
+        let identity_forward = matches!(
+            cx.body.insts.get(r).map(|i| &i.kind),
+            Some(
+                InstKind::Select { .. }
+                    | InstKind::Cast {
+                        op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                        ..
+                    }
+                    | InstKind::Freeze(_)
+                    | InstKind::Phi { .. }
+            )
+        );
         if identity_forward {
             needs_value = true;
         } else {
@@ -1448,14 +1447,13 @@ fn plan_intersect_inputs(
                     check_ift_opt_in(cx)?;
                     Some(TableSource::Slot(table_of(a)?))
                 }
-                None if crate::lower::access::identity(cx.profile)
-                    && matches!(
-                        cx.memory.repr(v),
-                        Some(Repr::Handle {
-                            class: HandleClass::IntersectionTable,
-                            ..
-                        })
-                    ) =>
+                None if matches!(
+                    cx.memory.repr(v),
+                    Some(Repr::Handle {
+                        class: HandleClass::IntersectionTable,
+                        ..
+                    })
+                ) =>
                 {
                     check_ift_opt_in(cx)?;
                     let is_null = matches!(
@@ -1468,15 +1466,6 @@ fn plan_intersect_inputs(
                     } else if domain_kind(cx, v, HandleClass::IntersectionTable)?
                         == DomainKind::Heap
                     {
-                        if !cx.profile.fields().leaf.int64 {
-                            return Err(refuse(
-                                cx,
-                                Unsupported::needs(
-                                    Feature::IntersectionFunctionTable,
-                                    Capability::Feature(VkFeature::ShaderInt64),
-                                ),
-                            ));
-                        }
                         let vid = cx
                             .values
                             .id(v)
@@ -1505,15 +1494,13 @@ fn plan_intersect_inputs(
                 let (slot, level) = slot_of(b)?;
                 (AccelSource::Slot(slot), Some(level))
             }
-            None if crate::lower::access::identity(cx.profile)
-                && matches!(
-                    cx.memory.repr(s),
-                    Some(Repr::Handle {
-                        class: HandleClass::AccelerationStructure,
-                        ..
-                    })
-                )
-                && domain_kind(cx, s, HandleClass::AccelerationStructure)? == DomainKind::Heap =>
+            None if matches!(
+                cx.memory.repr(s),
+                Some(Repr::Handle {
+                    class: HandleClass::AccelerationStructure,
+                    ..
+                })
+            ) && domain_kind(cx, s, HandleClass::AccelerationStructure)? == DomainKind::Heap =>
             {
                 let missing = missing_ray_features(cx, true);
                 if !missing.is_empty() {

@@ -523,7 +523,7 @@ stage2:
         }
         Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected: {why}"),
     };
-    let p = profile("amd-780m-radv", DevicePolicy::default()).expect("profile");
+    let p = profile("amd-780m-radv").expect("profile");
     let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{e}"));
     link_and_validate(&a, &p).unwrap_or_else(|e| panic!("L3: {e}"));
     // Two disjoint `[32 x float]` (`128 B` each) share one `128 B` slot + one `<3 x float>`

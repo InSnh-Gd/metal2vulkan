@@ -481,6 +481,10 @@ pub fn function_key(
     if inputs.texture_rows {
         h.bytes(b"texture-rows");
     }
+    if !inputs.psb_slots.is_empty() {
+        h.bytes(b"psb-slots")
+            .bytes(format!("{:?}", inputs.psb_slots).as_bytes());
+    }
     if inputs.rt_curves {
         h.bytes(b"rt-curves");
     }

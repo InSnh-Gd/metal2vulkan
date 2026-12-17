@@ -375,7 +375,7 @@ fn declare_heap_as(
             }
             (Dim::Cube, SymDim::Cube)
         }
-        ImageDim::Cube if crate::lower::access::identity(cx.profile) && !h.uses.sample => {
+        ImageDim::Cube if !h.uses.sample => {
             cube_as_array = true;
             (Dim::D2, SymDim::D2)
         }

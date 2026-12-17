@@ -528,7 +528,7 @@ fn written_before_barrier_omits_workgroup_null_initializer() {
     let mut desc = description("runtime-floor").expect("description");
     desc.features
         .remove(&VkFeature::ShaderZeroInitializeWorkgroupMemory);
-    let no_zero = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES)
+    let no_zero = Device::from_queries(desc)
         .expect("device")
         .profile()
         .clone();

@@ -729,7 +729,7 @@ fn null_thread_source(cx: &EmitCx<'_>, v: ValueId) -> bool {
 /// to the low word with the carry into the high word (`psb::add_slot_offset`). Made once, before the
 /// body ([`make_ahead`]). What a pointer compare, a converted or stored pointer, and an access
 /// from the word below it read.
-pub(super) fn slot_address(
+pub(crate) fn slot_address(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     slot: SlotRef,

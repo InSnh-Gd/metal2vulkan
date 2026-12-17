@@ -6,7 +6,7 @@
 use std::sync::RwLock;
 
 use crate::device::requirements::{VkExtension, VkFeature};
-use crate::device::{Device, DevicePolicy, DeviceProfile};
+use crate::device::{Device, DeviceProfile};
 use crate::lower::select::LowerInputs;
 use crate::pipeline::testing::{
     compile_kept, compile_kept_with, description, link_and_validate, llvm_assemble_text,
@@ -20,7 +20,7 @@ static WMMA_ENV_LOCK: RwLock<()> = RwLock::new(());
 
 /// RDNA 4-like compute profile derived from committed `amd-780m-radv` with
 /// `VK_KHR_cooperative_matrix` + `VK_KHR_shader_bfloat16` and 64 KiB LDS.
-fn rdna4_wmma_profile(policy: DevicePolicy) -> DeviceProfile {
+fn rdna4_wmma_profile() -> DeviceProfile {
     let mut desc = description("amd-780m-radv").expect("amd-780m-radv description");
     desc.extensions.insert(VkExtension::KhrCooperativeMatrix);
     desc.extensions.insert(VkExtension::KhrShaderBfloat16);
@@ -32,7 +32,7 @@ fn rdna4_wmma_profile(policy: DevicePolicy) -> DeviceProfile {
     desc.features
         .insert(VkFeature::VulkanMemoryModelDeviceScope);
     desc.limits.max_compute_shared_memory_size = 65536;
-    Device::from_queries(desc, policy)
+    Device::from_queries(desc)
         .expect("rdna4 wmma device")
         .profile()
         .clone()
@@ -247,8 +247,8 @@ fn wmma_2x2_f16_and_bf16_normal_and_transposed_validate() {
         ),
     ];
 
-    for policy in [DevicePolicy::default(), DevicePolicy::RESIDENT_TABLES] {
-        let prof = rdna4_wmma_profile(policy);
+    let prof = rdna4_wmma_profile();
+    {
         for &(name, ab_ty, ab_suf, cd_ty, cd_suf, a_trans, b_trans, splat) in &cases {
             let ir = make_lds_2x2_ir(ab_ty, ab_suf, cd_ty, cd_suf, a_trans, b_trans, splat);
             let Some(bc) = assemble_ir(&ir) else { return };
@@ -298,7 +298,7 @@ fn wmma_2x2_f16_and_bf16_normal_and_transposed_validate() {
 #[test]
 fn wmma_mlx_steel_kloop_persistent_accumulator_validates() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // MLX `steel_gemm_fused`-style K-loop: preheader zero-fill -> loop phi accumulators ->
     // direct LDS loads + 8 MACs -> exit direct LDS store (zero scratch!) AND epilogue unpack.
@@ -522,7 +522,7 @@ declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64{ab
 #[test]
 fn wmma_qmm_register_dequant_lds_restaging_and_64kib_budget_guard() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // 1. Both FP16 and BF16 register-dequantized fragments re-stage via LDS scratch -> WMMA!
     for &(label, ab_ty, ab_suf) in &[("qmm_f16", "half", "f16"), ("qmm_bf16", "bfloat", "bf16")] {
@@ -581,7 +581,7 @@ fn wmma_qmm_register_dequant_lds_restaging_and_64kib_budget_guard() {
 #[test]
 fn wmma_kill_switch_env_forces_scalar_fallback() {
     let _write = WMMA_ENV_LOCK.write().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
     let ir = make_lds_2x2_ir("half", "f16", "float", "f32", false, false, false);
     let Some(bc) = assemble_ir(&ir) else { return };
 
@@ -621,7 +621,7 @@ fn wmma_kill_switch_env_forces_scalar_fallback() {
 #[test]
 fn wmma_unsupported_f32_and_direct_psb_validate() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // 1. Unsupported `f32 × f32 -> f32` 2×2 grid must cleanly fall back to scalar.
     let ir_f32 = make_lds_2x2_ir("float", "f32", "float", "f32", false, false, false);
@@ -724,7 +724,7 @@ declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addr
         .insert(VkFeature::VulkanMemoryModelDeviceScope);
     psb_desc.features.remove(&VkFeature::PipelineRobustness);
     psb_desc.limits.max_compute_shared_memory_size = 65536;
-    let psb_prof = Device::from_queries(psb_desc, DevicePolicy::default())
+    let psb_prof = Device::from_queries(psb_desc)
         .expect("psb device")
         .profile()
         .clone();
@@ -747,7 +747,7 @@ declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addr
 #[test]
 fn wmma_gep_displaced_for_loop_runtime_stride_and_tk4_chain_validate() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // Exercises real MLX `steel_gemm_fused` idioms:
     // - `for`-loop (`entry -> header -> body -> header`, exit reading header phis),
@@ -1076,7 +1076,7 @@ declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32
 #[test]
 fn wmma_mlx_fpext_widened_half_and_bfloat_direct_and_qmm_validate() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // 1. Direct LDS `Load8x8<half|bfloat>` -> vector `fpext` -> `<64 x float>` MACs:
     //    must unwrap `fpext` into zero-scratch direct `OpCooperativeMatrixLoadKHR` + WMMA!
@@ -1181,7 +1181,7 @@ fn wmma_mlx_fpext_widened_half_and_bfloat_direct_and_qmm_validate() {
 #[test]
 fn wmma_mlx_steel_predicated_epilogue_lcssa_multiblock_loop_validates() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // Realistic MLX `steel_gemm_fused` kernel combining:
     // - Guarded K-loop (`if (k_iters > 0)` -> `preheader` -> loop vs bypass to `exit`),
@@ -1339,7 +1339,7 @@ declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16
 #[test]
 fn wmma_mlx_dynamic_threadgroup_zero_scratch_and_capped_lds_validates() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // 1. Dynamic `[[threadgroup(0)]]` (`!tg.regions.is_empty()`) with zero-scratch direct loads,
     //    guarded LCSSA K-loop, and direct device store -> MUST coalesce with 0 extra scratch!
@@ -1477,7 +1477,7 @@ declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addr
 #[test]
 fn wmma_mlx_phi_select_tg_ptrs_and_cross_block_fpext_and_private_spill_validates() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     // Exercises Blocker 3:
     // - LSR-split parallel loop-carried pointer `Phi`s (`%pa00..%pa11`) advancing by stride each iter,
@@ -1779,7 +1779,7 @@ declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32
 #[test]
 fn wmma_mlx_qmm4_dequant_f16_bf16_and_strict_f32_reject_validate() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     for &(mode, expect_bf16) in &[("qmm4_f16", false), ("qmm4_bf16_emulated", true)] {
         let ir = make_mlx_qmm4_dequant_ir(mode);
@@ -1825,7 +1825,7 @@ fn wmma_mlx_qmm4_dequant_f16_bf16_and_strict_f32_reject_validate() {
 
 /// RDNA 4 compute profile with `VK_KHR_cooperative_matrix`, `VK_KHR_shader_bfloat16`, and
 /// `VK_EXT_shader_float8` (`shaderFloat8` + `shaderFloat8CooperativeMatrix`).
-fn rdna4_wmma_fp8_profile(policy: DevicePolicy) -> DeviceProfile {
+fn rdna4_wmma_fp8_profile() -> DeviceProfile {
     let mut desc = description("amd-780m-radv").expect("amd-780m-radv description");
     desc.extensions.insert(VkExtension::KhrCooperativeMatrix);
     desc.extensions.insert(VkExtension::KhrShaderBfloat16);
@@ -1841,7 +1841,7 @@ fn rdna4_wmma_fp8_profile(policy: DevicePolicy) -> DeviceProfile {
     desc.features
         .insert(VkFeature::VulkanMemoryModelDeviceScope);
     desc.limits.max_compute_shared_memory_size = 65536;
-    Device::from_queries(desc, policy)
+    Device::from_queries(desc)
         .expect("rdna4 wmma fp8 device")
         .profile()
         .clone()
@@ -1850,7 +1850,7 @@ fn rdna4_wmma_fp8_profile(policy: DevicePolicy) -> DeviceProfile {
 #[test]
 fn wmma_partial_threadgroups_unblocks_tail_with_unpack_and_blocks_partial_groups() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     let ir_with_barrier = make_lds_2x2_ir("half", "f16", "float", "f32", false, false, false);
     let ir_no_barrier =
@@ -2023,7 +2023,7 @@ declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addr
         .insert(VkFeature::VulkanMemoryModelDeviceScope);
     psb_desc.features.remove(&VkFeature::PipelineRobustness);
     psb_desc.limits.max_compute_shared_memory_size = 65536;
-    let psb_prof = Device::from_queries(psb_desc, DevicePolicy::RESIDENT_TABLES)
+    let psb_prof = Device::from_queries(psb_desc)
         .expect("psb device")
         .profile()
         .clone();
@@ -2208,8 +2208,8 @@ declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32
 #[test]
 fn wmma_fp8_native_and_from_fp8_widened_validate_and_fallback() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof_fp8 = rdna4_wmma_fp8_profile(DevicePolicy::default());
-    let prof_no_fp8 = rdna4_wmma_profile(DevicePolicy::default());
+    let prof_fp8 = rdna4_wmma_fp8_profile();
+    let prof_no_fp8 = rdna4_wmma_profile();
 
     // 1. Native Cell::Fp8 (`f8e4m3fn` and `f8e5m2`) coalesce to native FP8 WMMA when enabled
     //    and fall back cleanly to `super::matrix` when `ShaderFloat8CooperativeMatrix` is absent.
@@ -2583,7 +2583,7 @@ declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32
 #[test]
 fn wmma_mlx_steel_gemm_fused_block_mma_unroll_and_shuffle_bridge_validate() {
     let _guard = WMMA_ENV_LOCK.read().unwrap();
-    let prof = rdna4_wmma_profile(DevicePolicy::default());
+    let prof = rdna4_wmma_profile();
 
     for &(elem_ty, elem_align, label) in &[
         ("half", 2u32, "mlx_steel_f16"),

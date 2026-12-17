@@ -38,7 +38,7 @@ use crate::lower::dispatch;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx, SlotChoice};
 use crate::lower::strategy::Strategy;
-use crate::lower::sync::barrier::{self, BarrierModel, BarrierStrategy, Origin as BarrierOrigin};
+use crate::lower::sync::barrier::{self, BarrierModel};
 use crate::lower::sync::memory_model::MemoryModelStrategy;
 use crate::memory::arena::Arena;
 use crate::memory::leaf::{k32, Units};
@@ -1398,9 +1398,7 @@ fn analyze_direct_mem(
             let ds = ptrs.map(|p| decomp_buf_ptr(strategy, p));
             match lowering {
                 SlotLowering::Psb { start } => {
-                    if cx.families.access.psb_contained
-                        || cx.families.access.variable.contains(&choice.slot)
-                    {
+                    if cx.families.access.variable.contains(&choice.slot) {
                         return None;
                     }
                     let use_elem_ptr = eb == 4 || has_storage_16bit;
@@ -1914,16 +1912,6 @@ fn match_direct_store(
             .inst(mid_id)
             .and_then(|v| strategy.get(v.index()))
             .and_then(Option::as_ref);
-        // `lower::simd::lockstep` conservatively inserts a barrier between disjoint `Store8x8`
-        // quadrants whose 1D byte hulls overlap; fusing all 4 quadrants into one
-        // `OpCooperativeMatrixStoreKHR` eliminates that intra-quad ordering hazard.
-        if matches!(
-            mid_strat,
-            Some(Strategy::Barrier(BarrierStrategy::Barrier(b)))
-                if b.origin == BarrierOrigin::Lockstep
-        ) {
-            continue;
-        }
         if may_touch_memory(mid_inst, mid_strat) {
             return None;
         }
@@ -3624,11 +3612,6 @@ pub(crate) fn plan(
         return;
     }
     if cx.families.memory_model.coherent_resources {
-        return;
-    }
-    let storage_images =
-        cx.descriptors.storage_images > 0 || cx.families.texture.heap_storage_images();
-    if storage_images {
         return;
     }
 
@@ -5596,9 +5579,8 @@ fn emit_direct_mem_addr(
         DirectMemTarget::Psb {
             ptr00,
             slot_idx,
-            root,
-            start,
             use_elem_ptr,
+            ..
         } => {
             let Some(choice) = cx.plan.slots.get(slot_idx).copied().flatten() else {
                 return Err(cx.fail("WMMA PSB access names an unplanned slot"));
@@ -5606,18 +5588,13 @@ fn emit_direct_mem_addr(
             let p = cx.operand(fb, ptr00)?;
             let m0 = access::emit::fat_part(fb, p, 1)?;
             let m = fb.binary(BinOp::IAdd, m0, orig_bytes)?;
-            let addr = if cx.plan.families.access.identity {
-                let slot_addr = cx.slot_address_u64(fb, choice.slot, false, true)?;
-                let u64_ = fb.module().ty(Type::Int {
-                    width: 64,
-                    signed: false,
-                })?;
-                let disp = fb.convert(ConvOp::SConvert, m, u64_)?;
-                fb.binary(BinOp::IAdd, slot_addr, disp)?
-            } else {
-                let table = cx.push_field(fb, PushField::RootTableAddress)?;
-                access::psb::unchecked_address(fb, table, root, m, start)?
-            };
+            let slot_addr = access::pointer::slot_address(cx, fb, choice.slot)?;
+            let u64_ = fb.module().ty(Type::Int {
+                width: 64,
+                signed: false,
+            })?;
+            let disp = fb.convert(ConvOp::SConvert, m, u64_)?;
+            let addr = fb.binary(BinOp::IAdd, slot_addr, disp)?;
             let (pointee_ty, align, stride) = if use_elem_ptr {
                 let ty = match mem.cell {
                     FloatFmt::F32 | FloatFmt::F64 => fb.module().ty(Type::Float { width: 32 })?,

@@ -683,6 +683,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", input_attachments: {}", "")
                 .replace(", tile_image_attachments: false", "")
                 .replace(", texture_rows: false", "")
+                .replace(", psb_slots: {}", "")
                 .replace(", rt_curves: false", "")
                 .replace(", rt_motion: false", "")
                 .replace(", rt_ift: false", ""),

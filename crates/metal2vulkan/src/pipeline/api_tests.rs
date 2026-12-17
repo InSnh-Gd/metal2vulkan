@@ -284,6 +284,10 @@ mod serde_round_trips {
             input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
             tile_image_attachments: true,
             texture_rows: true,
+            psb_slots: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 0)]),
+            rt_curves: true,
+            rt_motion: true,
+            rt_ift: true,
         });
     }
 

@@ -51,6 +51,7 @@ fn build_f1_module(
         unnamed_addr: Default::default(),
         align: None,
         section: None,
+        thread_local: false,
     });
     let desc_addr = mb.global_addr(desc_global);
 
@@ -380,6 +381,7 @@ fn f2_matches_cooperative_tensor_k_loop() {
         unnamed_addr: Default::default(),
         align: None,
         section: None,
+        thread_local: false,
     });
     let desc_addr = mb.global_addr(dg);
 
@@ -928,6 +930,7 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
         unnamed_addr: Default::default(),
         align: None,
         section: None,
+        thread_local: false,
     });
     let desc_addr = mb.global_addr(desc_global);
 
@@ -1378,6 +1381,7 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     );
 
@@ -1415,6 +1419,7 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
                     volatile: false,
                     atomic: None,
                     range: None,
+                    speculative: false,
                 },
             );
             let base_idx = if matches!(kind, TestEpKind::BiasRelu) {
@@ -1456,6 +1461,7 @@ fn build_f2_epilogue_module(kind: TestEpKind) -> ModuleParts {
                     volatile: false,
                     atomic: None,
                     range: None,
+                    speculative: false,
                 },
             );
             let added = fb.push(

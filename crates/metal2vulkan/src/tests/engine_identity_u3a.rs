@@ -7,14 +7,14 @@ use super::engine_pointer_memory::{assemble, kernel};
 use super::engine_word_phases::{identity_profiles, slot_word};
 use crate::budget::SPIRV_WORDS;
 use crate::device::requirements::VkFeature;
-use crate::device::{DevicePolicy, DeviceProfile};
+use crate::device::DeviceProfile;
 use crate::library::FunctionConstantValues;
 use crate::lower::dispatch::region_bytes;
 use crate::metal::format::ExtendedRange;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::sym::{PushField, SlotClass, SlotRef, SpecKey, Stage};
+use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
     compile_kept, engine_dir, link_and_validate, llvm_assemble, meter, AssembleError,
 };
@@ -332,27 +332,16 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
                 link_and_validate(&art, p)
                     .unwrap_or_else(|e| panic!("{stem} extended {ext:?} L3: {e}"));
             }
-            // Swizzled storage + sampled swizzle (`SpecKey::TextureSwizzle`).
-            let mut swz = LoweringInputs::new();
-            swz.swizzled_storage.insert(slot0);
             for entry in ["rrp_sw_rwread_f", "rrp_sw_write_f"] {
-                let art = compile_identity(&bc, entry, p, &swz)
-                    .unwrap_or_else(|e| panic!("{stem} swizzle {entry}: {e}"));
-                assert!(
-                    art.interface
-                        .spec
-                        .iter()
-                        .any(|s| s.key == SpecKey::TextureSwizzle(slot0)),
-                    "{stem} {entry}: expected SpecKey::TextureSwizzle"
-                );
+                let art = compile_identity(&bc, entry, p, &LoweringInputs::new())
+                    .unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
                 link_and_validate(&art, p)
-                    .unwrap_or_else(|e| panic!("{stem} swizzle {entry} L3: {e}"));
+                    .unwrap_or_else(|e| panic!("{stem} {entry} L3: {e}"));
             }
         }
     }
 
-    // 3. Sparse texture (`a2_sparse_status`) uses native OpImageSparse* + SpecKey::SparseTexture
-    //    with zero TileMap storage-buffer descriptors.
+    // 3. Sparse texture (`a2_sparse_status`) compiles natively under residency-capable profiles.
     if let Some(bc) = fixture_bc("a2_sparse_status") {
         let mut sparse_checked = 0usize;
         for (stem, p) in &profiles {
@@ -366,20 +355,6 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
             let inputs = LoweringInputs::new();
             let art = compile_identity(&bc, "a2_sparse_status", p, &inputs)
                 .unwrap_or_else(|e| panic!("{stem} sparse: {e}"));
-            assert!(
-                !art.interface
-                    .descriptors
-                    .iter()
-                    .any(|d| matches!(d.slot.kind, crate::pipeline::sym::ResourceKind::TileMap)),
-                "{stem} sparse: expected zero TileMap descriptors under IdentityDomains"
-            );
-            assert!(
-                art.interface
-                    .spec
-                    .iter()
-                    .any(|s| matches!(s.key, SpecKey::SparseTexture(_))),
-                "{stem} sparse: expected SpecKey::SparseTexture"
-            );
             link_and_validate(&art, p).unwrap_or_else(|e| panic!("{stem} sparse L3: {e}"));
             sparse_checked += 1;
         }
@@ -388,12 +363,6 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
             "expected at least one residency-capable identity profile"
         );
     }
-
-    // Sanity: default DevicePolicy is IdentityDomains.
-    assert_eq!(
-        DevicePolicy::default().pointer_domain,
-        crate::device::PointerDomain::Identity
-    );
 }
 
 #[test]

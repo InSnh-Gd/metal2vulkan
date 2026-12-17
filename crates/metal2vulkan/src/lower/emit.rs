@@ -250,9 +250,6 @@ enum Invariant {
     Bounds(SlotRef, bool),
     /// A checked slot's limit for accesses of a size in bytes ([`EmitCx::slot_limit`]).
     Limit(SlotRef, u32),
-    /// Buffer slot's 64-bit address (`false` = Metal address, `true` = Metal address less
-    /// `SLOT_ADDRESS_BIAS`), derived once from `PushField::SlotGuestBase` ([`EmitCx::slot_address_u64`]).
-    SlotAddress(SlotRef, bool),
     /// A 16-byte line of the function's parameter block ([`EmitCx::block_line`]).
     BlockLine(u32),
     /// A value of a buffer slot's address ([`SlotMemo`]).
