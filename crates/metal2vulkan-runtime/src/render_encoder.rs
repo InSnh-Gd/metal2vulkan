@@ -2062,6 +2062,23 @@ impl RenderCommandEncoder {
         self.set_buffer_offset(VERTEX, offset, 0, index)
     }
 
+    /// Returns a cloned `Arc<Core>` for mesh-shader draw helpers.
+    pub(crate) fn core_arc(&self) -> Arc<Core> {
+        Arc::clone(self.building.as_ref().expect("open render encoder").device.core())
+    }
+
+    /// Returns the active `VkCommandBuffer` inside the current dynamic rendering pass.
+    pub(crate) fn active_render_command_buffer(&mut self) -> Result<vk::CommandBuffer, Error> {
+        self.drew = true;
+        self.pass_drew = true;
+        Ok(self.command)
+    }
+
+    /// Retains an indirect mesh argument buffer until the command buffer retires.
+    pub(crate) fn keep_mesh_indirect_buffer(&mut self, buffer: &Buffer) {
+        self.building().keep_buffer(buffer);
+    }
+
     /// `setVertexBufferOffset:attributeStride:atIndex:`: the buffer bound at `index` moved to
     /// `offset`, as [`set_vertex_buffer_offset`](Self::set_vertex_buffer_offset) moves it, with
     /// `stride` in place of the slot's, read as

@@ -2210,3 +2210,276 @@ impl Surface {
         self.release.release.pending()
     }
 }
+
+// ============================================================================
+// External DRM-format-modifier VkImage/VkDeviceMemory import (ioaccel_vram / DisplayPipe)
+// ============================================================================
+
+/// One explicit memory plane layout for [`DrmModifierImageSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmModifierPlaneLayout {
+    /// Byte offset of this plane in the external allocation.
+    pub offset: u64,
+    /// Row stride in bytes.
+    pub row_pitch: u64,
+    /// Array pitch in bytes (0 for single-layer 2D).
+    pub array_pitch: u64,
+    /// Depth pitch in bytes (0 for 2D).
+    pub depth_pitch: u64,
+}
+
+/// Specification for importing an external DRM-format-modifier image (such as a macOS
+/// `ioaccel_vram` / IOSurface shared VRAM surface) into a zero-copy `VkImage` + `VkDeviceMemory`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DrmModifierImageSpec {
+    /// Vulkan pixel format of the imported image.
+    pub format: vk::Format,
+    /// Image width in texels.
+    pub width: u32,
+    /// Image height in texels.
+    pub height: u32,
+    /// Explicit DRM format modifier (`0` for `DRM_FORMAT_MOD_LINEAR`, or tiled/DCC modifier).
+    pub drm_format_modifier: u64,
+    /// Requested `VkImageUsageFlags`.
+    pub usage: vk::ImageUsageFlags,
+    /// Memory planes (1..=4).
+    pub planes: Vec<DrmModifierPlaneLayout>,
+    /// Total allocation size in bytes of the external handle.
+    pub allocation_size: u64,
+    /// External handle type (`DMA_BUF_EXT` or `OPAQUE_FD`).
+    pub handle_type: vk::ExternalMemoryHandleTypeFlags,
+}
+
+/// A zero-copy `VkImage` + `VkDeviceMemory` imported with an explicit DRM format modifier.
+#[derive(Clone)]
+pub struct ImportedDrmImage {
+    inner: Arc<ImportedDrmImageInner>,
+}
+
+struct ImportedDrmImageInner {
+    core: Arc<Core>,
+    image: vk::Image,
+    view: Option<vk::ImageView>,
+    memory: vk::DeviceMemory,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    drm_format_modifier: u64,
+}
+
+impl Drop for ImportedDrmImageInner {
+    fn drop(&mut self) {
+        self.core
+            .reaper
+            .give(crate::reaper::Job::Free(crate::reaper::Free::ImportedDrmImage {
+                image: self.image,
+                view: self.view,
+                memory: self.memory,
+            }));
+    }
+}
+
+impl ImportedDrmImage {
+    /// Raw imported `VkImage`.
+    pub fn raw_image(&self) -> vk::Image {
+        self.inner.image
+    }
+
+    /// Optional default 2D `VkImageView`.
+    pub fn raw_view(&self) -> Option<vk::ImageView> {
+        self.inner.view
+    }
+
+    /// Raw imported `VkDeviceMemory`.
+    pub fn raw_memory(&self) -> vk::DeviceMemory {
+        self.inner.memory
+    }
+
+    /// Image format.
+    pub fn format(&self) -> vk::Format {
+        self.inner.format
+    }
+
+    /// Image width in texels.
+    pub fn width(&self) -> u32 {
+        self.inner.width
+    }
+
+    /// Image height in texels.
+    pub fn height(&self) -> u32 {
+        self.inner.height
+    }
+
+    /// DRM format modifier active on this image.
+    pub fn drm_format_modifier(&self) -> u64 {
+        self.inner.drm_format_modifier
+    }
+}
+
+impl Device {
+    /// Imports an external Unix file descriptor (`DMA_BUF_EXT` or `OPAQUE_FD`) as a zero-copy
+    /// DRM-format-modifier `VkImage` + `VkDeviceMemory` (for `ioaccel_vram` / `DisplayPipe`
+    /// zero-copy sharing). Fails closed when `VK_EXT_image_drm_format_modifier` or
+    /// `VK_KHR_external_memory_fd` is unavailable.
+    #[cfg(unix)]
+    pub fn import_drm_modifier_image(
+        &self,
+        fd: std::os::fd::OwnedFd,
+        spec: &DrmModifierImageSpec,
+    ) -> Result<ImportedDrmImage, Error> {
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+        let core = self.core();
+        if core.closed() {
+            return Err(Error::Quiesced);
+        }
+        if spec.width == 0 || spec.height == 0 || spec.planes.is_empty() || spec.planes.len() > MAX_PLANES {
+            return Err(Error::Refused(Refusal::SurfacePlanes {
+                planes: spec.planes.len(),
+                pitch_multiple: 1,
+                start_multiple: 1,
+            }));
+        }
+        if !core.exports.modifiers {
+            return Err(Error::Vulkan {
+                call: "vkCreateImage(DrmFormatModifier)",
+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            });
+        }
+        let Some(fd_ext) = &core.imports.dma_buf else {
+            return Err(Error::Limit(Limit::NoImport {
+                handle: crate::ImportHandle::DmaBuf,
+            }));
+        };
+
+        let subresource_layouts: Vec<vk::SubresourceLayout> = spec
+            .planes
+            .iter()
+            .map(|p| vk::SubresourceLayout {
+                offset: p.offset,
+                size: 0,
+                row_pitch: p.row_pitch,
+                array_pitch: p.array_pitch,
+                depth_pitch: p.depth_pitch,
+            })
+            .collect();
+        let mut drm_explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(spec.drm_format_modifier)
+            .plane_layouts(&subresource_layouts);
+        let mut ext_img =
+            vk::ExternalMemoryImageCreateInfo::default().handle_types(spec.handle_type);
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: spec.width,
+                height: spec.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut drm_explicit)
+            .push_next(&mut ext_img);
+
+        // SAFETY: `VK_EXT_image_drm_format_modifier` is enabled and all chained structs live.
+        let image = unsafe { core.device.create_image(&img_info, None) }
+            .map_err(Error::vulkan("vkCreateImage"))?;
+        // SAFETY: `image` was just created on `core.device`.
+        let mem_reqs = unsafe { core.device.get_image_memory_requirements(image) };
+
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        // SAFETY: `fd` is open and `VK_KHR_external_memory_fd` is enabled.
+        if let Err(res) =
+            unsafe { fd_ext.get_memory_fd_properties(spec.handle_type, fd.as_raw_fd(), &mut fd_props) }
+        {
+            // SAFETY: destroying unused image on query failure.
+            unsafe { core.device.destroy_image(image, None) };
+            return Err(Error::Vulkan {
+                call: "vkGetMemoryFdPropertiesKHR",
+                result: res,
+            });
+        }
+        let usable_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
+        if usable_bits == 0 {
+            // SAFETY: destroying unused image on incompatible memory type.
+            unsafe { core.device.destroy_image(image, None) };
+            return Err(Error::Limit(Limit::ImportType {
+                handle: crate::ImportHandle::DmaBuf,
+                offered: fd_props.memory_type_bits,
+                listed: mem_reqs.memory_type_bits,
+            }));
+        }
+        let memory_type_index = usable_bits.trailing_zeros();
+        let alloc_size = spec.allocation_size.max(mem_reqs.size);
+
+        let raw_fd = fd.into_raw_fd();
+        let mut import_fd = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(spec.handle_type)
+            .fd(raw_fd);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(alloc_size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut import_fd)
+            .push_next(&mut dedicated);
+
+        // SAFETY: valid dedicated fd import for `image`; `raw_fd` ownership moves on success.
+        let memory = match unsafe { core.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(res) => {
+                // SAFETY: import failed; close `raw_fd` and destroy unused `image`.
+                unsafe {
+                    drop(OwnedFd::from_raw_fd(raw_fd));
+                    core.device.destroy_image(image, None);
+                }
+                return Err(Error::Vulkan {
+                    call: "vkAllocateMemory(DrmImport)",
+                    result: res,
+                });
+            }
+        };
+        // SAFETY: binding dedicated imported memory to `image` at offset 0.
+        if let Err(res) = unsafe { core.device.bind_image_memory(image, memory, 0) } {
+            // SAFETY: freeing unused image and memory.
+            unsafe {
+                core.device.destroy_image(image, None);
+                core.device.free_memory(memory, None);
+            }
+            return Err(Error::Vulkan {
+                call: "vkBindImageMemory",
+                result: res,
+            });
+        }
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(spec.format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: `image` is bound and valid.
+        let view = unsafe { core.device.create_image_view(&view_info, None) }.ok();
+
+        Ok(ImportedDrmImage {
+            inner: Arc::new(ImportedDrmImageInner {
+                core: Arc::clone(core),
+                image,
+                view,
+                memory,
+                format: spec.format,
+                width: spec.width,
+                height: spec.height,
+                drm_format_modifier: spec.drm_format_modifier,
+            }),
+        })
+    }
+}

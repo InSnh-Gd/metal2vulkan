@@ -1277,6 +1277,49 @@ impl ComputeCommandEncoder {
         self.dispatch(Grid::Indirect(buffer, offset), threads_per_threadgroup)
     }
 
+    /// Records Metal 4 `copyFromTensor:` buffer-copy spans into the current command buffer.
+    pub(crate) fn record_tensor_copy_spans(
+        &mut self,
+        src: &Buffer,
+        src_base: u64,
+        dst: &Buffer,
+        dst_base: u64,
+        spans: &[crate::metal4::TensorCopySpan],
+    ) -> Result<(), Error> {
+        let building = recording(&mut self.building);
+        let core = Arc::clone(building.device.core());
+        if !src.is_of(&core) || !dst.is_of(&core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        let (src_vk, src_vk_base) = src.vk_range(src_base);
+        let (dst_vk, dst_vk_base) = dst.vk_range(dst_base);
+        let regions: Vec<vk::BufferCopy> = spans
+            .iter()
+            .map(|s| vk::BufferCopy {
+                src_offset: src_vk_base + s.src_offset,
+                dst_offset: dst_vk_base + s.dst_offset,
+                size: s.size,
+            })
+            .collect();
+        let cmd = building.record_command_buffer()?;
+        let pre = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE);
+        let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&pre));
+        // SAFETY: `cmd` is open and recording on `core.device`; both buffers stay kept until retire.
+        unsafe {
+            core.device.cmd_pipeline_barrier2(cmd, &dep);
+            core.device.cmd_copy_buffer(cmd, src_vk, dst_vk, &regions);
+        }
+        building.keep_buffer(src);
+        building.keep_buffer(dst);
+        building.owe_other();
+        self.wrote = true;
+        Ok(())
+    }
+
     /// `endEncoding`: an encoder that wrote anything owes one barrier, which the next command or
     /// the segment's end records.
     pub fn end_encoding(mut self) {

@@ -136,6 +136,18 @@ pub(crate) enum Free {
     RowsView(vk::BufferView),
     /// A released sampler state's index and owner word (`Arrays::vacate_samplers`).
     SamplerIndex(u32, Owner),
+    /// A dropped ray-tracing acceleration structure and its dedicated storage buffer & memory.
+    AccelerationStructure {
+        handle: vk::AccelerationStructureKHR,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+    },
+    /// A dropped DRM-format-modifier imported image, its view, and its imported memory.
+    ImportedDrmImage {
+        image: vk::Image,
+        view: Option<vk::ImageView>,
+        memory: vk::DeviceMemory,
+    },
 }
 
 impl Reaper {
@@ -413,6 +425,35 @@ pub(crate) fn free(core: &Core, object: Free) {
         Free::SamplerIndex(index, owner) => unsafe {
             (core.arrays).vacate_samplers(device, &core.counters, index, owner)
         },
+        Free::AccelerationStructure {
+            handle,
+            buffer,
+            memory,
+        } => {
+            if let Some(accel) = &core.rt.accel {
+                // SAFETY: no pending command buffer uses this acceleration structure.
+                unsafe { accel.destroy_acceleration_structure(handle, None) };
+            }
+            // SAFETY: no pending command buffer uses the backing storage buffer or memory.
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+        }
+        Free::ImportedDrmImage {
+            image,
+            view,
+            memory,
+        } => {
+            // SAFETY: no pending command buffer uses this imported image or its memory.
+            unsafe {
+                if let Some(v) = view {
+                    device.destroy_image_view(v, None);
+                }
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+        }
     }
 }
 

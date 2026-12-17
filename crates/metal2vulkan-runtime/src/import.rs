@@ -1286,3 +1286,335 @@ pub(crate) fn identity(fd: std::os::fd::RawFd) -> Option<(libc::dev_t, libc::ino
         _ => None,
     }
 }
+
+// ============================================================================
+// External timeline semaphore sync (PUBLISH_WRITE / DisplayPipe) & GL parity
+// ============================================================================
+
+/// External semaphore sync capabilities discovered by Vulkan queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExternalSyncCapabilities {
+    /// `VK_KHR_external_semaphore_fd` enabled.
+    pub external_semaphore_fd: bool,
+    /// Opaque-fd timeline semaphore import/export supported.
+    pub opaque_fd_timeline: bool,
+    /// Sync-fd binary semaphore import/export supported.
+    pub sync_fd: bool,
+}
+
+/// Optional external-semaphore extension plan for `vkCreateDevice`.
+pub(crate) struct ExternalSyncEnablePlan {
+    pub(crate) caps: ExternalSyncCapabilities,
+    pub(crate) extensions: Vec<&'static std::ffi::CStr>,
+}
+
+/// Probes `VK_KHR_external_semaphore_fd` and timeline external semaphore properties.
+///
+/// # Safety
+///
+/// `physical` belongs to `instance` (Vulkan 1.3 or later).
+pub(crate) unsafe fn probe_external_sync(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    listed: &[vk::ExtensionProperties],
+) -> ExternalSyncEnablePlan {
+    #[cfg(unix)]
+    {
+        let has_ext = listed.iter().any(|p| {
+            p.extension_name_as_c_str() == Ok(ash::khr::external_semaphore_fd::NAME)
+        });
+        if !has_ext {
+            return ExternalSyncEnablePlan {
+                caps: ExternalSyncCapabilities::default(),
+                extensions: Vec::new(),
+            };
+        }
+        let mut sem_type =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)
+            .push_next(&mut sem_type);
+        let mut props = vk::ExternalSemaphoreProperties::default();
+        // SAFETY: caller contract; Vulkan 1.3 defines `vkGetPhysicalDeviceExternalSemaphoreProperties`.
+        unsafe {
+            instance.get_physical_device_external_semaphore_properties(physical, &info, &mut props);
+        }
+        let opaque_fd_timeline = props
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE);
+
+        let sync_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let mut sync_props = vk::ExternalSemaphoreProperties::default();
+        // SAFETY: caller contract.
+        unsafe {
+            instance.get_physical_device_external_semaphore_properties(
+                physical,
+                &sync_info,
+                &mut sync_props,
+            );
+        }
+        let sync_fd = sync_props
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE);
+
+        ExternalSyncEnablePlan {
+            caps: ExternalSyncCapabilities {
+                external_semaphore_fd: true,
+                opaque_fd_timeline,
+                sync_fd,
+            },
+            extensions: vec![ash::khr::external_semaphore_fd::NAME],
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (instance, physical, listed);
+        ExternalSyncEnablePlan {
+            caps: ExternalSyncCapabilities::default(),
+            extensions: Vec::new(),
+        }
+    }
+}
+
+/// Device-owned external semaphore dispatch state.
+pub(crate) struct ExternalSyncState {
+    pub(crate) caps: ExternalSyncCapabilities,
+    #[cfg(unix)]
+    pub(crate) fd: Option<ash::khr::external_semaphore_fd::Device>,
+}
+
+impl ExternalSyncState {
+    pub(crate) fn new(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        caps: ExternalSyncCapabilities,
+    ) -> Self {
+        #[cfg(unix)]
+        let fd = caps
+            .external_semaphore_fd
+            .then(|| ash::khr::external_semaphore_fd::Device::new(instance, device));
+        #[cfg(not(unix))]
+        let _ = (instance, device);
+        Self {
+            caps,
+            #[cfg(unix)]
+            fd,
+        }
+    }
+}
+
+/// An external timeline semaphore imported from an opaque file descriptor (such as macOS
+/// `ioaccel_vram` / `DisplayPipe` `PUBLISH_WRITE` timeline sync).
+#[derive(Clone)]
+pub struct ExternalTimelineSemaphore {
+    inner: Arc<ExternalTimelineSemaphoreInner>,
+}
+
+struct ExternalTimelineSemaphoreInner {
+    core: Arc<Core>,
+    semaphore: vk::Semaphore,
+}
+
+impl Drop for ExternalTimelineSemaphoreInner {
+    fn drop(&mut self) {
+        self.core
+            .reaper
+            .give(crate::reaper::Job::Free(crate::reaper::Free::Semaphore(
+                self.semaphore,
+            )));
+    }
+}
+
+impl ExternalTimelineSemaphore {
+    /// Raw Vulkan timeline semaphore handle.
+    pub fn raw(&self) -> vk::Semaphore {
+        self.inner.semaphore
+    }
+
+    /// Reads the current timeline counter value via `vkGetSemaphoreCounterValue`.
+    pub fn counter_value(&self) -> Result<u64, Error> {
+        // SAFETY: `self.inner.semaphore` is a live timeline semaphore on `core.device`.
+        unsafe {
+            self.inner
+                .core
+                .device
+                .get_semaphore_counter_value(self.inner.semaphore)
+        }
+        .map_err(Error::vulkan("vkGetSemaphoreCounterValue"))
+    }
+
+    /// Signals the timeline semaphore from the host (`PUBLISH_WRITE` publication).
+    pub fn signal_host(&self, value: u64) -> Result<(), Error> {
+        let info = vk::SemaphoreSignalInfo::default()
+            .semaphore(self.inner.semaphore)
+            .value(value);
+        // SAFETY: `self.inner.semaphore` is a live timeline semaphore on `core.device`.
+        unsafe { self.inner.core.device.signal_semaphore(&info) }
+            .map_err(Error::vulkan("vkSignalSemaphore"))
+    }
+
+    /// Waits on the host until the timeline semaphore reaches `value` or `timeout_ns` elapses.
+    /// Returns `Ok(true)` if signalled, `Ok(false)` on timeout.
+    pub fn wait_host(&self, value: u64, timeout_ns: u64) -> Result<bool, Error> {
+        let sems = [self.inner.semaphore];
+        let vals = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        // SAFETY: `self.inner.semaphore` is a live timeline semaphore on `core.device`.
+        match unsafe { self.inner.core.device.wait_semaphores(&info, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(res) => Err(Error::Vulkan {
+                call: "vkWaitSemaphores",
+                result: res,
+            }),
+        }
+    }
+
+    /// Submits a GPU-side timeline signal (`PUBLISH_WRITE`) on the device's runtime queue.
+    pub fn submit_publish_write(&self, value: u64) -> Result<(), Error> {
+        let core = &self.inner.core;
+        let sig = vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.inner.semaphore)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let submit = vk::SubmitInfo2::default().signal_semaphore_infos(std::slice::from_ref(&sig));
+        let queue = crate::device::lock(&core.queue);
+        // SAFETY: queue is externally synchronized by its lock; semaphore is live.
+        unsafe {
+            core.device
+                .queue_submit2(*queue, std::slice::from_ref(&submit), vk::Fence::null())
+        }
+        .map_err(Error::vulkan("vkQueueSubmit2(PublishWrite)"))
+    }
+}
+
+/// OpenGL-on-Metal (`AppleMetalOpenGLRenderer`) state parity report derived from Vulkan queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlRenderStateParity {
+    /// `VK_EXT_attachment_feedback_loop_layout` enabled for render-target self-reads.
+    pub attachment_feedback_loop: bool,
+    /// `VK_EXT_line_rasterization` (`bresenhamLines`) enabled.
+    pub bresenham_lines: bool,
+    /// Core `logicOp` enabled.
+    pub logic_op: bool,
+    /// Core `dualSrcBlend` enabled.
+    pub dual_src_blend: bool,
+    /// Core `alphaToOne` enabled.
+    pub alpha_to_one: bool,
+    /// Core `fillModeNonSolid` (`GL_LINE` polygon mode) enabled.
+    pub fill_mode_non_solid: bool,
+    /// Core `depthClamp` enabled.
+    pub depth_clamp: bool,
+    /// Core `depthBiasClamp` enabled.
+    pub depth_bias_clamp: bool,
+    /// `VK_EXT_shader_stencil_export` enabled.
+    pub shader_stencil_export: bool,
+    /// `VK_EXT_border_color_swizzle` enabled.
+    pub border_color_swizzle: bool,
+}
+
+impl Device {
+    /// External timeline semaphore capabilities discovered by Vulkan queries.
+    pub fn external_sync_capabilities(&self) -> ExternalSyncCapabilities {
+        self.core().external_sync.caps
+    }
+
+    /// Whether `VK_EXT_attachment_feedback_loop_layout` is enabled on this device.
+    pub fn supports_attachment_feedback_loop(&self) -> bool {
+        self.core().feedback_loop
+    }
+
+    /// OpenGL-on-Metal render-state parity flags discovered from enabled Vulkan capabilities.
+    pub fn gl_render_state_parity(&self) -> GlRenderStateParity {
+        let core = self.core();
+        let has_ext = |name: &std::ffi::CStr| {
+            core.extensions()
+                .iter()
+                .any(|e| e.as_c_str() == name)
+        };
+        GlRenderStateParity {
+            attachment_feedback_loop: core.feedback_loop,
+            bresenham_lines: true, // Floor requirement
+            logic_op: true,        // Floor requirement
+            dual_src_blend: true,  // Floor requirement
+            alpha_to_one: core
+                .translator
+                .profile()
+                .enabled()
+                .features
+                .contains(&metal2vulkan::device::VkFeature::AlphaToOne),
+            fill_mode_non_solid: core
+                .translator
+                .profile()
+                .enabled()
+                .features
+                .contains(&metal2vulkan::device::VkFeature::FillModeNonSolid),
+            depth_clamp: true,      // Floor requirement
+            depth_bias_clamp: true, // Floor requirement
+            shader_stencil_export: has_ext(ash::ext::shader_stencil_export::NAME),
+            border_color_swizzle: has_ext(ash::ext::border_color_swizzle::NAME),
+        }
+    }
+
+    /// Imports an external opaque-fd timeline semaphore (for `DisplayPipe` / `ioaccel_vram`
+    /// `PUBLISH_WRITE` synchronization). Takes ownership of `fd` on success.
+    /// Fails closed when the device lacks `VK_KHR_external_semaphore_fd` opaque-fd timeline support.
+    #[cfg(unix)]
+    pub fn import_external_timeline_semaphore(
+        &self,
+        fd: std::os::fd::OwnedFd,
+        initial_value: u64,
+    ) -> Result<ExternalTimelineSemaphore, Error> {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let core = self.core();
+        if core.closed() {
+            return Err(Error::Quiesced);
+        }
+        let Some(ext) = &core.external_sync.fd else {
+            return Err(Error::Vulkan {
+                call: "vkImportSemaphoreFdKHR",
+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            });
+        };
+        if !core.external_sync.caps.opaque_fd_timeline {
+            return Err(Error::Vulkan {
+                call: "vkImportSemaphoreFdKHR(Timeline)",
+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            });
+        }
+        let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(initial_value);
+        let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
+        // SAFETY: device is live with timeline semaphores (Floor).
+        let semaphore = unsafe { core.device.create_semaphore(&create_info, None) }
+            .map_err(Error::vulkan("vkCreateSemaphore"))?;
+        let raw_fd = fd.into_raw_fd();
+        let import_info = vk::ImportSemaphoreFdInfoKHR::default()
+            .semaphore(semaphore)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)
+            .fd(raw_fd);
+        // SAFETY: `semaphore` is freshly created and unused; `raw_fd` is transferred on success.
+        if let Err(res) = unsafe { ext.import_semaphore_fd(&import_info) } {
+            // SAFETY: import failed so Vulkan did not take ownership of `raw_fd`.
+            unsafe {
+                core.device.destroy_semaphore(semaphore, None);
+                drop(std::os::fd::OwnedFd::from_raw_fd(raw_fd));
+            }
+            return Err(Error::Vulkan {
+                call: "vkImportSemaphoreFdKHR",
+                result: res,
+            });
+        }
+        core.counters.rise(crate::counters::Gauge::Events);
+        Ok(ExternalTimelineSemaphore {
+            inner: Arc::new(ExternalTimelineSemaphoreInner {
+                core: Arc::clone(core),
+                semaphore,
+            }),
+        })
+    }
+}

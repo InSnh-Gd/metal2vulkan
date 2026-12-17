@@ -534,6 +534,14 @@ pub(crate) struct Core {
     pub(crate) imports: Imports,
     /// What the device exports ([`Device::new_exported_block`]).
     pub(crate) exports: Exports,
+    /// Hardware ray-tracing dispatch tables and deferred BDA retirement (`crate::rt`).
+    pub(crate) rt: crate::rt::RtState,
+    /// Mesh/object shader dispatch state (`crate::mesh`).
+    pub(crate) mesh_ext: crate::mesh::MeshState,
+    /// Metal 4 runtime state: GPL library cache, WMMA profile, sparse capabilities (`crate::metal4`).
+    pub(crate) metal4: crate::metal4::Metal4State,
+    /// External timeline semaphore sync state (`crate::import`).
+    pub(crate) external_sync: crate::import::ExternalSyncState,
     /// The blocks the consumer holds handles of, by number ([`Block`]): each claim goes once its
     /// last handle drops, or at teardown.
     pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
@@ -821,15 +829,6 @@ impl Device {
             }
             None => capabilities,
         };
-        // SAFETY: `raw` is the instance's, which was made at the floor's version.
-        let description = unsafe { description(vk_instance, raw, &capabilities) }?;
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        let description = match options.described {
-            Some(described) => described(description),
-            None => description,
-        };
-        let translator = (metal2vulkan::device::Device::from_queries(description))
-            .map_err(Error::translation)?;
         let family = capabilities.queue_family;
         // SAFETY: as above.
         let families = unsafe { vk_instance.get_physical_device_queue_family_properties(raw) };
@@ -842,6 +841,51 @@ impl Device {
             }
             None => families,
         };
+        // SAFETY: as for the floor check.
+        let listed = unsafe { vk_instance.enumerate_device_extension_properties(raw) }
+            .map_err(Error::vulkan("vkEnumerateDeviceExtensionProperties"))?;
+        let (entry, _) = instance.raw();
+        let mesh_already_enabled = capabilities
+            .extensions
+            .contains(&ash::ext::mesh_shader::NAME);
+        // SAFETY: `raw` is `vk_instance`'s Vulkan 1.3 physical device.
+        let rt_plan = unsafe { crate::rt::probe(vk_instance, raw, &listed) };
+        // SAFETY: as above.
+        let mesh_plan =
+            unsafe { crate::mesh::probe(vk_instance, raw, &listed, mesh_already_enabled) };
+        // SAFETY: as above.
+        let metal4_plan = unsafe {
+            crate::metal4::probe(
+                entry,
+                vk_instance,
+                raw,
+                &listed,
+                &families[family as usize],
+                capabilities.pipeline_libraries,
+            )
+        };
+        // SAFETY: as above.
+        let ext_sync_plan = unsafe { crate::import::probe_external_sync(vk_instance, raw, &listed) };
+
+        let mut extra_enables = metal2vulkan::device::EnableSet::new();
+        for set in [
+            &rt_plan.translator_enables,
+            &mesh_plan.translator_enables,
+            &metal4_plan.translator_enables,
+        ] {
+            extra_enables.extensions.extend(set.extensions.iter().copied());
+            extra_enables.features.extend(set.features.iter().copied());
+        }
+
+        // SAFETY: `raw` is the instance's, which was made at the floor's version.
+        let description = unsafe { description(vk_instance, raw, &capabilities, &extra_enables) }?;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let description = match options.described {
+            Some(described) => described(description),
+            None => description,
+        };
+        let translator = (metal2vulkan::device::Device::from_queries(description))
+            .map_err(Error::translation)?;
         // One queue on every device, however many the family offers: the consumer presents on
         // the queue the runtime renders on.
         let priorities = [1.0_f32];
@@ -897,7 +941,14 @@ impl Device {
             )
         };
         let core = vk::PhysicalDeviceFeatures {
-            sparse_binding: core.sparse_binding | vk::Bool32::from(sparse),
+            sparse_binding: core.sparse_binding
+                | vk::Bool32::from(sparse || metal4_plan.sparse.sparse_binding),
+            sparse_residency_buffer: core.sparse_residency_buffer
+                | vk::Bool32::from(metal4_plan.sparse.sparse_residency_buffer),
+            sparse_residency_image2_d: core.sparse_residency_image2_d
+                | vk::Bool32::from(metal4_plan.sparse.sparse_residency_image_2d),
+            sparse_residency_image3_d: core.sparse_residency_image3_d
+                | vk::Bool32::from(metal4_plan.sparse.sparse_residency_image_3d),
             ..core
         };
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -977,10 +1028,7 @@ impl Device {
             features = features.push_next(&mut graphics_pipeline_library);
         }
         // SAFETY: as for the floor check.
-        let listed = unsafe { vk_instance.enumerate_device_extension_properties(raw) }
-            .map_err(Error::vulkan("vkEnumerateDeviceExtensionProperties"))?;
-        // SAFETY: as for the floor check.
-        let (extensions, mut links) = unsafe {
+        let (mut extensions, mut links) = unsafe {
             extension::choose(
                 vk_instance,
                 raw,
@@ -989,6 +1037,20 @@ impl Device {
                 &options.extensions,
             )
         };
+        for &ext in rt_plan
+            .extensions
+            .iter()
+            .chain(mesh_plan.extensions.iter())
+            .chain(metal4_plan.extensions.iter())
+            .chain(ext_sync_plan.extensions.iter())
+        {
+            if !extensions.iter().any(|existing| existing.as_c_str() == ext) {
+                extensions.push(ext.to_owned());
+            }
+        }
+        links.extend(rt_plan.links);
+        links.extend(mesh_plan.links);
+        links.extend(metal4_plan.links);
         let pointers: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
@@ -1102,6 +1164,12 @@ impl Device {
         );
         // SAFETY: as above.
         let exports = unsafe { Exports::new(vk_instance, raw, &device, &capabilities.extensions) };
+        let rt_state = crate::rt::RtState::new(vk_instance, &device, rt_plan.caps);
+        let mesh_state = crate::mesh::MeshState::new(vk_instance, &device, mesh_plan.caps);
+        let metal4_state =
+            crate::metal4::Metal4State::new(metal4_plan.gpl, metal4_plan.wmma, metal4_plan.sparse);
+        let external_sync =
+            crate::import::ExternalSyncState::new(vk_instance, &device, ext_sync_plan.caps);
         let fault = (capabilities
             .extensions
             .contains(&ash::ext::device_fault::NAME))
@@ -1299,6 +1367,10 @@ impl Device {
             submit_calls,
             imports,
             exports,
+            rt: rt_state,
+            mesh_ext: mesh_state,
+            metal4: metal4_state,
+            external_sync,
             claims: Mutex::new(HashMap::new()),
             places: Places::new(),
             filler: OnceLock::new(),
@@ -2059,12 +2131,16 @@ unsafe fn description(
     instance: &ash::Instance,
     raw: vk::PhysicalDevice,
     capabilities: &floor::Capabilities,
+    extra: &metal2vulkan::device::EnableSet,
 ) -> Result<DeviceDescription, Error> {
+    let mut enables = floor::shader_enables(capabilities);
+    enables.extensions.extend(extra.extensions.iter().copied());
+    enables.features.extend(extra.features.iter().copied());
     // SAFETY: the caller's contract.
     let described =
         unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
     described
-        .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
+        .and_then(|description| description.with_enabled(&enables))
         .map_err(Error::translation)
 }
 
@@ -2396,6 +2472,11 @@ impl Core {
         (linear, three.optimal_tiling_features)
     }
 
+    /// Device extensions enabled at `vkCreateDevice`.
+    pub(crate) fn extensions(&self) -> &[CString] {
+        &self.extensions
+    }
+
     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
         match class {
             MemoryClass::Private => self.memory_types.private,
@@ -2547,6 +2628,11 @@ impl Drop for Core {
         // it, which may give a texture block back to the pool), and then the pools of the queues
         // still alive.
         self.reaper.drain(self);
+        for pipe in self.metal4.gpl_cache.drain_all() {
+            // SAFETY: the device is idle and all GPL cache entries belong to `self.device`.
+            unsafe { self.device.destroy_pipeline(pipe, None) };
+            self.counters.fall(Gauge::Pipelines);
+        }
         // SAFETY: the caches are the device's, and no creation runs: every handle is gone.
         unsafe { self.caches.close(&self.device, &self.counters) };
         // The store's removal thread, the one thread no stop ends, is waited for here, so every

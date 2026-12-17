@@ -48,7 +48,9 @@ mod instance;
 mod kept;
 mod kernel_map;
 mod memory;
+mod mesh;
 mod mesh_draw;
+mod metal4;
 mod over;
 mod own;
 mod pass;
@@ -66,6 +68,7 @@ mod render;
 mod render_encoder;
 mod render_pass;
 mod ring;
+mod rt;
 mod sampler;
 mod shadow;
 mod stage;
@@ -112,10 +115,35 @@ pub use fault::{
 pub use fence::Fence;
 pub use function_table::{VisibleFunctionTable, VisibleFunctionTableDescriptor};
 pub use host_bytes::HostBytes;
-pub use import::ImportHandle;
+pub use import::{
+    ExternalSyncCapabilities, ExternalTimelineSemaphore, GlRenderStateParity, ImportHandle,
+};
 pub use indirect::{IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType};
 pub use instance::{Instance, PhysicalDevice};
 pub use memory::{AllocationId, AllocationInfo, BlockId, BlockInfo, BlockMappings, MemoryClass};
+pub use mesh::{
+    clamp_mesh_threadgroups, clamp_mesh_threads, MeshCapabilities, MeshDispatchPlan,
+    MeshPipelineState,
+};
+pub use metal4::{
+    lower_pass_chain, plan_tensor_copy, CooperativeMatrixShape, GplCapabilities, GplLibraryCache,
+    GplPartKey, GplPartKind, GrbaArchive, GrbaEntry, GrbaEntryKind, Mtl4BinaryFunction,
+    Mtl4CommandAllocator, Mtl4CommandBuffer, Mtl4CommandQueue, Mtl4Compiler, Mtl4LinkMode,
+    Mtl4PipelineDataSetSerializer, PassChainFlag, PassChainSegment, SparseBufferMapping,
+    SparseCapabilities, SparseTextureTileMapping, StitchedFunctionGraph, StitchedFunctionNode,
+    Tensor, TensorCopySpan, TensorDataType, TensorDescriptor, TensorLayout, WmmaCapabilities,
+    GRBA_MAGIC, GRBA_VERSION, MAX_TENSOR_RANK, SHADER_BFLOAT16, SHADER_FLOAT8,
+};
+pub use rt::{
+    align_up as rt_align_up, clamp_indirect_count, AccelerationStructure,
+    AccelerationStructureCommandEncoder, AccelerationStructureDescriptor,
+    AccelerationStructureSizes, AccelerationStructureUsage, BoundingBoxGeometryDescriptor,
+    CurveBasis, CurveEndCaps, CurveGeometryDescriptor, CurveType, DeferredBdaRetirement,
+    IndirectCountClampPlan, InstanceAccelerationStructureDescriptor, InstanceDescriptorType,
+    IntersectionEntry, IntersectionFunctionTable, IntersectionFunctionTableDescriptor,
+    MotionBorderMode, MotionOptions, PrimitiveGeometry, RetiredBdaEntry, RtCapabilities, SbtLayout,
+    SbtRegion, TriangleGeometryDescriptor, MULTI_LEVEL_AS_AMDX,
+};
 /// `MTLLibrary`: the translator's, read from AIR or a metallib.
 /// `MTLSamplerDescriptor`: the translator's.
 pub use metal2vulkan::bind::SamplerDescriptor;
@@ -183,7 +211,8 @@ pub use render_encoder::{
 pub use sampler::SamplerState;
 pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
 pub use surface::{
-    PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
+    DrmModifierImageSpec, DrmModifierPlaneLayout, ImportedDrmImage, PlaneLayout, PlaneSpec,
+    Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
 };
 pub use texture::{
     HeapRange, Region, RestoreFence, SizeAndAlign, StorageMode, Texture, TextureDescriptor,

@@ -808,6 +808,12 @@ pub(crate) trait BufferObject {
         (inner.heap.as_ref()).map_or(inner.id, |heap| heap.get())
     }
 
+    /// The `VkBuffer` and byte offset for `offset` bytes into this buffer.
+    fn vk_range(&self, offset: u64) -> (vk::Buffer, u64) {
+        let (buf, base) = self.device_range();
+        (buf, base.saturating_add(offset))
+    }
+
     /// Whether `core` is the device this buffer was made on.
     fn is_of(&self, core: &Arc<Core>) -> bool {
         Arc::ptr_eq(&self.object().core, core)

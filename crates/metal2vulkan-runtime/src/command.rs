@@ -1702,6 +1702,21 @@ impl Building {
         Ok(command)
     }
 
+    /// Opens or reuses the current segment's `VkCommandBuffer` for extension encoders (RT/Metal 4).
+    pub(crate) fn record_command_buffer(&mut self) -> Result<vk::CommandBuffer, Error> {
+        self.command(Reach::Commands)
+    }
+
+    /// Keeps `buffer` alive until this command buffer retires.
+    pub(crate) fn keep_buffer(&mut self, buffer: &Buffer) {
+        self.keep(buffer);
+    }
+
+    /// Marks an owed global memory barrier after an extension encoder command.
+    pub(crate) fn owe_other(&mut self) {
+        self.owe(Owed::Other);
+    }
+
     /// The current segment's command buffer, with what is owed left for the caller to pay
     /// ([`owed`](Self::owed)): a dispatch's, which counts its barrier by all of its causes.
     /// Commands after a signal go in a new segment.
