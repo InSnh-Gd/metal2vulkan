@@ -40,6 +40,17 @@ use crate::reflection::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Library(Arc<LibraryInner>);
 
+#[derive(Clone, Debug, Default)]
+struct IgnoredDecoded(Option<Arc<crate::air::Decoded>>);
+
+impl PartialEq for IgnoredDecoded {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for IgnoredDecoded {}
+
 /// The loaded bytes, split at load: each module in an allocation of its own, which every
 /// [`Function`] over it shares, and every other byte in one more, which only the library keeps.
 #[derive(Debug, PartialEq, Eq)]
@@ -81,6 +92,8 @@ struct Table {
     functions: Vec<FunctionEntry>,
     /// What a metallib says of dynamic libraries; a bare module says nothing.
     dynamic: Dynamic,
+    /// Optional pre-decoded AIR retained only when constructed via [`Library::from_decoded`].
+    decoded: IgnoredDecoded,
 }
 
 /// A library's type, install name, dependencies, and (a dynamic library's) module.
@@ -193,6 +206,17 @@ impl Library {
         })
     }
 
+    /// Bare AIR bitcode (wrapper or raw) as a library built from an already-decoded
+    /// [`crate::air::Decoded`], avoiding a second bitcode decode and retaining `decoded` so
+    /// compiles of this library's functions reuse it via pre-decoded specialization.
+    pub fn from_decoded(
+        bytes: &[u8],
+        hash: Hash256,
+        decoded: Arc<crate::air::Decoded>,
+    ) -> Result<Library, Error> {
+        crate::pipeline::compile::guarded(|| from_decoded_inner(bytes, hash, &decoded, Some(decoded.clone())))
+    }
+
     /// A metallib as a library, parsed from its container tags alone, as [`Library::parse`]
     /// parses one. Bare AIR bitcode (wrapper or raw) is refused (`Container(BadMagic)`), as
     /// Metal's `newLibraryWithData:error:` refuses it, alike with any other bytes that are no
@@ -281,6 +305,7 @@ impl Library {
         Ok(Function {
             module: Arc::clone(&module.1),
             index,
+            predecoded: self.0.decoded.clone(),
         })
     }
 
@@ -327,6 +352,7 @@ impl Library {
         content_hash: Hash256,
         functions: Vec<(FunctionEntry, Range<usize>)>,
         dynamic: (Dynamic, Option<Range<usize>>),
+        keep_decoded: Option<Arc<crate::air::Decoded>>,
     ) -> Result<Library, Error> {
         let ranges = functions.iter().map(|(_, r)| r).chain(&dynamic.1);
         let mut runs: Vec<Range<usize>> = ranges.cloned().collect();
@@ -389,6 +415,7 @@ impl Library {
                 .collect(),
             table,
             rest: rest.into(),
+            decoded: IgnoredDecoded(keep_decoded),
         })))
     }
 }
@@ -549,12 +576,21 @@ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result
         .map(|module| range_in(bytes, module))
         .transpose()?;
     let content_hash = whole.unwrap_or_else(|| container::sha256(bytes));
-    Library::split(bytes, content_hash, functions, (dynamic, module))
+    Library::split(bytes, content_hash, functions, (dynamic, module), None)
 }
 
 fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
     let mut m = Meter::new(&Budget::standard());
     let decoded = crate::air::decode(bytes, &mut m)?;
+    from_decoded_inner(bytes, hash, &decoded, None)
+}
+
+fn from_decoded_inner(
+    bytes: &[u8],
+    hash: Hash256,
+    decoded: &crate::air::Decoded,
+    keep_decoded: Option<Arc<crate::air::Decoded>>,
+) -> Result<Library, Error> {
     let abi = &decoded.abi;
     // The metadata lists function constants per module, so every entry carries all of them. It
     // spells a constant's type only as an MSL name, so `ty` stays unknown.
@@ -609,7 +645,7 @@ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
         };
         functions.push((entry, 0..bytes.len()));
     }
-    Library::split(bytes, hash, functions, (Dynamic::none(), None))
+    Library::split(bytes, hash, functions, (Dynamic::none(), None), keep_decoded)
 }
 
 impl FunctionEntry {
@@ -634,6 +670,7 @@ impl FunctionEntry {
 pub struct Function {
     module: Arc<Held>,
     index: u32,
+    predecoded: IgnoredDecoded,
 }
 
 /// Two functions are equal where their libraries' tables are (each table holds its library's
@@ -648,6 +685,24 @@ impl PartialEq for Function {
 impl Eq for Function {}
 
 impl Function {
+    /// Attach a pre-decoded [`crate::air::Decoded`] module for this function so compilation
+    /// reuses it instead of decoding the bitcode again.
+    pub fn with_predecoded(mut self, decoded: Arc<crate::air::Decoded>) -> Function {
+        self.predecoded = IgnoredDecoded(Some(decoded));
+        self
+    }
+
+    /// The function's bitcode slice inside its library (a metallib function's own wrapped module,
+    /// or the whole bare AIR module).
+    pub fn bitcode_bytes(&self) -> Result<&[u8], Error> {
+        Ok(self.bitcode())
+    }
+
+    /// Pre-decoded AIR attached directly to this function or held by its bare-module library.
+    pub(crate) fn predecoded(&self) -> Option<&crate::air::Decoded> {
+        self.predecoded.0.as_deref()
+    }
+
     /// No Metal counterpart (`MTLFunction` names no library): the library the function belongs to
     /// while the library lives, held by a [`Library`] value somewhere; `None` once every one is
     /// dropped. A function does not keep its library: it keeps its own module
