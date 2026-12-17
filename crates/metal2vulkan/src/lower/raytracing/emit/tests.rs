@@ -260,7 +260,7 @@ fn a_table_accepts_a_triangle_at_its_opaque_entries_or_unbound() {
     let m = harness(|fb, input, out| {
         let index = word(fb, input, 0);
         let base = u32c(fb, BASE).expect("base");
-        let accepts = entry_accepts(fb, (input, base), index).expect("accepts");
+        let accepts = entry_accepts(fb, (input, base), index, false).expect("accepts");
         let v = bit(fb, accepts);
         put(fb, out, 0, v);
     });

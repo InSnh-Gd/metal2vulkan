@@ -12,7 +12,7 @@ pub use edit::{InstAt, Promotion};
 pub use inst::{
     AtomicOp, BinOp, Contraction, ConvOp, DerivOp, GlslOp, GroupArith, GroupInst, GroupOperation,
     ImageOperandKind, ImageOperands, ImageQuery, MemoryOrder, ModelNeed, QuadDirection,
-    RayQueryInst, RayQueryValue, SampleForm, Scope, ScopeId, Semantics, SemanticsId, ShuffleOp,
+    RayQueryAtLevelValue, RayQueryInst, RayQueryValue, SampleForm, Scope, ScopeId, Semantics, SemanticsId, ShuffleOp,
     TexelMemory, UnOp,
 };
 pub use module::{

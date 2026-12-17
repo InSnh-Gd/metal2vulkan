@@ -1771,6 +1771,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::RenderTargetArrayLength
         | PushField::PrivateArenaAddress
         | PushField::InstanceCount(_)
+        | PushField::RtSidecarAddress(_)
         | PushField::ViewportCount
         | PushField::DepthRangeFold
         | PushField::IndirectRange

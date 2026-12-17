@@ -1672,6 +1672,10 @@ pub(super) const FEATURE_MEMBERS: &[(&str, VkFeature)] = {
             "shaderTileImageColorReadAccess",
             F::ShaderTileImageColorReadAccess,
         ),
+        (
+            "multiLevelAccelerationStructure",
+            F::MultiLevelAccelerationStructureAmdx,
+        ),
         ("fullDrawIndexUint32", F::FullDrawIndexUint32),
         ("depthClipEnable", F::DepthClipEnable),
         ("depthClampControl", F::DepthClampControl),
@@ -1759,6 +1763,7 @@ pub(crate) fn extension_from_name(name: &str) -> Option<VkExtension> {
         "VK_KHR_cooperative_matrix" => E::KhrCooperativeMatrix,
         "VK_KHR_shader_bfloat16" => E::KhrShaderBfloat16,
         "VK_KHR_ray_query" => E::KhrRayQuery,
+        "VK_AMDX_multi_level_acceleration_structure" => E::AmdxMultiLevelAccelerationStructure,
         "VK_QCOM_tile_shading" => E::QcomTileShading,
         "VK_KHR_maintenance5" => E::KhrMaintenance5,
         "VK_EXT_texture_compression_astc_hdr" => E::ExtTextureCompressionAstcHdr,

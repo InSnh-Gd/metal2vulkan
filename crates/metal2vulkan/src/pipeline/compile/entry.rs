@@ -123,6 +123,54 @@ impl DeviceProfile {
         (compiled, CompileReport::of(&m))
     }
 
+    /// Compile a pre-decoded AIR module's entry `entry` and link it standalone, also returning
+    /// the assigned `(location, component)` for every surviving user varying key.
+    /// Used by synthetic RT pipeline stage lowering (Intersection/AnyHit/Callable).
+    pub fn compile_decoded_standalone(
+        &self,
+        decoded: &crate::air::Decoded,
+        entry: &str,
+        budget: &Budget,
+    ) -> Result<(StandaloneModule, BTreeMap<Vec<u8>, (u32, u32)>), Error> {
+        let consts = FunctionConstantValues::defaults();
+        let inputs = LoweringInputs::new();
+        let request = Request {
+            bitcode: &[],
+            air_hash: [0u8; 32],
+            entry: EntryRef::Name(entry),
+            container: None,
+            consts: &consts,
+            linked: &[],
+            dynamic: super::DynamicOrder::default(),
+            inputs: InputsFrom::Given(&inputs),
+            shared: super::Shared::Predecoded(decoded),
+        };
+        let mut m = Meter::new(budget);
+        let compiled = guarded(|| {
+            compile_one(&request, self, &mut m, SPIRV_WORDS).map(CompiledFunction::new)
+        })?;
+        let artifact = compiled.artifact();
+        guarded(|| {
+            let linked = link(&[artifact], &LinkInputs::standalone(), self)?;
+            let words = relocate(artifact, &linked.table)?;
+            let mut locs = BTreeMap::new();
+            for (k, &lc) in &linked.table.locations {
+                if !k.0 .0.is_empty()
+                    && *k == crate::pipeline::sym::VaryingKey::user(&k.0 .0[1..])
+                {
+                    locs.insert(k.0 .0[1..].to_vec(), lc);
+                }
+            }
+            Ok((
+                StandaloneModule {
+                    words,
+                    layout: linked.layout,
+                },
+                locs,
+            ))
+        })
+    }
+
     /// `f` linked alone and relocated: a kernel's module is its compute pipeline's; a vertex or
     /// fragment function's is a valid module with no partner stage, though no Vulkan pipeline on
     /// its own. A function compiled for another profile is

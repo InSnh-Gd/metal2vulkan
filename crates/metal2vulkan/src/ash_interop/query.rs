@@ -752,6 +752,7 @@ feature_sources! { c, x;
     ShaderFloat8 => on(c.shader_float8.shader_float8);
     Maintenance5 => on(c.maintenance5.maintenance5);
     PipelineRobustness => on(c.pipeline_robustness.pipeline_robustness);
+    MultiLevelAccelerationStructureAmdx => false;
     TaskShader => on(c.mesh_shader.task_shader);
     MeshShader => on(c.mesh_shader.mesh_shader);
     ShaderTileImageColorReadAccess => on(c.tile_image.shader_tile_image_color_read_access);

@@ -385,6 +385,9 @@ pub enum VkFeature {
     /// colour attachment at its own pixel through its tile image (`OpColorAttachmentReadEXT`), in
     /// rasterization order (`LoweringInputs::tile_image_attachments`).
     ShaderTileImageColorReadAccess,
+    /// `VK_AMDX_multi_level_acceleration_structure`'s `multiLevelAccelerationStructure`:
+    /// multi-level acceleration structure traversal and `SPV_AMDX_multi_level_acceleration_structure`.
+    MultiLevelAccelerationStructureAmdx,
 }
 
 /// A Vulkan device extension the new core can require.
@@ -524,6 +527,8 @@ pub enum VkExtension {
     // Appended.
     /// `VK_EXT_shader_tile_image` (never promoted): [`VkFeature::ShaderTileImageColorReadAccess`].
     ExtShaderTileImage,
+    /// `VK_AMDX_multi_level_acceleration_structure`: [`VkFeature::MultiLevelAccelerationStructureAmdx`].
+    AmdxMultiLevelAccelerationStructure,
 }
 
 /// One subgroup operation class (`VkSubgroupFeatureFlagBits`).
@@ -961,6 +966,7 @@ pub enum SpirvExtension {
     ExtFloat8,
     // Appended.
     ExtShaderTileImage,
+    AmdxMultiLevelAccelerationStructure,
 }
 
 /// The SPIR-V capabilities a module's [`Requirements`] list without the feature that enables them,

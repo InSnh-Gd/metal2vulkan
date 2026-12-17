@@ -162,13 +162,14 @@ fn memory_write(inst: &Inst) -> Option<Write> {
         | Inst::Atomic { ptr, .. }
         | Inst::AtomicCompareExchange { ptr, .. } => Some(Write::Pointer(*ptr)),
         Inst::ImageWrite { image, .. } => Some(Write::Image(*image)),
-        // Initializing, proceeding, and confirming update the query's own state.
+        // Initializing, proceeding, confirming, and generating update the query's own state.
         Inst::RayQuery(
             RayQueryInst::Initialize { query, .. }
             | RayQueryInst::Proceed { query }
-            | RayQueryInst::Confirm { query },
+            | RayQueryInst::Confirm { query }
+            | RayQueryInst::Generate { query, .. },
         ) => Some(Write::Pointer(*query)),
-        Inst::RayQuery(RayQueryInst::Get { .. }) => None,
+        Inst::RayQuery(RayQueryInst::Get { .. } | RayQueryInst::GetAtLevel { .. }) => None,
         Inst::Load { .. }
         | Inst::Unary { .. }
         | Inst::Binary { .. }

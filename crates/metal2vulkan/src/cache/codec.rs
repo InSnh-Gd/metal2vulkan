@@ -895,6 +895,7 @@ codec_enum! {
         FetchedPlane { color },
         TextureRows(f0),
         RowsTable,
+        RtSidecarAddress(f0),
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -985,6 +986,7 @@ codec_enum! {
         PointPolygons,
         PipelineRobustness,
         ShaderTileImageColorReadAccess,
+        MultiLevelAccelerationStructureAmdx,
     }
     VkExtension {
         ExtRobustness2, ExtImageRobustness, ExtShaderAtomicFloat, ExtShaderAtomicFloat2,
@@ -1016,6 +1018,7 @@ codec_enum! {
         ExtShaderFloat8,
         ExtPipelineRobustness,
         ExtShaderTileImage,
+        AmdxMultiLevelAccelerationStructure,
     }
     SubgroupOp { Basic, Vote, Arithmetic, Ballot, Shuffle, ShuffleRelative, Clustered, Quad }
     FloatWidth { F16, F32, F64 }
@@ -1096,6 +1099,7 @@ codec_enum! {
         KhrPostDepthCoverage,
         ExtFloat8,
         ExtShaderTileImage,
+        AmdxMultiLevelAccelerationStructure,
     }
     StageCreateFlag { RequireFullSubgroups, AllowVaryingSubgroupSize }
     Independence { Only32Bit, All, None }

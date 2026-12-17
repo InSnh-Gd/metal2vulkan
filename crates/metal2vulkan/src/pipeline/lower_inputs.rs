@@ -825,6 +825,17 @@ pub struct LoweringInputs {
     /// input; a function with no such access compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub texture_rows: bool,
+    /// Enable Metal 3.1 curve ray-query lowering via Garnet's `'RTCV'` BDA sidecar buffer.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rt_curves: bool,
+    /// Enable Metal 3.1 primitive/instance motion-blur ray-query lowering via Garnet's `'RTMG'`
+    /// BDA sidecar buffer.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rt_motion: bool,
+    /// Enable Metal 3.1 / 4 linked intersection function table & function-buffer ray-query
+    /// dispatch lowering.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rt_ift: bool,
 }
 
 /// How a fragment function writes a color attachment of `BGR10_XR` or `BGRA10_XR`

@@ -388,6 +388,13 @@ impl Deriver<'_> {
         self.feat(VkFeature::RayQuery);
     }
 
+    fn ray_query_mlas(&mut self) {
+        self.ray_query();
+        self.cap(Cap::RayQueryMultiLevelAccelerationStructureAMDX);
+        self.ext(SpirvExtension::AmdxMultiLevelAccelerationStructure);
+        self.feat(VkFeature::MultiLevelAccelerationStructureAmdx);
+    }
+
     /// The bits of `v` when it is a plain scalar constant.
     fn const_bits(&self, v: Value) -> BResult<Option<u64>> {
         let def = self
@@ -1099,6 +1106,13 @@ impl Deriver<'_> {
                     self.cap(Cap::RayTraversalPrimitiveCullingKHR);
                 }
             }
+            Inst::RayQuery(RayQueryInst::Get {
+                value: crate::spirv::ir::RayQueryValue::InstanceLevelAmdx,
+                ..
+            })
+            | Inst::RayQuery(RayQueryInst::GetAtLevel { .. }) => {
+                self.ray_query_mlas();
+            }
             Inst::DemoteToHelperInvocation | Inst::IsHelperInvocation => {
                 self.cap(Cap::DemoteToHelperInvocation);
                 self.ext(SpirvExtension::ExtDemoteToHelperInvocation);
@@ -1406,6 +1420,7 @@ pub const ALL_SPIRV_EXTENSIONS: &[SpirvExtension] = &[
     SpirvExtension::KhrPostDepthCoverage,
     SpirvExtension::ExtFloat8,
     SpirvExtension::ExtShaderTileImage,
+    SpirvExtension::AmdxMultiLevelAccelerationStructure,
 ];
 
 /// The `OpExtension` name of a SPIR-V extension.
@@ -1440,5 +1455,8 @@ pub fn spirv_extension_name(e: SpirvExtension) -> &'static str {
         SpirvExtension::KhrPostDepthCoverage => "SPV_KHR_post_depth_coverage",
         SpirvExtension::ExtFloat8 => "SPV_EXT_float8",
         SpirvExtension::ExtShaderTileImage => "SPV_EXT_shader_tile_image",
+        SpirvExtension::AmdxMultiLevelAccelerationStructure => {
+            "SPV_AMDX_multi_level_acceleration_structure"
+        }
     }
 }

@@ -682,7 +682,10 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", two_plane_handles: false", "")
                 .replace(", input_attachments: {}", "")
                 .replace(", tile_image_attachments: false", "")
-                .replace(", texture_rows: false", ""),
+                .replace(", texture_rows: false", "")
+                .replace(", rt_curves: false", "")
+                .replace(", rt_motion: false", "")
+                .replace(", rt_ift: false", ""),
             "{derived}"
         );
     }

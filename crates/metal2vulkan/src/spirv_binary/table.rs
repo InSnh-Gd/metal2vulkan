@@ -50,7 +50,7 @@ use super::grammar::{Enumerant, Form};
 use crate::spv::Op;
 
 /// Every core instruction's form, by opcode.
-pub(super) static FORMS: [Form; 863] = [
+pub(super) static FORMS: [Form; 872] = [
     Form {
         opcode: Op::Nop,
         operands: &[],
@@ -2901,6 +2901,66 @@ pub(super) static FORMS: [Form; 863] = [
     Form {
         opcode: Op::ConstantSizeOfEXT,
         operands: &[(ResultType, One), (ResultId, One), (Id, One)],
+    },
+    Form {
+        opcode: Op::GetInstanceCustomIndexAtLevelAMDX,
+        operands: &[(ResultType, One), (ResultId, One), (Id, One)],
+    },
+    Form {
+        opcode: Op::GetInstanceIdAtLevelAMDX,
+        operands: &[(ResultType, One), (ResultId, One), (Id, One)],
+    },
+    Form {
+        opcode: Op::GetObjectToWorldAtLevelAMDX,
+        operands: &[(ResultType, One), (ResultId, One), (Id, One)],
+    },
+    Form {
+        opcode: Op::GetWorldToObjectAtLevelAMDX,
+        operands: &[(ResultType, One), (ResultId, One), (Id, One)],
+    },
+    Form {
+        opcode: Op::RayQueryGetIntersectionInstanceLevelAMDX,
+        operands: &[(ResultType, One), (ResultId, One), (Id, One), (Id, One)],
+    },
+    Form {
+        opcode: Op::RayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX,
+        operands: &[
+            (ResultType, One),
+            (ResultId, One),
+            (Id, One),
+            (Id, One),
+            (Id, One),
+        ],
+    },
+    Form {
+        opcode: Op::RayQueryGetIntersectionInstanceIdAtLevelAMDX,
+        operands: &[
+            (ResultType, One),
+            (ResultId, One),
+            (Id, One),
+            (Id, One),
+            (Id, One),
+        ],
+    },
+    Form {
+        opcode: Op::RayQueryGetIntersectionObjectToWorldAtLevelAMDX,
+        operands: &[
+            (ResultType, One),
+            (ResultId, One),
+            (Id, One),
+            (Id, One),
+            (Id, One),
+        ],
+    },
+    Form {
+        opcode: Op::RayQueryGetIntersectionWorldToObjectAtLevelAMDX,
+        operands: &[
+            (ResultType, One),
+            (ResultId, One),
+            (Id, One),
+            (Id, One),
+            (Id, One),
+        ],
     },
     Form {
         opcode: Op::HitObjectRecordHitMotionNV,
@@ -6408,7 +6468,7 @@ static EXECUTION_MODE: [Enumerant; 97] = [
     },
 ];
 
-static CAPABILITY: [Enumerant; 280] = [
+static CAPABILITY: [Enumerant; 282] = [
     Enumerant {
         value: 0x0,
         parameters: &[],
@@ -6935,6 +6995,14 @@ static CAPABILITY: [Enumerant; 280] = [
     },
     Enumerant {
         value: 0x1408,
+        parameters: &[],
+    },
+    Enumerant {
+        value: 0x1447,
+        parameters: &[],
+    },
+    Enumerant {
+        value: 0x1448,
         parameters: &[],
     },
     Enumerant {
@@ -8957,7 +9025,7 @@ static NAMED_MAXIMUM_NUMBER_OF_REGISTERS: [Enumerant; 1] = [Enumerant {
     parameters: &[],
 }];
 
-static BUILT_IN: [Enumerant; 128] = [
+static BUILT_IN: [Enumerant; 129] = [
     Enumerant {
         value: 0x0,
         parameters: &[],
@@ -9248,6 +9316,10 @@ static BUILT_IN: [Enumerant; 128] = [
     },
     Enumerant {
         value: 0x1403,
+        parameters: &[],
+    },
+    Enumerant {
+        value: 0x1446,
         parameters: &[],
     },
     Enumerant {

@@ -106,7 +106,8 @@ impl PointeeTable {
             .all(|f| f.ret.is_none() && f.params.iter().all(Option::is_none))
     }
 
-    fn build(t: &ModuleTables, m: &mut Meter) -> Result<PointeeTable, Error> {
+    /// Build the pointee table from decoded module tables.
+    pub fn build(t: &ModuleTables, m: &mut Meter) -> Result<PointeeTable, Error> {
         let mut funcs = Vec::new();
         m.reserve(&mut funcs, t.parts.funcs.len())?;
         funcs.resize(t.parts.funcs.len(), FnPointees::default());

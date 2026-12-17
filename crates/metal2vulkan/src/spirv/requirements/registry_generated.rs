@@ -83,6 +83,9 @@ pub(crate) fn feature_exposure(feature: &str) -> Option<&'static [Exposure]> {
         "PrimitiveFragmentShadingRate" => &[Exposure::Extension("KhrFragmentShadingRate")],
         "PushConstantBank" => &[Exposure::Extension("NvPushConstantBank")],
         "RayQuery" => &[Exposure::Extension("KhrRayQuery")],
+        "MultiLevelAccelerationStructureAmdx" => &[Exposure::Extension(
+            "AmdxMultiLevelAccelerationStructure",
+        )],
         "RayTracingMaintenance1" => &[Exposure::Extension("KhrRayTracingMaintenance1")],
         "RayTracingMotionBlur" => &[Exposure::Extension("NvRayTracingMotionBlur")],
         "RayTracingPipeline" => &[Exposure::Extension("KhrRayTracingPipeline")],
@@ -525,6 +528,12 @@ pub(crate) fn capability_enablement(name: &str) -> Option<&'static [Enablement]>
         "RawAccessChainsNV" => &[Enablement::Feature("ShaderRawAccessChains")],
         "RayCullMaskKHR" => &[Enablement::Feature("RayTracingMaintenance1")],
         "RayQueryKHR" => &[Enablement::Feature("RayQuery")],
+        "RayQueryMultiLevelAccelerationStructureAMDX" => {
+            &[Enablement::Feature("MultiLevelAccelerationStructureAmdx")]
+        }
+        "RayTracingMultiLevelAccelerationStructureAMDX" => {
+            &[Enablement::Feature("MultiLevelAccelerationStructureAmdx")]
+        }
         "RayQueryPositionFetchKHR" => &[Enablement::Feature("RayTracingPositionFetch")],
         "RayTracingClusterAccelerationStructureNV" => {
             &[Enablement::Feature("ClusterAccelerationStructure")]
@@ -899,6 +908,9 @@ pub(crate) fn extension_enablement(name: &str) -> Option<&'static [Enablement]> 
             "KhrRayTracingMaintenance1",
         ))],
         "SPV_KHR_ray_query" => &[Enablement::Exposed(Exposure::Extension("KhrRayQuery"))],
+        "SPV_AMDX_multi_level_acceleration_structure" => &[Enablement::Exposed(
+            Exposure::Extension("AmdxMultiLevelAccelerationStructure"),
+        )],
         "SPV_KHR_ray_tracing" => &[Enablement::Exposed(Exposure::Extension(
             "KhrRayTracingPipeline",
         ))],
