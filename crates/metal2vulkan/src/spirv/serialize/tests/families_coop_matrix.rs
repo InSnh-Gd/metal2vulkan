@@ -267,3 +267,130 @@ fn coop_matrix_workgroup_u32_and_psb_validate() {
     let m = b.finalize().expect("finalize");
     assert_spirv_valid(m);
 }
+
+#[test]
+fn coop_matrix_fp8_e4m3_and_e5m2_with_fconvert_bitcast_validate() {
+    for fp8_kind in [Type::Float8E4M3, Type::Float8E5M2] {
+        let mut b = ModuleBuilder::new();
+        let u32_ = int(&mut b, 32, false);
+        let f32_ = float(&mut b, 32);
+        let fp8_ = b.ty(fp8_kind.clone()).expect("fp8 ty");
+        let v4f32 = b.ty(Type::Vector { elem: f32_, len: 4 }).expect("v4f32");
+        let v4fp8 = b.ty(Type::Vector { elem: fp8_, len: 4 }).expect("v4fp8");
+        let buf_c = ssbo(&mut b, 0, f32_, 4);
+
+        let len = b
+            .constant(Constant::Scalar {
+                ty: u32_,
+                bits: crate::spirv::ir::ConstBits(128),
+            })
+            .expect("lds len");
+        let lds_arr = b
+            .ty(Type::Array {
+                elem: u32_,
+                len,
+                stride: None,
+            })
+            .expect("lds arr");
+        let lds = b
+            .plain_global(StorageClass::Workgroup, lds_arr, None)
+            .expect("lds global");
+
+        let mat_a = b
+            .coop_matrix_ty(fp8_, 16, 16, CoopMatrixUse::MatrixA)
+            .expect("mat A");
+        let mat_b = b
+            .coop_matrix_ty(fp8_, 16, 16, CoopMatrixUse::MatrixB)
+            .expect("mat B");
+        let mat_c = b
+            .coop_matrix_ty(f32_, 16, 16, CoopMatrixUse::MatrixAccumulator)
+            .expect("mat C");
+
+        let main = compute(&mut b, |f| {
+            let zero = cval(f, u32_, 0);
+            let off_b = cval(f, u32_, 64);
+            let stride_u32 = cval(f, u32_, 4);
+            let stride_f32 = cval(f, u32_, 16);
+
+            let f0 = f
+                .module()
+                .constant(Constant::Null { ty: f32_ })
+                .expect("f32 zero");
+            let f0 = f.module().const_value(f0).expect("f0");
+            let vec4 = f
+                .composite_construct(v4f32, &[f0, f0, f0, f0])
+                .expect("v4f32");
+            let packed_fp8 = f.convert(ConvOp::FConvert, vec4, v4fp8).expect("fconvert");
+            let word = f.convert(ConvOp::Bitcast, packed_fp8, u32_).expect("bitcast");
+
+            let lds_base = f.module().global_value(lds).expect("lds val");
+            let pa = f.access_chain(lds_base, &[zero]).expect("pa");
+            let pb = f.access_chain(lds_base, &[off_b]).expect("pb");
+            f.store(pa, word, MemAccess::default()).expect("store a");
+            f.store(pb, word, MemAccess::default()).expect("store b");
+
+            let a = f
+                .coop_matrix_load(
+                    mat_a,
+                    pa,
+                    CoopMatrixLayout::RowMajor,
+                    stride_u32,
+                    MemAccess::default(),
+                )
+                .expect("load A fp8");
+            let b_val = f
+                .coop_matrix_load(
+                    mat_b,
+                    pb,
+                    CoopMatrixLayout::RowMajor,
+                    stride_u32,
+                    MemAccess::default(),
+                )
+                .expect("load B fp8");
+            let c0 = f
+                .module()
+                .constant(Constant::Null { ty: mat_c })
+                .expect("null C");
+            let c0 = f.module().const_value(c0).expect("null val");
+            let d = f.coop_matrix_mul_add(a, b_val, c0).expect("muladd fp8");
+
+            let pc = elem_ptr(f, buf_c, zero);
+            f.coop_matrix_store(
+                pc,
+                d,
+                CoopMatrixLayout::RowMajor,
+                stride_f32,
+                MemAccess::default(),
+            )
+            .expect("store D");
+        });
+
+        b.entry(
+            ExecModel::GLCompute,
+            main,
+            vec![ExecMode::LocalSize { x: 32, y: 1, z: 1 }],
+        )
+        .expect("entry");
+        let m = b.finalize().expect("finalize");
+        assert!(m
+            .requirements
+            .spirv_capabilities
+            .contains(&SpirvCapability::of(crate::spv::Capability::Float8EXT)));
+        assert!(m
+            .requirements
+            .spirv_capabilities
+            .contains(&SpirvCapability::of(
+                crate::spv::Capability::Float8CooperativeMatrixEXT
+            )));
+        assert!(m
+            .requirements
+            .spirv_extensions
+            .contains(&SpirvExtension::ExtFloat8));
+        assert!(m.requirements.features.contains(&VkFeature::ShaderFloat8));
+        assert!(m
+            .requirements
+            .features
+            .contains(&VkFeature::ShaderFloat8CooperativeMatrix));
+        assert_spirv_valid(m);
+    }
+}

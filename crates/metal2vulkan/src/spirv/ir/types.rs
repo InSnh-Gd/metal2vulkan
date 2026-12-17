@@ -215,6 +215,10 @@ pub enum Type {
     },
     /// 16-bit bfloat16 (`OpTypeFloat %id 16 BFloat16KHR`, `SPV_KHR_bfloat16`).
     BFloat16,
+    /// 8-bit float E4M3FN (`OpTypeFloat %id 8 Float8E4M3EXT`, `SPV_EXT_float8`).
+    Float8E4M3,
+    /// 8-bit float E5M2 (`OpTypeFloat %id 8 Float8E5M2EXT`, `SPV_EXT_float8`).
+    Float8E5M2,
     /// Cooperative matrix (`OpTypeCooperativeMatrixKHR`, `SPV_KHR_cooperative_matrix`).
     CoopMatrix(CoopMatrixType),
     Vector {
@@ -478,11 +482,14 @@ impl Types {
                 _ => ty_err(TypeRule::ScalarWidth),
             },
             Type::BFloat16 => Ok(TypeFacts::plain([2; 3], Some(2))),
+            Type::Float8E4M3 | Type::Float8E5M2 => Ok(TypeFacts::plain([1; 3], Some(1))),
             Type::CoopMatrix(cm) => {
                 let elem_ok = matches!(
                     self.get(cm.elem)?,
                     Type::Float { width: 16 | 32 }
                         | Type::BFloat16
+                        | Type::Float8E4M3
+                        | Type::Float8E5M2
                         | Type::Int {
                             width: 8 | 16 | 32,
                             ..
@@ -506,7 +513,15 @@ impl Types {
             }
             Type::Vector { elem, len } => {
                 let e = self.get(*elem)?;
-                let scalar = matches!(e, Type::Bool | Type::Int { .. } | Type::Float { .. });
+                let scalar = matches!(
+                    e,
+                    Type::Bool
+                        | Type::Int { .. }
+                        | Type::Float { .. }
+                        | Type::BFloat16
+                        | Type::Float8E4M3
+                        | Type::Float8E5M2
+                );
                 if !scalar || !(2..=4).contains(len) {
                     return ty_err(TypeRule::VectorShape);
                 }

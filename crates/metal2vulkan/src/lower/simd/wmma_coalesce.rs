@@ -26,12 +26,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::air::intrinsics::MemFlags;
 use crate::air::ir::{BlockId, Inst, InstId, InstKind, Value, ValueId};
 use crate::device::requirements::VkFeature;
-use crate::device::subgroup::Tier;
+use crate::device::subgroup::{OpBits, Tier};
 use crate::lower::access::copy::Endpoint;
 use crate::lower::access::local::{self, Home, LocalAccess, LocalPtr, LocalStrategy};
 use crate::lower::access::{self, Access, AccessStrategy, IndexForm, PtrOp, PtrSide, SlotLowering};
 use crate::lower::arith::legal::{FloatFmt, Held, LoweredConst};
 use crate::lower::arith::math::{ConvertKind, FloatFn};
+use crate::lower::arith::narrow::{Fp8Layout, Fp8Specials};
 use crate::lower::arith::ArithStrategy;
 use crate::lower::dispatch;
 use crate::lower::emit::EmitCx;
@@ -42,6 +43,7 @@ use crate::lower::sync::memory_model::MemoryModelStrategy;
 use crate::memory::arena::Arena;
 use crate::memory::leaf::{k32, Units};
 use crate::memory::views;
+use crate::budget::Meter;
 use crate::pipeline::sym::{PushField, Stage};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
@@ -49,14 +51,33 @@ use crate::spirv::error::BResult;
 use crate::spirv::ids::{ConstId, GlobalId, TypeId, Value as SValue, VarId};
 use crate::spirv::ir::{
     BinOp, ConstBits, Constant, ConvOp, CoopMatrixLayout, CoopMatrixUse, GlslOp, IoDir, MemAccess,
-    MemoryOrder, Scope, SpecOp, StorageClass, Type,
+    MemoryOrder, Scope, ShuffleOp, SpecOp, StorageClass, Type,
 };
 
 use super::divergent;
 use super::group::{bin_k, lane};
 use super::matrix::{self, Addressing, Block, Cell, Desc, Fill, Mac, MatrixStrategy};
+use super::uniform::Uniformity;
 use super::workgroup;
 use super::SimdStrategy;
+
+/// Map an AIR FP8 layout to the matching Vulkan `SPV_EXT_float8` cooperative-matrix format.
+/// Excludes IEEE-with-Inf `Fp8::E4M3` (`Fp8Specials::Ieee`) whose exponent 15 encodes Inf.
+fn fp8_layout_wmma(l: Fp8Layout) -> Option<WmmaFormat> {
+    match (l.exp, l.man, l.bias, l.specials) {
+        (4, 3, 7, Fp8Specials::FiniteNan | Fp8Specials::Finite) => Some(WmmaFormat::Fp8E4M3ToF32),
+        (5, 2, 15, Fp8Specials::Ieee | Fp8Specials::IeeeQuiet) => Some(WmmaFormat::Fp8E5M2ToF32),
+        _ => None,
+    }
+}
+
+/// Element representation written into per-simdgroup LDS scratch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageCell {
+    Float(FloatFmt),
+    Fp8E4M3,
+    Fp8E5M2,
+}
 
 /// Supported RDNA 4 Wave32 `16×16×16` WMMA operand/accumulator format combinations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,21 +86,29 @@ pub(crate) enum WmmaFormat {
     F16ToF16,
     BF16ToF32,
     BF16ToBF16,
+    Fp8E4M3ToF32,
+    Fp8E5M2ToF32,
 }
 
 impl WmmaFormat {
     fn of_mac(m: &Mac) -> Option<Self> {
-        let [Cell::Float(a), Cell::Float(b), Cell::Float(c)] = m.cells else {
-            return None;
-        };
-        if a != b || c != m.result {
-            return None;
-        }
-        match (a, m.result) {
-            (FloatFmt::Half, FloatFmt::F32) => Some(Self::F16ToF32),
-            (FloatFmt::Half, FloatFmt::Half) => Some(Self::F16ToF16),
-            (FloatFmt::BFloat, FloatFmt::F32) => Some(Self::BF16ToF32),
-            (FloatFmt::BFloat, FloatFmt::BFloat) => Some(Self::BF16ToBF16),
+        match m.cells {
+            [Cell::Float(a), Cell::Float(b), Cell::Float(c)] if a == b && c == m.result => {
+                match (a, m.result) {
+                    (FloatFmt::Half, FloatFmt::F32) => Some(Self::F16ToF32),
+                    (FloatFmt::Half, FloatFmt::Half) => Some(Self::F16ToF16),
+                    (FloatFmt::BFloat, FloatFmt::F32) => Some(Self::BF16ToF32),
+                    (FloatFmt::BFloat, FloatFmt::BFloat) => Some(Self::BF16ToBF16),
+                    _ => None,
+                }
+            }
+            [Cell::Fp8(a), Cell::Fp8(b), Cell::Float(FloatFmt::F32)]
+                if m.result == FloatFmt::F32 =>
+            {
+                let fa = fp8_layout_wmma(a)?;
+                let fb = fp8_layout_wmma(b)?;
+                (fa == fb).then_some(fa)
+            }
             _ => None,
         }
     }
@@ -94,29 +123,42 @@ impl WmmaFormat {
                 features.contains(&VkFeature::ShaderBFloat16Type)
                     && features.contains(&VkFeature::ShaderBFloat16CooperativeMatrix)
             }
+            Self::Fp8E4M3ToF32 | Self::Fp8E5M2ToF32 => {
+                features.contains(&VkFeature::ShaderFloat8)
+                    && features.contains(&VkFeature::ShaderFloat8CooperativeMatrix)
+            }
         }
     }
 
-    fn ab_fmt(self) -> FloatFmt {
+    fn is_fp8(self) -> bool {
+        matches!(self, Self::Fp8E4M3ToF32 | Self::Fp8E5M2ToF32)
+    }
+
+    fn ab_stage_cell(self) -> StageCell {
         match self {
-            Self::F16ToF32 | Self::F16ToF16 => FloatFmt::Half,
-            Self::BF16ToF32 | Self::BF16ToBF16 => FloatFmt::BFloat,
+            Self::F16ToF32 | Self::F16ToF16 => StageCell::Float(FloatFmt::Half),
+            Self::BF16ToF32 | Self::BF16ToBF16 => StageCell::Float(FloatFmt::BFloat),
+            Self::Fp8E4M3ToF32 => StageCell::Fp8E4M3,
+            Self::Fp8E5M2ToF32 => StageCell::Fp8E5M2,
         }
     }
 
     fn cd_fmt(self) -> FloatFmt {
         match self {
-            Self::F16ToF32 | Self::BF16ToF32 => FloatFmt::F32,
+            Self::F16ToF32 | Self::BF16ToF32 | Self::Fp8E4M3ToF32 | Self::Fp8E5M2ToF32 => {
+                FloatFmt::F32
+            }
             Self::F16ToF16 => FloatFmt::Half,
             Self::BF16ToBF16 => FloatFmt::BFloat,
         }
     }
 
     fn ab_spv_ty(self, mb: &mut ModuleBuilder) -> BResult<TypeId> {
-        match self.ab_fmt() {
-            FloatFmt::Half => mb.ty(Type::Float { width: 16 }),
-            FloatFmt::BFloat => mb.ty(Type::BFloat16),
-            FloatFmt::F32 | FloatFmt::F64 => mb.ty(Type::Float { width: 32 }),
+        match self {
+            Self::F16ToF32 | Self::F16ToF16 => mb.ty(Type::Float { width: 16 }),
+            Self::BF16ToF32 | Self::BF16ToBF16 => mb.ty(Type::BFloat16),
+            Self::Fp8E4M3ToF32 => mb.ty(Type::Float8E4M3),
+            Self::Fp8E5M2ToF32 => mb.ty(Type::Float8E5M2),
         }
     }
 
@@ -125,6 +167,20 @@ impl WmmaFormat {
             FloatFmt::F32 | FloatFmt::F64 => mb.ty(Type::Float { width: 32 }),
             FloatFmt::Half => mb.ty(Type::Float { width: 16 }),
             FloatFmt::BFloat => mb.ty(Type::BFloat16),
+        }
+    }
+
+    fn ab_scratch_words(self) -> u32 {
+        match self {
+            Self::Fp8E4M3ToF32 | Self::Fp8E5M2ToF32 => 64,
+            Self::F16ToF32 | Self::F16ToF16 | Self::BF16ToF32 | Self::BF16ToBF16 => 128,
+        }
+    }
+
+    fn ab_word_stride(self) -> u32 {
+        match self {
+            Self::Fp8E4M3ToF32 | Self::Fp8E5M2ToF32 => 4,
+            Self::F16ToF32 | Self::F16ToF16 | Self::BF16ToF32 | Self::BF16ToBF16 => 8,
         }
     }
 
@@ -1749,6 +1805,12 @@ fn match_direct_load(
             ..
         })
     );
+    // Under `partial_threadgroups`, non-Workgroup (global/PSB) loads may hit a non-16x16-aligned
+    // edge tile; keep them on per-lane bounds-checked `StagedLds` while still allowing static
+    // `Workgroup` direct loads.
+    if cx.inputs.partial_threadgroups && !target_is_tg {
+        return None;
+    }
     // Verify no intervening aliasing memory mutation / barrier between earliest and latest load.
     for &mid_id in block_insts.get(min_p..=max_p)? {
         let mid_inst = cx.body.insts.get(mid_id)?;
@@ -1787,7 +1849,9 @@ fn match_direct_store(
     uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
     ignore_uses: Option<[(BlockId, InstId); 4]>,
 ) -> Option<([InstId; 4], InstId, DirectMem)> {
-    if !is_uniform_block(cx, block) {
+    // Under `partial_threadgroups`, edge tiles may not be 16x16-aligned; force stores through
+    // `UnpackToFragments` so per-lane bounds checks and predication remain intact.
+    if cx.inputs.partial_threadgroups || !is_uniform_block(cx, block) {
         return None;
     }
     let mut store_ids = [InstId::new(0); 4];
@@ -2038,13 +2102,19 @@ fn f32_bits_exact_in_bf16(u: u32) -> bool {
     (u & 0xFFFF) == 0
 }
 
-/// Provenance tag for `fpext`-widened `f32` operands feeding a `simdgroup_matrix` MAC.
+/// Provenance tag for `fpext`/`FromFp8`-widened `f32` operands feeding a `simdgroup_matrix` MAC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrecisionTag {
     /// Non-constant provenance: exact `half` (e.g., `fpext half -> float`).
     Half,
     /// Non-constant provenance: exact `bfloat` (e.g., `fpext bfloat -> float` or `u16 << 16`).
     BFloat,
+    /// Non-constant provenance: exact OCP E4M3FN (`ConvertKind::FromFp8`).
+    Fp8E4M3,
+    /// Non-constant provenance: exact IEEE E5M2 (`ConvertKind::FromFp8`).
+    Fp8E5M2,
+    /// Zero (`+/-0.0`) or `undef` — exact in every floating-point format including FP8.
+    ConstZero,
     /// Constant or small quantized integer (`u1..u8` / `i1..i8`) exact in both `half` and `bfloat`.
     ConstBoth,
     /// Constant exact in `half` only.
@@ -2054,6 +2124,9 @@ enum PrecisionTag {
 }
 
 fn classify_f32_const_bits(u: u32) -> Option<PrecisionTag> {
+    if (u & 0x7FFF_FFFF) == 0 {
+        return Some(PrecisionTag::ConstZero);
+    }
     match (f32_bits_exact_in_f16(u), f32_bits_exact_in_bf16(u)) {
         (true, true) => Some(PrecisionTag::ConstBoth),
         (true, false) => Some(PrecisionTag::ConstHalf),
@@ -2065,11 +2138,18 @@ fn classify_f32_const_bits(u: u32) -> Option<PrecisionTag> {
 fn merge_precision_tag(a: PrecisionTag, b: PrecisionTag) -> Option<PrecisionTag> {
     use PrecisionTag as P;
     match (a, b) {
+        (P::ConstZero, x) | (x, P::ConstZero) => Some(x),
+        (P::Fp8E4M3, P::Fp8E4M3) => Some(P::Fp8E4M3),
+        (P::Fp8E5M2, P::Fp8E5M2) => Some(P::Fp8E5M2),
         (P::Half, P::Half | P::ConstBoth | P::ConstHalf)
         | (P::ConstBoth | P::ConstHalf, P::Half) => Some(P::Half),
         (P::BFloat, P::BFloat | P::ConstBoth | P::ConstBFloat)
         | (P::ConstBoth | P::ConstBFloat, P::BFloat) => Some(P::BFloat),
-        (P::ConstBoth, x) | (x, P::ConstBoth) => Some(x),
+        (P::ConstBoth, x) | (x, P::ConstBoth)
+            if !matches!(x, P::Fp8E4M3 | P::Fp8E5M2) =>
+        {
+            Some(x)
+        }
         (P::ConstHalf, P::ConstHalf) => Some(P::ConstHalf),
         (P::ConstBFloat, P::ConstBFloat) => Some(P::ConstBFloat),
         _ => None,
@@ -2338,13 +2418,13 @@ fn classify_scalar_f32(
                 let &bits = lanes.get(idx)?;
                 classify_f32_const_bits(bits as u32)
             }
-            LoweredConst::Undef(_) => Some(PrecisionTag::ConstBoth),
+            LoweredConst::Undef(_) => Some(PrecisionTag::ConstZero),
             LoweredConst::Composite { .. } => None,
         },
         Value::Arg(_) => None,
         Value::Inst(id) => {
             if !visited.insert(id) {
-                return Some(PrecisionTag::ConstBoth);
+                return Some(PrecisionTag::ConstZero);
             }
             let res = (|| -> Option<PrecisionTag> {
                 let inst = cx.body.insts.get(id)?;
@@ -2405,6 +2485,15 @@ fn classify_scalar_f32(
                             arith_budget - 1,
                             visited,
                         )?;
+                        if matches!(
+                            ta,
+                            PrecisionTag::Fp8E4M3 | PrecisionTag::Fp8E5M2
+                        ) || matches!(
+                            tb,
+                            PrecisionTag::Fp8E4M3 | PrecisionTag::Fp8E5M2
+                        ) {
+                            return None;
+                        }
                         merge_precision_tag(ta, tb)
                     }
                     InstKind::Call(call) => {
@@ -2447,7 +2536,14 @@ fn classify_scalar_f32(
                                     visited,
                                 )?;
                                 let t01 = merge_precision_tag(t0, t1)?;
-                                merge_precision_tag(t01, t2)
+                                let merged = merge_precision_tag(t01, t2)?;
+                                if matches!(
+                                    merged,
+                                    PrecisionTag::Fp8E4M3 | PrecisionTag::Fp8E5M2
+                                ) {
+                                    return None;
+                                }
+                                Some(merged)
                             }
                             Some(Strategy::Arith(ArithStrategy::Convert {
                                 kind: ConvertKind::Float,
@@ -2456,6 +2552,14 @@ fn classify_scalar_f32(
                             })) => match from.held {
                                 Held::Float(FloatFmt::Half) => Some(PrecisionTag::Half),
                                 Held::Float(FloatFmt::BFloat) => Some(PrecisionTag::BFloat),
+                                _ => None,
+                            },
+                            Some(Strategy::Arith(ArithStrategy::Convert {
+                                kind: ConvertKind::FromFp8(layout),
+                                ..
+                            })) => match fp8_layout_wmma(*layout) {
+                                Some(WmmaFormat::Fp8E4M3ToF32) => Some(PrecisionTag::Fp8E4M3),
+                                Some(WmmaFormat::Fp8E5M2ToF32) => Some(PrecisionTag::Fp8E5M2),
                                 _ => None,
                             },
                             Some(Strategy::Arith(ArithStrategy::Convert {
@@ -2551,7 +2655,7 @@ fn classify_scalar_f32(
                         if incoming.is_empty() {
                             return None;
                         }
-                        let mut acc = PrecisionTag::ConstBoth;
+                        let mut acc = PrecisionTag::ConstZero;
                         for &(inc, _) in incoming.iter() {
                             let t = classify_scalar_f32(
                                 cx,
@@ -2601,7 +2705,7 @@ fn classify_f32_mat_operand(
     }
     if !visited.insert(v) {
         return Some(ClassifiedOperand {
-            tag: PrecisionTag::ConstBoth,
+            tag: PrecisionTag::ConstZero,
             load_val: v,
             staged_val: v,
             stripped_fpext: None,
@@ -2694,7 +2798,7 @@ fn classify_f32_mat_operand(
                 if incoming.is_empty() {
                     return None;
                 }
-                let mut acc = PrecisionTag::ConstBoth;
+                let mut acc = PrecisionTag::ConstZero;
                 for &(inc, _) in incoming.iter() {
                     let inc_id = cx.values.id(inc)?;
                     let c = classify_f32_mat_operand(
@@ -2797,19 +2901,28 @@ fn resolve_wmma_mac(
     let ca = resolve_side(ac, m.operands[0])?;
     let cb = resolve_side(bc, m.operands[1])?;
     let unified = merge_precision_tag(ca.tag, cb.tag)?;
-    let ab_fmt = match unified {
-        PrecisionTag::Half => FloatFmt::Half,
-        PrecisionTag::BFloat => FloatFmt::BFloat,
-        // Require at least one real 16-bit / `fpext` provenance (never guess on pure constants/ints).
-        PrecisionTag::ConstBoth | PrecisionTag::ConstHalf | PrecisionTag::ConstBFloat => {
-            return None;
+    let fmt = match (unified, m.result) {
+        (PrecisionTag::Half, FloatFmt::F32) => WmmaFormat::F16ToF32,
+        (PrecisionTag::Half, FloatFmt::Half) => WmmaFormat::F16ToF16,
+        (PrecisionTag::BFloat, FloatFmt::F32) => WmmaFormat::BF16ToF32,
+        (PrecisionTag::BFloat, FloatFmt::BFloat) => WmmaFormat::BF16ToBF16,
+        (PrecisionTag::Fp8E4M3, FloatFmt::F32) => {
+            if WmmaFormat::Fp8E4M3ToF32.supported_by(features) {
+                WmmaFormat::Fp8E4M3ToF32
+            } else {
+                // Every finite/NaN OCP E4M3FN value is bit-exact in IEEE binary16.
+                WmmaFormat::F16ToF32
+            }
         }
-    };
-    let fmt = match (ab_fmt, m.result) {
-        (FloatFmt::Half, FloatFmt::F32) => WmmaFormat::F16ToF32,
-        (FloatFmt::Half, FloatFmt::Half) => WmmaFormat::F16ToF16,
-        (FloatFmt::BFloat, FloatFmt::F32) => WmmaFormat::BF16ToF32,
-        (FloatFmt::BFloat, FloatFmt::BFloat) => WmmaFormat::BF16ToBF16,
+        (PrecisionTag::Fp8E5M2, FloatFmt::F32) => {
+            if WmmaFormat::Fp8E5M2ToF32.supported_by(features) {
+                WmmaFormat::Fp8E5M2ToF32
+            } else {
+                // Every IEEE E5M2 value is bit-exact in IEEE binary16.
+                WmmaFormat::F16ToF32
+            }
+        }
+        // Require at least one real narrow-float provenance (never guess on pure constants/ints).
         _ => return None,
     };
     fmt.supported_by(features).then_some(ResolvedMac {
@@ -2889,8 +3002,14 @@ fn extract_block_quads(
     uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
     def_block: &BTreeMap<ValueId, BlockId>,
     doms: &BTreeMap<BlockId, BTreeSet<BlockId>>,
+    partial_uniform: Option<&Uniformity>,
 ) -> Vec<RawQuad> {
     if !is_uniform_block(cx, block) {
+        return Vec::new();
+    }
+    if cx.inputs.partial_threadgroups
+        && !partial_uniform.is_some_and(|u| u.is_uniform(block))
+    {
         return Vec::new();
     }
     let features = &cx.profile.fields().enabled.features;
@@ -2913,7 +3032,7 @@ fn extract_block_quads(
         let Some(v) = cx.values.inst(id) else {
             continue;
         };
-        if cx.families.simd.partly_live.contains(&v) {
+        if !cx.inputs.partial_threadgroups && cx.families.simd.partly_live.contains(&v) {
             continue;
         }
         let Some(MatrixStrategy::Mac(m)) = matrix_strategy(strategy, v) else {
@@ -3037,8 +3156,12 @@ fn extract_block_quads(
             grid.entry((kp.a, kp.b)).or_insert(idx);
         }
 
-        // Pair A-strips (preferring geometrically contiguous direct 16×16 loads).
+        // Pair A-strips (preferring geometrically contiguous direct 16×16 loads; FP8 A/B always
+        // stages via per-simdgroup LDS to avoid 8-bit storage buffer requirements).
         let a_pairs = pair_strips(&a_strips, |s0, s1| {
+            if fmt.is_fp8() {
+                return None;
+            }
             let order01 = [s0[0], s0[1], s1[0], s1[1]];
             if let Some(dl) =
                 match_direct_load(cx, strategy, slots, block, def_block, doms, order01)
@@ -3056,6 +3179,9 @@ fn extract_block_quads(
 
         // Pair B-strips (`B` quadrants are `[b00, b01, b10, b11] = [col0.0, col1.0, col0.1, col1.1]`).
         let b_pairs = pair_strips(&b_strips, |s0, s1| {
+            if fmt.is_fp8() {
+                return None;
+            }
             let order01 = [s0[0], s1[0], s0[1], s1[1]];
             if let Some(dl) =
                 match_direct_load(cx, strategy, slots, block, def_block, doms, order01)
@@ -3280,6 +3406,7 @@ pub(crate) fn plan(
     strategy: &[Option<Strategy>],
     slots: &[Option<SlotChoice>],
     tier: Tier,
+    m: &mut Meter,
 ) {
     // 1. Capability, kill-switch, tier, partial-group, and VMM gates.
     //    Note: `predication.is_some()` is scoped per block/chain (uniform K-loops still coalesce
@@ -3290,9 +3417,13 @@ pub(crate) fn plan(
     if cx.stage != Stage::Kernel || tier != Tier::Direct {
         return;
     }
-    if cx.inputs.partial_threadgroups || cx.inputs.flat_grid {
+    if cx.inputs.flat_grid {
         return;
     }
+    // Keep sub-32 / workgroup-barrier partial-group kernels (`predication.partial_groups == true`)
+    // on the safe fallback; allow barrier-free `partial_threadgroups && !partial_groups` kernels
+    // to coalesce subgroup-uniform WMMA quads (with non-Workgroup loads/stores forced through
+    // per-lane bounds-checked `StagedLds` / `UnpackToFragments`).
     if cx
         .families
         .simd
@@ -3320,7 +3451,14 @@ pub(crate) fn plan(
     }
 
     // 2. Collect use-def, CFG, and dominator maps, and extract candidate `2×2` quads per uniform
-    //    block.
+    //    block. Under `partial_threadgroups` (without `predication.partial_groups`), `simd::partly_live`
+    //    marks every MAC conservatively; compute workgroup uniformity here so uniform blocks still
+    //    coalesce while divergent branches remain excluded.
+    let partial_uniform = if cx.inputs.partial_threadgroups {
+        divergent::workgroup_uniformity(cx, m).ok()
+    } else {
+        None
+    };
     let (uses, def_block) = collect_uses(cx);
     let preds = collect_preds(cx);
     let doms = compute_doms(cx, &preds);
@@ -3328,8 +3466,18 @@ pub(crate) fn plan(
     let mut raw_quads: Vec<RawQuad> = Vec::new();
     for (b, _) in cx.body.blocks.iter() {
         raw_quads.extend(extract_block_quads(
-            cx, strategy, slots, b, &uses, &def_block, &doms,
+            cx,
+            strategy,
+            slots,
+            b,
+            &uses,
+            &def_block,
+            &doms,
+            partial_uniform.as_ref(),
         ));
+    }
+    if let Some(u) = &partial_uniform {
+        m.release(u.ledger_bytes());
     }
     if raw_quads.is_empty() {
         return;
@@ -3454,6 +3602,11 @@ pub(crate) fn plan(
         if static_tg.saturating_add(full) <= limit {
             return Some(None);
         }
+        // Capped-slot batching synchronizes with a workgroup barrier, which would deadlock under
+        // `partial_threadgroups` where out-of-grid simdgroups return early at entry.
+        if cx.inputs.partial_threadgroups {
+            return None;
+        }
         let free = limit.saturating_sub(static_tg);
         let cap = (free / slot_bytes).min(max_sg);
         if cap >= MIN_CAPPED_SLOTS {
@@ -3466,6 +3619,8 @@ pub(crate) fn plan(
         256
     } else if scratch_mode_for(128).is_some() {
         128
+    } else if scratch_mode_for(64).is_some() {
+        64
     } else {
         0
     };
@@ -3543,9 +3698,13 @@ pub(crate) fn plan(
             let a_staged = q.a_direct.is_none();
             let b_staged = q.b_direct.is_none();
             if a_staged || b_staged {
-                chain_req_words = chain_req_words.max(128);
-                chain_pref_words =
-                    chain_pref_words.max(if a_staged && b_staged { 256 } else { 128 });
+                let ab_words = q.fmt.ab_scratch_words();
+                chain_req_words = chain_req_words.max(ab_words);
+                chain_pref_words = chain_pref_words.max(if a_staged && b_staged {
+                    ab_words * 2
+                } else {
+                    ab_words
+                });
             }
         }
 
@@ -3971,7 +4130,11 @@ pub(crate) fn plan(
         &planned_stripped_fpexts,
     );
 
-    // 8. Activate Vulkan Memory Model (`CooperativeMatrixKHR` mandates `VulkanMemoryModel`!).
+    // 8. Activate Vulkan Memory Model (`CooperativeMatrixKHR` mandates `VulkanMemoryModel`!)
+    //    and ensure `OpBits::SHUFFLE` is declared whenever FP8 LDS staging uses XOR lane pairing.
+    if plan.quads.iter().any(|q| q.fmt.is_fp8()) {
+        cx.families.simd.direct_ops = cx.families.simd.direct_ops.union(OpBits::SHUFFLE);
+    }
     cx.families.memory_model.model = BarrierModel::Vulkan;
     cx.families.simd.wmma = plan;
 }
@@ -4823,9 +4986,10 @@ fn write_cells_to_scratch(
     fb: &mut FunctionBuilder<'_>,
     scratch: GlobalId,
     slot: SValue,
+    own: SValue,
     r: SValue,
     c: SValue,
-    cell: FloatFmt,
+    cell: StageCell,
     cells: [[SValue; 2]; 4],
     base_word: u32,
 ) -> BResult<()> {
@@ -4836,6 +5000,74 @@ fn write_cells_to_scratch(
     let f32_ = fb.module().ty(Type::Float { width: 32 })?;
     let u32_ = fb.uint_ty(32)?;
     let v2f32 = fb.vec_of(f32_, 2)?;
+
+    if matches!(cell, StageCell::Fp8E4M3 | StageCell::Fp8E5M2) {
+        // `agx2` lane pairing: `row(L ^ 1) == row(L)` and even lane `L` owns `(row, col..col+1)`
+        // while odd partner `L ^ 1` owns `(row, col+2..col+3)`. Pack 4 consecutive FP8 bytes into
+        // one `u32` word via subgroup XOR shuffle (all 32 lanes active), then store from even
+        // lanes only (`16 rows × 4 u32 words = 64 words`, zero write-write races).
+        let one = k32(fb, 1)?;
+        let fp8_ty = match cell {
+            StageCell::Fp8E4M3 => fb.module().ty(Type::Float8E4M3)?,
+            StageCell::Fp8E5M2 => fb.module().ty(Type::Float8E5M2)?,
+            StageCell::Float(_) => unreachable!(),
+        };
+        let v4f32 = fb.vec_of(f32_, 4)?;
+        let v4fp8 = fb.vec_of(fp8_ty, 4)?;
+        let mut words = [SValue::new(0); 4];
+        for (dst, [e0, e1]) in words.iter_mut().zip(cells.into_iter()) {
+            let is_int = fb.value_ty(e0)? == u32_;
+            *dst = if is_int {
+                let b0 = bin_k(fb, BinOp::BitwiseAnd, e0, 0xFF)?;
+                let b1 = bin_k(fb, BinOp::BitwiseAnd, e1, 0xFF)?;
+                let b1s = bin_k(fb, BinOp::ShiftLeftLogical, b1, 8)?;
+                let pair16 = fb.binary(BinOp::BitwiseOr, b0, b1s)?;
+                let partner16 = fb.group_shuffle(ShuffleOp::Xor, pair16, one)?;
+                let hi16 = bin_k(fb, BinOp::ShiftLeftLogical, partner16, 16)?;
+                fb.binary(BinOp::BitwiseOr, pair16, hi16)?
+            } else {
+                let p0 = fb.group_shuffle(ShuffleOp::Xor, e0, one)?;
+                let p1 = fb.group_shuffle(ShuffleOp::Xor, e1, one)?;
+                let vec4 = fb.composite_construct(v4f32, &[e0, e1, p0, p1])?;
+                let packed = fb.convert(ConvOp::FConvert, vec4, v4fp8)?;
+                fb.convert(ConvOp::Bitcast, packed, u32_)?
+            };
+        }
+        let even_bit = bin_k(fb, BinOp::BitwiseAnd, own, 1)?;
+        let zero = k32(fb, 0)?;
+        let is_even = fb.binary(BinOp::IEqual, even_bit, zero)?;
+        let c_word = bin_k(fb, BinOp::ShiftRightLogical, c, 2)?;
+        let store_arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
+            for (q, word) in words.into_iter().enumerate() {
+                let qi = (q as u32) >> 1;
+                let qj = (q as u32) & 1;
+                let row16 = if qi == 0 {
+                    r
+                } else {
+                    bin_k(fb, BinOp::IAdd, r, 8)?
+                };
+                let row_off = bin_k(fb, BinOp::ShiftLeftLogical, row16, 2)?;
+                let col_w = if qj == 0 {
+                    c_word
+                } else {
+                    bin_k(fb, BinOp::IAdd, c_word, 2)?
+                };
+                let mut w_idx = fb.binary(BinOp::IAdd, row_off, col_w)?;
+                if base_word != 0 {
+                    w_idx = bin_k(fb, BinOp::IAdd, w_idx, base_word)?;
+                }
+                let ptr = scratch_word_ptr_global(fb, scratch, slot, w_idx)?;
+                fb.store(ptr, word, lds_access)?;
+            }
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        });
+        fb.if_(&mut (), is_even, store_arm, None)?;
+        return Ok(());
+    }
+
+    let StageCell::Float(float_cell) = cell else {
+        unreachable!()
+    };
     let c_half = bin_k(fb, BinOp::ShiftRightLogical, c, 1)?;
 
     for (q, [e0, e1]) in cells.into_iter().enumerate() {
@@ -4846,7 +5078,7 @@ fn write_cells_to_scratch(
         } else {
             bin_k(fb, BinOp::IAdd, r, 8)?
         };
-        match cell {
+        match float_cell {
             FloatFmt::Half | FloatFmt::BFloat => {
                 // 16-bit: 8 u32 words per row (`row16 * 8 + qj * 4 + (c >> 1)`).
                 let row_off = bin_k(fb, BinOp::ShiftLeftLogical, row16, 3)?;
@@ -4859,7 +5091,7 @@ fn write_cells_to_scratch(
                 if base_word != 0 {
                     w_idx = bin_k(fb, BinOp::IAdd, w_idx, base_word)?;
                 }
-                let word = match cell {
+                let word = match float_cell {
                     FloatFmt::Half => {
                         let pair = fb.composite_construct(v2f32, &[e0, e1])?;
                         fb.glsl(GlslOp::PackHalf2x16, &[pair])?
@@ -4905,7 +5137,9 @@ fn load_coop_from_scratch(
     base_word: u32,
 ) -> BResult<SValue> {
     let (elem_ty, word_stride) = match use_kind {
-        CoopMatrixUse::MatrixA | CoopMatrixUse::MatrixB => (fmt.ab_spv_ty(fb.module())?, 8u32),
+        CoopMatrixUse::MatrixA | CoopMatrixUse::MatrixB => {
+            (fmt.ab_spv_ty(fb.module())?, fmt.ab_word_stride())
+        }
         CoopMatrixUse::MatrixAccumulator => (
             fmt.cd_spv_ty(fb.module())?,
             match fmt.cd_fmt() {
@@ -4947,12 +5181,12 @@ fn stage_fragments_to_coop(
     let r = matrix::row(fb, own)?;
     let c = matrix::col(fb, own)?;
     let cell = match use_kind {
-        CoopMatrixUse::MatrixA | CoopMatrixUse::MatrixB => fmt.ab_fmt(),
-        CoopMatrixUse::MatrixAccumulator => fmt.cd_fmt(),
+        CoopMatrixUse::MatrixA | CoopMatrixUse::MatrixB => fmt.ab_stage_cell(),
+        CoopMatrixUse::MatrixAccumulator => StageCell::Float(fmt.cd_fmt()),
     };
     let cells = extract_frag_cells(cx, fb, frags)?;
     if cx.plan.families.simd.wmma.scratch_slot_cap.is_none() {
-        write_cells_to_scratch(fb, scratch, sg, r, c, cell, cells, 0)?;
+        write_cells_to_scratch(fb, scratch, sg, own, r, c, cell, cells, 0)?;
         subgroup_lds_barrier(fb)?;
         let res = load_coop_from_scratch(fb, scratch, sg, fmt, use_kind, 0)?;
         subgroup_lds_barrier(fb)?;
@@ -4966,7 +5200,7 @@ fn stage_fragments_to_coop(
     let res_var = fb.local_var(mat_ty, None)?;
     let res_ptr = fb.var_ptr(res_var)?;
     run_with_scratch_slot(cx, fb, sg, move |fb, slot| {
-        write_cells_to_scratch(fb, scratch, slot, r, c, cell, cells, 0)?;
+        write_cells_to_scratch(fb, scratch, slot, own, r, c, cell, cells, 0)?;
         subgroup_lds_barrier(fb)?;
         let val = load_coop_from_scratch(fb, scratch, slot, fmt, use_kind, 0)?;
         subgroup_lds_barrier(fb)?;
@@ -5343,11 +5577,13 @@ fn emit_quad(
         return Err(cx.fail("WMMA quad index out of bounds"));
     };
     let scratch_words = cx.plan.families.simd.wmma.scratch_words_per_sg;
+    let ab_words = q.fmt.ab_scratch_words();
 
-    // 1. Obtain `A` and `B` cooperative matrices (batching both into 1 barrier when `scratch >= 256`).
+    // 1. Obtain `A` and `B` cooperative matrices (batching both into 1 barrier when
+    //    `scratch >= 2 * ab_words`).
     let (a_val, b_val) = match (q.a, q.b) {
         (OperandSrc::StagedLds(a_frags), OperandSrc::StagedLds(b_frags))
-            if scratch_words >= 256 =>
+            if scratch_words >= ab_words * 2 =>
         {
             let Some(scratch) = cx.decl.families.simd.wmma.scratch else {
                 return Err(cx.fail("WMMA scratch used without declared Workgroup array"));
@@ -5357,16 +5593,22 @@ fn emit_quad(
             let own = ln.metal(fb)?;
             let r = matrix::row(fb, own)?;
             let c = matrix::col(fb, own)?;
-            let cell = q.fmt.ab_fmt();
+            let cell = q.fmt.ab_stage_cell();
             let a_cells = extract_frag_cells(cx, fb, a_frags)?;
             let b_cells = extract_frag_cells(cx, fb, b_frags)?;
             if cx.plan.families.simd.wmma.scratch_slot_cap.is_none() {
-                write_cells_to_scratch(fb, scratch, sg, r, c, cell, a_cells, 0)?;
-                write_cells_to_scratch(fb, scratch, sg, r, c, cell, b_cells, 128)?;
+                write_cells_to_scratch(fb, scratch, sg, own, r, c, cell, a_cells, 0)?;
+                write_cells_to_scratch(fb, scratch, sg, own, r, c, cell, b_cells, ab_words)?;
                 subgroup_lds_barrier(fb)?;
                 let a = load_coop_from_scratch(fb, scratch, sg, q.fmt, CoopMatrixUse::MatrixA, 0)?;
-                let b =
-                    load_coop_from_scratch(fb, scratch, sg, q.fmt, CoopMatrixUse::MatrixB, 128)?;
+                let b = load_coop_from_scratch(
+                    fb,
+                    scratch,
+                    sg,
+                    q.fmt,
+                    CoopMatrixUse::MatrixB,
+                    ab_words,
+                )?;
                 subgroup_lds_barrier(fb)?;
                 (a, b)
             } else {
@@ -5383,8 +5625,8 @@ fn emit_quad(
                 let b_ptr = fb.var_ptr(b_var)?;
                 let fmt = q.fmt;
                 run_with_scratch_slot(cx, fb, sg, move |fb, slot| {
-                    write_cells_to_scratch(fb, scratch, slot, r, c, cell, a_cells, 0)?;
-                    write_cells_to_scratch(fb, scratch, slot, r, c, cell, b_cells, 128)?;
+                    write_cells_to_scratch(fb, scratch, slot, own, r, c, cell, a_cells, 0)?;
+                    write_cells_to_scratch(fb, scratch, slot, own, r, c, cell, b_cells, ab_words)?;
                     subgroup_lds_barrier(fb)?;
                     let a =
                         load_coop_from_scratch(fb, scratch, slot, fmt, CoopMatrixUse::MatrixA, 0)?;
@@ -5394,7 +5636,7 @@ fn emit_quad(
                         slot,
                         fmt,
                         CoopMatrixUse::MatrixB,
-                        128,
+                        ab_words,
                     )?;
                     subgroup_lds_barrier(fb)?;
                     fb.store(a_ptr, a, MemAccess::default())?;

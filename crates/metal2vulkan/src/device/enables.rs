@@ -287,7 +287,7 @@ exposures! {
     Extension(DERIVATIVES) => [ComputeDerivativeGroupQuads, ComputeDerivativeGroupLinear];
     Extension(&[E::KhrMaintenance8]) => [Maintenance8];
     Extension(&[E::KhrShaderFma]) => [ShaderFmaFloat16, ShaderFmaFloat32];
-    Extension(&[E::ExtShaderFloat8]) => [ShaderFloat8];
+    Extension(&[E::ExtShaderFloat8]) => [ShaderFloat8, ShaderFloat8CooperativeMatrix];
     Extension(BORDER_SWIZZLE) => [BorderColorSwizzle, BorderColorSwizzleFromImage];
     Extension(&[E::ExtDepthBiasControl]) => [DepthBiasControl, FloatRepresentation, DepthBiasExact];
     Extension(&[E::ExtDepthClipEnable]) => [DepthClipEnable];
