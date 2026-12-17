@@ -1,0 +1,28 @@
+[package]
+name = "garnet-m2vrt"
+version = "0.3.0"
+edition.workspace = true
+publish = false
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Thread-safe C11 ABI over metal2vulkan-runtime (Core + RT + Mesh + Metal 4 + GPL + External Import)"
+repository.workspace = true
+
+[lib]
+name = "garnet_m2vrt"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+ash = { workspace = true, features = ["std"] }
+garnet-wmma-spv = { path = "../garnet-wmma-spv", features = ["air"] }
+metal2vulkan = { version = "=0.2.0", path = "../metal2vulkan", features = ["ash", "serde"] }
+metal2vulkan-air = { path = "../metal2vulkan-air", features = ["serde"] }
+metal2vulkan-runtime = { version = "=0.2.0", path = "../metal2vulkan-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+metal2vulkan-devtools = { path = "../metal2vulkan-devtools" }

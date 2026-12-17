@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/garnet-m2vrt",
     "crates/garnet-wmma-spv",
     "crates/metal2vulkan",
     "crates/metal2vulkan-air",
