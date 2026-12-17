@@ -1770,6 +1770,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::StencilBit
         | PushField::RenderTargetArrayLength
         | PushField::PrivateArenaAddress
+        | PushField::InstanceCount(_)
         | PushField::ViewportCount
         | PushField::DepthRangeFold
         | PushField::IndirectRange
@@ -1785,7 +1786,6 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::TessellationFactorOffset
         | PushField::TessellationFactorInstanceStride
         | PushField::TessellationFactorScale
-        | PushField::InstanceCount(_)
         | PushField::PatchIndexOffset
         | PushField::PatchIndexBound
         | PushField::LineBand
@@ -1872,16 +1872,17 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
             format!("state of a bound texture or sampler beyond its resource ID ({f:?})"),
         ));
     }
-    // A bound kernel's views are set 0's storage buffers, one a view slot, its uniform views
-    // (`AccessPlan::uniform`) uniform buffers there.
+    // A bound kernel's views and ray-query acceleration structures are set 0's descriptors:
+    // storage buffers, uniform views (`AccessPlan::uniform`), and acceleration structures.
     let bound = match views {
         true => (plan.slots.iter().flatten())
             .filter(|c| c.form == BufferForm::Descriptor)
             .count() as u64,
         false => 0,
     };
+    let accel = u64::from(plan.descriptors.acceleration_structures);
     let uniform = plan.families.access.uniform.len() as u64;
-    if plan.descriptors.descriptors() != bound
+    if plan.descriptors.descriptors() != bound + accel
         || u64::from(plan.descriptors.storage_buffers) != bound - uniform
         || u64::from(plan.descriptors.uniform_buffers) != uniform
     {
