@@ -626,14 +626,34 @@ fn loaded_member(
     if !matches!(space, Some(AddrSpace::Device | AddrSpace::Constant)) {
         return Err(Unsupported::access(AccessCause::HandleUse).into());
     }
-    if let Some(keys) = plain_keys(e, mp, body, ptr, m)? {
+    match plain_keys(e, mp, body, ptr, m) {
+        Ok(Some(keys)) => {
+            return Ok(LoadedMember {
+                keys,
+                access: None,
+                write_only: false,
+            });
+        }
+        Ok(None) => {}
+        Err(_) => {
+            // Dynamically indexed or wide-pointer plain buffer handle load: infer access from
+            // texture intrinsic uses (`seed_plain` + `stated`) rather than requiring constant offsets.
+            return Ok(LoadedMember {
+                keys: Vec::new(),
+                access: None,
+                write_only: false,
+            });
+        }
+    }
+    let Ok(candidates) = located(e, mp, body, ptr, align, 0) else {
+        // Untyped or nested indirect argument buffer without static `air.struct_type_info`:
+        // allow Set-1 identity resource-ID loads and infer access from texture intrinsic uses.
         return Ok(LoadedMember {
-            keys,
+            keys: Vec::new(),
             access: None,
             write_only: false,
         });
-    }
-    let candidates = located(e, mp, body, ptr, align, 0)?;
+    };
     let mut access = None;
     let mut write_only = false;
     let mut keys = Vec::with_capacity(candidates.len());

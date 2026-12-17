@@ -83,6 +83,7 @@ use crate::lower::select::SelectCx;
 use crate::memory::handles::{self, Candidate, Domain, DomainKind, NULL_HANDLE};
 use crate::memory::leaf::{k32, Leaf, Path};
 use crate::memory::provenance::{HandleClass, OffsetRange, Repr};
+use crate::pipeline::sym::{PushField, SlotClass, SlotRef};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, Value as SValue};
@@ -223,6 +224,28 @@ pub enum HandleStrategy {
     /// integer so loaded: the null handle, as the zero a load there reads; no memory is read.
     /// Where it meets an argument buffer's sampler, held as its resource ID, it is the nil ID.
     NullLoad,
+    /// Storing a texture or sampler handle's 8-byte `gpuResourceID` (`uvec2`) into a device
+    /// buffer (e.g. writing a runtime sampler/texture into an argument buffer).
+    Store {
+        to: Box<IdLoad>,
+        val: StoreId,
+    },
+}
+
+/// The `uvec2` `gpuResourceID` written by [`HandleStrategy::Store`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreId {
+    /// Nil resource ID (`uvec2(0, 0)`).
+    Null,
+    /// A single static texture or sampler slot's pushed `SlotGuestBase` resource ID.
+    Slot(SlotRef),
+    /// A dynamic selection across static slots (defaults to nil if handle matches none).
+    Switch {
+        handle: ValueId,
+        slots: Vec<(u32, SlotRef)>,
+    },
+    /// A heap sampler handle already represented as its `uvec2` resource ID.
+    IdentityId(ValueId),
 }
 
 /// Where a heap handle's resource id is read.
@@ -293,6 +316,7 @@ impl HandleStrategy {
                 a.reach(slots).qualify("access.handle.sampler_lookup")
             }
             HandleStrategy::NullLoad => "access.handle.null_load".into(),
+            HandleStrategy::Store { to, .. } => to.reach(slots).qualify("access.handle.store"),
         }
     }
 
@@ -311,6 +335,13 @@ impl HandleStrategy {
                 LOOKUP_CALL_WORDS.saturating_add(a.words())
             }
             HandleStrategy::NullLoad => 2,
+            HandleStrategy::Store { to, val } => {
+                let extra = match val {
+                    StoreId::Switch { slots, .. } => 16u32.saturating_mul(slots.len() as u32),
+                    _ => 12,
+                };
+                extra.saturating_add(to.words())
+            }
         }
     }
 }
@@ -547,7 +578,7 @@ pub fn plan_words(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
             }
             let word = match (array_class(cx, *ptr), cx.memory.repr(*ptr)) {
                 (Some(class), _) => Some(HandleWord::Element(class)),
-                (None, Some(Repr::BufPtr { wide: false, .. })) => None,
+                (None, Some(Repr::BufPtr { .. })) => None,
                 _ => continue,
             };
             m.charge(entry)?;
@@ -1102,6 +1133,18 @@ pub fn select(
                 _ => refuse(AccessCause::HandleUse),
             });
         }
+        InstKind::Store {
+            val,
+            ptr,
+            align,
+            volatile: false,
+            atomic: None,
+        } if matches!(cx.memory.repr(*ptr), Some(Repr::BufPtr { .. }))
+            && handle_class(cx, *val).is_some() =>
+        {
+            let class = handle_class(cx, *val).ok_or_else(|| refuse(AccessCause::HandleUse))?;
+            store_identity_handle(cx, *val, *ptr, *align, class, m)?
+        }
         _ => {
             // Any other access-family instruction on a handle has no model.
             let mut touches = result.is_some() || array.is_some();
@@ -1258,9 +1301,178 @@ pub fn emit(
                 _ => emit_identity_handle(cx, fb, vid, id),
             };
         }
+        HandleStrategy::Store { to, val } => {
+            let id = emit_store_id(cx, fb, val)?;
+            match to.as_ref() {
+                IdLoad::Static(a) => {
+                    let p = cx.operand(fb, a.ptr)?;
+                    let m = fb.composite_extract(p, &[1])?;
+                    super::emit::access_at(cx, fb, a, p, m, Some(id))?;
+                }
+                IdLoad::Wide(a) => {
+                    super::dynamic::wide_access(cx, fb, a, Some(id))?;
+                }
+            }
+            return Ok(());
+        }
     };
     cx.define(vid, r);
     Ok(())
+}
+
+/// Emit the `uvec2` `gpuResourceID` value stored by [`HandleStrategy::Store`].
+fn emit_store_id(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    val: &StoreId,
+) -> BResult<SValue> {
+    match val {
+        StoreId::Null => HandleOperand::NullId.emit(cx, fb),
+        StoreId::Slot(slot) => cx.push_field(fb, PushField::SlotGuestBase(*slot)),
+        StoreId::IdentityId(v) => cx.operand(fb, *v),
+        StoreId::Switch { handle, slots } => {
+            let h = cx.operand(fb, *handle)?;
+            let mut acc = HandleOperand::NullId.emit(cx, fb)?;
+            for &(cand_handle, slot) in slots {
+                let k = k32(fb, cand_handle)?;
+                let eq = fb.binary(BinOp::IEqual, h, k)?;
+                let id = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
+                acc = fb.select(eq, id, acc)?;
+            }
+            Ok(acc)
+        }
+    }
+}
+
+/// Plan storing a texture or sampler handle's 8-byte `gpuResourceID` into a device buffer.
+fn store_identity_handle(
+    cx: &mut SelectCx<'_>,
+    val: Value,
+    ptr: Value,
+    align: Option<crate::air::ir::Align>,
+    class: HandleClass,
+    m: &mut Meter,
+) -> Result<HandleStrategy, Error> {
+    let enabled = &cx.profile.fields().enabled.features;
+    if let Some(f) = super::dynamic::stage_stores(cx.stage).find(|f| !enabled.contains(f)) {
+        return Err(Unsupported::needs(
+            Feature::ArgumentBufferTextures,
+            crate::error::Capability::Feature(f),
+        )
+        .into());
+    }
+    let store_val = if null_constant(cx, val) {
+        StoreId::Null
+    } else {
+        match handle_domain(cx, val, class)? {
+            DomainKind::Heap => match class {
+                HandleClass::Sampler => StoreId::IdentityId(operand(cx, val)?),
+                _ => {
+                    return Err(
+                        Unsupported::not_implemented(Feature::ArgumentBufferTextures).into(),
+                    );
+                }
+            },
+            DomainKind::Static(_) => {
+                let cands = static_candidates(cx, val, class, m)?;
+                let slot_of = |c: Candidate| -> Result<Option<SlotRef>, Error> {
+                    match c {
+                        Candidate::Null | Candidate::Absent => Ok(None),
+                        Candidate::Texture(index) => Ok(Some(SlotRef {
+                            stage: cx.stage,
+                            class: SlotClass::Texture,
+                            index,
+                        })),
+                        Candidate::Sampler(index) => Ok(Some(SlotRef {
+                            stage: cx.stage,
+                            class: SlotClass::Sampler,
+                            index,
+                        })),
+                        Candidate::Constexpr { .. } => {
+                            Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures)
+                                .into())
+                        }
+                    }
+                };
+                match cands.as_slice() {
+                    [c] => match slot_of(*c)? {
+                        None => StoreId::Null,
+                        Some(slot) => {
+                            cx.push.insert(PushField::SlotGuestBase(slot));
+                            StoreId::Slot(slot)
+                        }
+                    },
+                    many => {
+                        let handle = operand(cx, val)?;
+                        let mut slots = Vec::new();
+                        for &c in many {
+                            if let Some(slot) = slot_of(c)? {
+                                cx.push.insert(PushField::SlotGuestBase(slot));
+                                slots.push((c.handle(), slot));
+                            }
+                        }
+                        if slots.is_empty() {
+                            StoreId::Null
+                        } else {
+                            StoreId::Switch { handle, slots }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let leaf = Leaf {
+        form: Form {
+            held: Held::Int {
+                bits: 32,
+                container: 32,
+            },
+            lanes: 2,
+        },
+        bytes: 8,
+        path: if align.map_or(1, |a| a.bytes()) >= 4 {
+            Path::Aligned
+        } else {
+            Path::Bytes
+        },
+    };
+    let to = match cx.memory.repr(ptr) {
+        Some(Repr::BufPtr { wide: true, .. }) => IdLoad::Wide(WideAccess {
+            ptr: super::dynamic::plan_deref(cx, ptr)?,
+            value: None,
+            leaf,
+            coherence: None,
+            volatile: false,
+        }),
+        _ => {
+            let (targets, null, in_blob) = super::buffer_roots(cx, ptr, m)?;
+            if in_blob {
+                return Err(refuse(AccessCause::ConstantAddress));
+            }
+            let at = super::constant_offset(cx, ptr);
+            super::place_targets(
+                cx,
+                &targets,
+                (true, at, false),
+                super::leaf_reach(cx.profile, &leaf),
+            )?;
+            super::note_units(cx, &targets, &leaf, true)?;
+            IdLoad::Static(super::Access {
+                ptr: operand(cx, ptr)?,
+                value: None,
+                leaf,
+                targets,
+                null,
+                coherence: None,
+                volatile: false,
+                blob: false,
+            })
+        }
+    };
+    Ok(HandleStrategy::Store {
+        to: Box::new(to),
+        val: store_val,
+    })
 }
 
 /// The handle of a texture whose resource ID `id` (`uvec2`, low word
