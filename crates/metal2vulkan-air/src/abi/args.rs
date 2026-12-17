@@ -33,6 +33,8 @@ pub(super) struct Cx<'m, 'a> {
     /// Struct field offsets, which select a member's field by its byte offset. `None` when no
     /// pointee is recorded, since there is then no holding type to index.
     pub(super) layouts: Option<&'a TypeLayouts>,
+    /// True when decoding an OpenGL-to-AIR module (`!gld.plugin_info` or OpenGL GLSL language).
+    pub(super) is_opengl: bool,
 }
 
 /// What the module's own types say about an argument-buffer member's address space, for a member
@@ -213,7 +215,7 @@ impl Attrs {
     }
 
     /// The interpolation keys, if any were given.
-    fn interpolation(&self, site: &Site) -> Result<Option<Interpolation>, Error> {
+    fn interpolation(&self, site: &Site, is_opengl: bool) -> Result<Option<Interpolation>, Error> {
         let sampling = match (self.sampling, self.access, self.interpolant) {
             (Some(s), None, false) => Some(s),
             (None, Some(Access::Sample), false) => Some(Sampling::Sample),
@@ -226,6 +228,12 @@ impl Attrs {
         };
         match (self.flat, sampling, self.perspective) {
             (true, None, None) => Ok(Some(Interpolation::Flat)),
+            // libGLDPlugin emits `air.center` (default GLSL sampling) alongside `air.flat` on flat varyings.
+            (true, Some(Sampling::Center | Sampling::Centroid | Sampling::Sample), None)
+                if is_opengl =>
+            {
+                Ok(Some(Interpolation::Flat))
+            }
             (false, Some(sampling), Some(perspective)) => Ok(Some(Interpolation::Smooth {
                 sampling,
                 perspective,
@@ -235,13 +243,11 @@ impl Attrs {
         }
     }
 
-    /// A fragment input's interpolation: [`Self::interpolation`], and flat where its only
-    /// interpolation keys are `air.center` and `air.flat`, in either order, which Metal reads as
-    /// flat on a `float` input as on a `uint` one (the conformance probe `flat_center_keys.m`).
-    /// Flat takes the provoking vertex's value, so the centre key chooses nothing. `air.centroid`
-    /// and `air.sample` beside `air.flat` stay refused: `air.sample` asks for per-sample
-    /// execution, which flat would drop.
-    fn fragment_input_interpolation(&self, site: &Site) -> Result<Interpolation, Error> {
+    fn fragment_input_interpolation(
+        &self,
+        site: &Site,
+        is_opengl: bool,
+    ) -> Result<Interpolation, Error> {
         match (
             self.flat,
             self.sampling,
@@ -250,12 +256,12 @@ impl Attrs {
             self.perspective,
         ) {
             (true, Some(Sampling::Center), None, false, None) => Ok(Interpolation::Flat),
-            _ => self.require_interpolation(site),
+            _ => self.require_interpolation(site, is_opengl),
         }
     }
 
-    fn require_interpolation(&self, site: &Site) -> Result<Interpolation, Error> {
-        self.interpolation(site)?
+    fn require_interpolation(&self, site: &Site, is_opengl: bool) -> Result<Interpolation, Error> {
+        self.interpolation(site, is_opengl)?
             .ok_or_else(|| site.err(AbiError::MissingKey, Some(Key::Center.name())))
     }
 }
@@ -874,7 +880,7 @@ impl<'m> Cx<'m, '_> {
                 let key = kept_bytes(n.word.as_deref().unwrap_or_default(), self.meter)?;
                 ParamRole::FragmentInput(Varying {
                     key: UserKey(key),
-                    interpolation: a.fragment_input_interpolation(site)?,
+                    interpolation: a.fragment_input_interpolation(site, self.is_opengl)?,
                 })
             }
             Key::RenderTarget if !indirect => {
@@ -925,11 +931,13 @@ impl<'m> Cx<'m, '_> {
             }
             Key::Position if !indirect => {
                 a.allow(self.meter, site, &[INTERPOLATION])?;
-                ParamRole::Builtin(Builtin::Position(a.interpolation(site)?))
+                ParamRole::Builtin(Builtin::Position(a.interpolation(site, self.is_opengl)?))
             }
             Key::BarycentricCoord if !indirect => {
                 a.allow(self.meter, site, &[INTERPOLATION])?;
-                ParamRole::Builtin(Builtin::BarycentricCoord(a.require_interpolation(site)?))
+                ParamRole::Builtin(Builtin::BarycentricCoord(
+                    a.require_interpolation(site, self.is_opengl)?,
+                ))
             }
             Key::ThreadPositionInGrid => builtin(self.meter, Builtin::ThreadPositionInGrid)?,
             Key::ThreadPositionInThreadgroup => {
