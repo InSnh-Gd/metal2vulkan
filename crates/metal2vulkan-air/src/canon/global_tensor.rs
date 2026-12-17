@@ -80,7 +80,7 @@ fn declares_global_tensor(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Er
     Ok(false)
 }
 
-fn md_str<'a>(parts: &'a ModuleParts, id: MdId) -> Option<&'a [u8]> {
+fn md_str(parts: &ModuleParts, id: MdId) -> Option<&[u8]> {
     match parts.metadata.get(id)? {
         Md::String(s) => parts.symbols.get(*s),
         _ => None,
@@ -128,7 +128,11 @@ fn entry_tensor_params(parts: &ModuleParts, ep: &EntryPoint) -> BTreeSet<u32> {
             let Some(Md::Node { ops, .. }) = parts.metadata.get(entry_md) else {
                 continue;
             };
-            if ops.first().and_then(|o| o.and_then(|id| md_func(parts, id))) != Some(ep.func) {
+            if ops
+                .first()
+                .and_then(|o| o.and_then(|id| md_func(parts, id)))
+                != Some(ep.func)
+            {
                 continue;
             }
             let Some(Some(inputs_id)) = ops.get(2) else {
@@ -141,7 +145,9 @@ fn entry_tensor_params(parts: &ModuleParts, ep: &EntryPoint) -> BTreeSet<u32> {
                 let Some(Md::Node { ops: p_ops, .. }) = parts.metadata.get(*item) else {
                     continue;
                 };
-                let Some(pidx) = p_ops.first().and_then(|o| o.and_then(|id| md_u32(parts, id)))
+                let Some(pidx) = p_ops
+                    .first()
+                    .and_then(|o| o.and_then(|id| md_u32(parts, id)))
                 else {
                     continue;
                 };
@@ -186,7 +192,10 @@ fn check_descriptor(
                 if tensor_params.contains(&a.raw()) {
                     return Ok(());
                 }
-                return Err(refuse(ep, "global tensor descriptor is not an air.tensor parameter"));
+                return Err(refuse(
+                    ep,
+                    "global tensor descriptor is not an air.tensor parameter",
+                ));
             }
             Value::Inst(id) => match body.insts.get(id).map(|i| &i.kind) {
                 Some(InstKind::Cast {
@@ -356,7 +365,8 @@ fn synth_addr_fn(
     out.open(None)?;
     let desc = Value::Arg(ArgIdx::new(0));
     let coords = Value::Arg(ArgIdx::new(1));
-    let (addr, valid) = emit_strided_addr(&mut out, desc, space, coords, rank, signed, wide_index, m)?;
+    let (addr, valid) =
+        emit_strided_addr(&mut out, desc, space, coords, rank, signed, wide_index, m)?;
     let zero64 = out.k64(0, m)?;
     let guarded = out.select(i64t, valid, addr, zero64, m)?;
     out.ret(Some(guarded), m)?;
@@ -429,7 +439,14 @@ fn synth_store_fn(
     })?;
     out.ret(None, m)?;
     let Out { body, parts, .. } = out;
-    push_helper(parts, "gt.store", void_ty, &[desc_ty, i64t, elem_ty], body, m)
+    push_helper(
+        parts,
+        "gt.store",
+        void_ty,
+        &[desc_ty, i64t, elem_ty],
+        body,
+        m,
+    )
 }
 
 fn synth_extent_or_stride_fn(
@@ -446,7 +463,9 @@ fn synth_extent_or_stride_fn(
         },
         m,
     )?;
-    let dim_ty = parts.types.intern(Type::Int(if two_arg { 32 } else { 16 }), m)?;
+    let dim_ty = parts
+        .types
+        .intern(Type::Int(if two_arg { 32 } else { 16 }), m)?;
     let ret_ty = parts
         .types
         .intern(Type::Int(if wide_index { 64 } else { 32 }), m)?;
@@ -477,15 +496,22 @@ fn synth_extent_or_stride_fn(
         let zero32 = out.k32(0, m)?;
         let eb_nz = out.icmp(IntPredicate::Ne, eb, zero32, m)?;
         let eb64 = out.cast(CastOp::ZExt, eb, i64t, m)?;
-        let cond = out.bin(i1t, BinOp::And, ok, eb_nz, m)?;
-        out.cond_value(cond, i64t, zero64, m, &mut |out, m| {
+        out.cond_value(ok, i64t, zero64, m, &mut |out, m| {
             let eight = out.k64(8, m)?;
             let scaled = out.bin(i64t, BinOp::Mul, dim64, eight, m)?;
             let base_off = out.k64(OFF_STRIDES, m)?;
             let off = out.bin(i64t, BinOp::Add, base_off, scaled, m)?;
             let p = out.byte_gep(AddrSpace::Device, desc, off, m)?;
             let byte_stride = out.load(i64t, p, 8, m)?;
-            out.bin(i64t, BinOp::UDiv, byte_stride, eb64, m)
+            // Packed 4-bit nibbles encode element_bytes == 0 (dim 0 stride = 1 element,
+            // dim >= 1 stores byte stride = element_stride / 2 -> element_stride = byte_stride * 2).
+            let one64 = out.k64(1, m)?;
+            let is_dim0 = out.icmp(IntPredicate::Eq, dim64, zero64, m)?;
+            let nib_hi = out.bin(i64t, BinOp::Shl, byte_stride, one64, m)?;
+            let nib_stride = out.select(i64t, is_dim0, one64, nib_hi, m)?;
+            out.cond_value(eb_nz, i64t, nib_stride, m, &mut |out, m| {
+                out.bin(i64t, BinOp::UDiv, byte_stride, eb64, m)
+            })
         })?
     } else {
         out.cond_value(ok, i64t, zero64, m, &mut |out, m| {
@@ -508,13 +534,21 @@ fn synth_extent_or_stride_fn(
     push_helper(parts, tag, ret_ty, &[desc_ty, dim_ty], body, m)
 }
 
-fn tensor_elem_ty(parts: &mut ModuleParts, elem: TensorElem, m: &mut Meter) -> Result<(TypeId, u32, Const), Error> {
+fn tensor_elem_ty(
+    parts: &mut ModuleParts,
+    elem: TensorElem,
+    m: &mut Meter,
+) -> Result<(TypeId, u32, Const), Error> {
     Ok(match elem {
         TensorElem::F32 => (parts.types.intern(Type::Float, m)?, 4, Const::Float(0)),
         TensorElem::F16 => (parts.types.intern(Type::Half, m)?, 2, Const::Float(0)),
         TensorElem::BF16 => (parts.types.intern(Type::BFloat, m)?, 2, Const::Float(0)),
-        TensorElem::I32 | TensorElem::U32 => (parts.types.intern(Type::Int(32), m)?, 4, Const::Int(0)),
-        TensorElem::I16 | TensorElem::U16 => (parts.types.intern(Type::Int(16), m)?, 2, Const::Int(0)),
+        TensorElem::I32 | TensorElem::U32 => {
+            (parts.types.intern(Type::Int(32), m)?, 4, Const::Int(0))
+        }
+        TensorElem::I16 | TensorElem::U16 => {
+            (parts.types.intern(Type::Int(16), m)?, 2, Const::Int(0))
+        }
         TensorElem::I8 | TensorElem::U8 => (parts.types.intern(Type::Int(8), m)?, 1, Const::Int(0)),
         TensorElem::I4 | TensorElem::U4 => (parts.types.intern(Type::Int(8), m)?, 0, Const::Int(0)),
     })
@@ -635,8 +669,16 @@ fn synth_direct_read_fn(
     } else {
         let i1t = out.int_ty(1, m)?;
         let i32t = out.int_ty(32, m)?;
-        let (addr, valid) =
-            emit_strided_addr(&mut out, desc, AddrSpace::Device, coords, rank, true, false, m)?;
+        let (addr, valid) = emit_strided_addr(
+            &mut out,
+            desc,
+            AddrSpace::Device,
+            coords,
+            rank,
+            true,
+            false,
+            m,
+        )?;
         let eb_ptr = out.byte_gep_k(AddrSpace::Device, desc, OFF_ELEM_BYTES, m)?;
         let eb = out.load(i32t, eb_ptr, 4, m)?;
         let want_eb = out.k32(elem_bytes, m)?;
@@ -698,8 +740,16 @@ fn synth_direct_write_fn(
     } else {
         let i1t = out.int_ty(1, m)?;
         let i32t = out.int_ty(32, m)?;
-        let (addr, valid) =
-            emit_strided_addr(&mut out, desc, AddrSpace::Device, coords, rank, true, false, m)?;
+        let (addr, valid) = emit_strided_addr(
+            &mut out,
+            desc,
+            AddrSpace::Device,
+            coords,
+            rank,
+            true,
+            false,
+            m,
+        )?;
         let eb_ptr = out.byte_gep_k(AddrSpace::Device, desc, OFF_ELEM_BYTES, m)?;
         let eb = out.load(i32t, eb_ptr, 4, m)?;
         let want_eb = out.k32(elem_bytes, m)?;
@@ -850,7 +900,10 @@ pub(super) fn expand(
                             ..
                         } if aliases.contains(&p) => {
                             if elem_info(parts, uinst.ty).is_none() {
-                                return Err(refuse(ep, "unsupported global tensor load element type"));
+                                return Err(refuse(
+                                    ep,
+                                    "unsupported global tensor load element type",
+                                ));
                             }
                             uses.push((uid, false, uinst.ty, None));
                         }

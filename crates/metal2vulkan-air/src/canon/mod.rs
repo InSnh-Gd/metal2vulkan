@@ -116,6 +116,7 @@ mod command_writes;
 mod const_hoist;
 mod const_loads;
 mod const_tables;
+mod conv2d;
 mod devirt;
 #[cfg(test)]
 mod devirt_tests;
@@ -622,6 +623,8 @@ pub fn specialize_dynamic(
     // `matmul2d` and tensor objects: each call modeled gets a body of its own, inlined, before SCCP
     // folds the sizes of the storage it allocates.
     let (body, lanes) = matmul2d::expand(body, &mut parts, ep, m)?;
+    // Metal 4 `mpp::tensor_ops::convolution2d` direct & cooperative destination lowering.
+    let (body, conv_tid) = conv2d::expand(body, &mut parts, ep, m)?;
     // A kernel's simdgroup asynchronous copies complete when their calls return, shared by the
     // simdgroup's lanes, and each wait is a simdgroup barrier.
     let body = async_copy::expand(body, &mut parts, ep, m)?;
@@ -777,6 +780,7 @@ pub fn specialize_dynamic(
         body
     };
     matmul2d::refuse_left(&body, &parts, &ep.stage, &name, m)?;
+    conv2d::refuse_left(&body, &parts, &ep.stage, &name, m)?;
     post_check(&body, &parts, &stubs, &name, &control_points(ep), m)?;
     // A branch's short arms that Metal's backend speculates, where a group operation in them
     // answers over the lanes of the branch's block.
@@ -854,6 +858,9 @@ pub fn specialize_dynamic(
     // The lane parameters `matmul2d`'s lowering added.
     if let Some(lanes) = lanes {
         ep.params.extend(lanes.bindings());
+    }
+    if let Some(conv_tid) = conv_tid {
+        ep.params.push(conv_tid.binding());
     }
     // OpenCL mode's indices and hidden buffers.
     if let Some(first) = hidden {
