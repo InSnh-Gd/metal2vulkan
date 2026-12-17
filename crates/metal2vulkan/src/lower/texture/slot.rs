@@ -1430,11 +1430,14 @@ impl SlotPlan {
 pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
     let storage = decl.usage == ImageUsage::Storage;
     let run = storage && decl.level_views.is_some();
+    let srgb = storage
+        && decl.class == StorageImageClass::SrgbEncode
+        && decl.format == crate::spv::ImageFormat::Unknown;
     let plain = !(decl.cube_as_array && !storage)
         && (run
             || (decl.extended.is_none()
                 && !decl.x_channel
-                && decl.class == StorageImageClass::Identity));
+                && (decl.class == StorageImageClass::Identity || srgb)));
     let dim = match decl.dim {
         Dim::D1 => SymDim::D1,
         Dim::D2 => SymDim::D2,

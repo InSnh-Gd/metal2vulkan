@@ -1167,10 +1167,11 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
         // offset to be a multiple of that alignment (`memory::leaf`). A slot a wide pointer may
         // reach, or a typed atomic, which needs a typed pointer, keeps its device address.
         let binds = bound && !shared && !cx.inputs.word_bound_buffers.contains(&plan.slot);
-        let l = if binds
-            && !cx.families.access.dynamic.slots.contains(&i)
-            && !cx.families.access.typed_slots.contains(&i)
-        {
+        let l = if cx.families.access.dynamic.slots.contains(&i) {
+            // Wide (64-bit BDA) slots address arbitrary 64-bit byte offsets past 2 GiB/4 GiB
+            // directly and do not depend on a 32-bit window displacement.
+            SlotLowering::Psb { start: 0 }
+        } else if binds && !cx.families.access.typed_slots.contains(&i) {
             SlotLowering::View
         } else {
             psb_lowering(window)?
