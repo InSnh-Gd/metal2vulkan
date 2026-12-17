@@ -46,7 +46,7 @@
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::graph::{Cfg, LoopForest, LoopId};
-use crate::intrinsics::{AirIntrinsic, Sync, TexRole};
+use crate::intrinsics::{AirIntrinsic, BarrierName, Sync, TexRole};
 use crate::ir::{Arena, Block, BlockId, Body, CastOp, Const, ConstId, Constant, Global};
 use crate::ir::{
     BinOp, Callee, FastMath, GlobalId, Idx, Inst, InstId, InstKind, IntFlags, IntPredicate,
@@ -585,8 +585,13 @@ fn plan(
             return Ok(None);
         }
     }
+    let unroll_full = body.terminator(latch).is_some_and(|term| {
+        term.kind
+            .loop_hints()
+            .is_some_and(|h| h.unroll == Unroll::Full)
+    });
     let profitable = scoped(m, |m, _| {
-        profitable(cx, l, (folder.types, decides), inside, m)
+        profitable(cx, l, (folder.types, decides, unroll_full), inside, m)
     });
     if !profitable? {
         s.release(m);
@@ -677,7 +682,7 @@ fn plan(
 fn profitable(
     cx: &Cx<'_>,
     l: LoopId,
-    (types, decides): (&crate::ir::TypeTable, Decides),
+    (types, decides, unroll_full): (&crate::ir::TypeTable, Decides, bool),
     inside: &mut [bool],
     m: &mut Meter,
 ) -> Result<bool, Error> {
@@ -759,22 +764,31 @@ fn profitable(
             });
         }
         Decides::Alloca if !changed => {
-            let has_barrier = forest
+            // Workgroup barriers stay untouched here; simdgroup barriers (`air.simdgroup.barrier`)
+            // are preserved in exact lockstep order when unrolling a constant-trip loop (e.g.
+            // MLX `BlockMMA::mma` `kk = 0..BK step 8` with `STEEL_PRAGMA_UNROLL`).
+            let has_wg_barrier = forest
                 .blocks(l)
                 .flat_map(|b| body.block_insts(b))
-                .any(|(_, inst)| is_barrier(inst));
-            if !has_barrier {
+                .any(|(_, inst)| is_workgroup_barrier(inst));
+            if !has_wg_barrier {
                 decided = forest
                     .blocks(l)
                     .flat_map(|b| body.block_insts(b))
-                    .any(|(_, inst)| {
-                        let InstKind::Gep { base, indices, .. } = &inst.kind else {
-                            return false;
-                        };
-                        let dyn_known = indices
-                            .iter()
-                            .any(|&idx| matches!(idx, Value::Inst(_)) && known(inside, idx));
-                        dyn_known && gep_targets_byte_or_struct_alloca(body, types, *base)
+                    .any(|(_, inst)| match &inst.kind {
+                        InstKind::Gep { base, indices, .. } => {
+                            let dyn_known = indices
+                                .iter()
+                                .any(|&idx| matches!(idx, Value::Inst(_)) && known(inside, idx));
+                            dyn_known && gep_targets_byte_or_struct_alloca(body, types, *base)
+                        }
+                        InstKind::InsertElement { idx, .. }
+                        | InstKind::ExtractElement { idx, .. }
+                            if unroll_full =>
+                        {
+                            matches!(*idx, Value::Inst(_)) && known(inside, *idx)
+                        }
+                        _ => false,
                     });
             }
         }
@@ -810,8 +824,25 @@ fn profitable(
     Ok(decided)
 }
 
-/// Whether `inst` is a control barrier (which must not be duplicated by alloca-loop unrolling or
-/// forced unroll hinting).
+/// Whether `inst` is a threadgroup-scope control barrier (`air.wg.barrier`).
+fn is_workgroup_barrier(inst: &Inst) -> bool {
+    matches!(
+        &inst.kind,
+        InstKind::Call(c)
+            if matches!(
+                &c.callee,
+                Callee::Air {
+                    op: AirIntrinsic::Sync(Sync::Barrier {
+                        name: BarrierName::Threadgroup,
+                        ..
+                    }),
+                    ..
+                }
+            )
+    )
+}
+
+/// Whether `inst` is a control barrier (which must not be duplicated by forced unroll hinting).
 fn is_barrier(inst: &Inst) -> bool {
     matches!(
         &inst.kind,
@@ -839,9 +870,51 @@ fn is_byte_storage_type(types: &crate::ir::TypeTable, ty: crate::ir::TypeId, dep
     }
 }
 
-/// Whether `ptr` derives through GEPs/bitcasts from an `alloca` of raw-byte storage (an untyped /
-/// byte-punned local object that `reach::narrow` cannot keep typed and that benefits from
-/// constant-offset unrolling and byte-level forwarding).
+/// Whether `ty` is a non-pointer local tile aggregate holding `simdgroup_matrix` 2-element
+/// floating-point fragment vectors (`<2 x float>`, `<2 x half>`, `<2 x bfloat>`), such as MLX's
+/// `struct mlx::steel::BlockMMA` / `MMATile`. Returns `(valid_storage, has_frag_vec)`.
+pub(super) fn is_frag_tile_alloca_type(
+    types: &crate::ir::TypeTable,
+    ty: crate::ir::TypeId,
+    depth: u8,
+) -> (bool, bool) {
+    if depth == 0 {
+        return (false, false);
+    }
+    match types.get(ty) {
+        Some(Type::Vector { elem, len: 2 })
+            if matches!(
+                types.get(*elem),
+                Some(Type::Float | Type::Half | Type::BFloat)
+            ) =>
+        {
+            (true, true)
+        }
+        Some(Type::Int(_) | Type::Half | Type::BFloat | Type::Float | Type::Double) => {
+            (true, false)
+        }
+        Some(Type::Array { elem, .. }) => is_frag_tile_alloca_type(types, *elem, depth - 1),
+        Some(Type::Struct { fields, .. }) => {
+            if fields.is_empty() {
+                return (false, false);
+            }
+            let mut has_frag = false;
+            for &f in fields.iter() {
+                let (ok, f_has) = is_frag_tile_alloca_type(types, f, depth - 1);
+                if !ok {
+                    return (false, false);
+                }
+                has_frag |= f_has;
+            }
+            (true, has_frag)
+        }
+        _ => (false, false),
+    }
+}
+
+/// Whether `ptr` derives through GEPs/bitcasts from an `alloca` of raw-byte storage or a typed
+/// `simdgroup_matrix` fragment-tile struct/array (e.g. `BlockMMA`) that benefits from
+/// constant-offset unrolling and store-to-load forwarding.
 fn gep_targets_byte_or_struct_alloca(
     body: &Body,
     types: &crate::ir::TypeTable,
@@ -855,7 +928,10 @@ fn gep_targets_byte_or_struct_alloca(
             return false;
         };
         match &inst.kind {
-            InstKind::Alloca { ty, .. } => return is_byte_storage_type(types, *ty, 16),
+            InstKind::Alloca { ty, .. } => {
+                return is_byte_storage_type(types, *ty, 16)
+                    || is_frag_tile_alloca_type(types, *ty, 16).1;
+            }
             InstKind::Gep { base, .. } => ptr = *base,
             InstKind::Cast {
                 op: CastOp::Bitcast,
@@ -1935,4 +2011,205 @@ pub(super) fn hint_small_counted_loops(
         }
     }
     Ok(body)
+}
+
+/// Merge linear chains of basic blocks `A -> B` where `A` ends with an unconditional `Br { target: B }`,
+/// `B` is not the entry block (`B != 0`), `B != A`, `A` is `B`'s sole predecessor, and `B` has no
+/// PHIs (single-entry PHIs are folded by SCCP right beforehand). Collapses the chain of trivial
+/// fallthrough blocks left by multi-level loop unrolling into one contiguous basic block so
+/// intra-block forwarding and WMMA quad coalescing see the entire unrolled body together.
+pub(super) fn merge_linear_blocks(body: Body, m: &mut Meter) -> Result<Body, Error> {
+    let nb = body.blocks.len();
+    if nb <= 1 {
+        return Ok(body);
+    }
+    let merged = scoped(m, |m, held| {
+        let mut pred_count = filled(m, held, nb, 0u32)?;
+        let mut sole_pred = filled(m, held, nb, NONE)?;
+        for (b, _) in body.blocks.iter() {
+            m.tick(1)?;
+            for s in body.successors(b) {
+                let idx = s.index();
+                if let Some(c) = pred_count.get_mut(idx) {
+                    *c = c.saturating_add(1);
+                }
+                if let Some(p) = sole_pred.get_mut(idx) {
+                    *p = b.raw();
+                }
+            }
+        }
+        // `next[a] = b` iff `b` is merged directly into the end of `a`.
+        let mut next = filled(m, held, nb, NONE)?;
+        let mut absorbed = filled(m, held, nb, false)?;
+        let mut any = false;
+        for (b, block) in body.blocks.iter() {
+            m.tick(1)?;
+            if b.index() == 0 {
+                continue;
+            }
+            if at(&pred_count, b.index())? != 1 {
+                continue;
+            }
+            let p_raw = at(&sole_pred, b.index())?;
+            if p_raw == NONE || p_raw == b.raw() {
+                continue;
+            }
+            let p = BlockId::new(p_raw);
+            let is_uncond_to_b = matches!(
+                body.terminator(p).map(|t| &t.kind),
+                Some(InstKind::Br { dest, .. }) if *dest == b
+            );
+            if !is_uncond_to_b {
+                continue;
+            }
+            // Only merge when `b` has no surviving PHIs (SCCP folds 1-entry PHIs beforehand).
+            let has_phi = body
+                .block_insts(b)
+                .next()
+                .is_some_and(|(_, inst)| matches!(inst.kind, InstKind::Phi { .. }));
+            if has_phi {
+                continue;
+            }
+            // Guard against cycles (not possible with entry=0 and in-degree=1, but keep defensive).
+            let _ = block;
+            *at_mut(&mut next, p.index())? = b.raw();
+            *at_mut(&mut absorbed, b.index())? = true;
+            any = true;
+        }
+        if !any {
+            return Ok(None);
+        }
+
+        // Map every surviving block head to its new BlockId, and every block (including tails of
+        // merged chains) to the new BlockId of its chain head so successor PHIs remap cleanly.
+        let mut head_new_id = filled(m, held, nb, NONE)?;
+        let mut old_to_new_block = filled(m, held, nb, NONE)?;
+        let mut new_nb = 0u32;
+        for b in body.blocks.ids() {
+            if at(&absorbed, b.index())? {
+                continue;
+            }
+            let nid = new_nb;
+            new_nb += 1;
+            *at_mut(&mut head_new_id, b.index())? = nid;
+            let mut cur = b.raw();
+            let mut steps = 0usize;
+            while cur != NONE {
+                m.tick(1)?;
+                steps += 1;
+                if steps > nb {
+                    return Err(invariant("cycle in linear block merge"));
+                }
+                *at_mut(&mut old_to_new_block, cur as usize)? = nid;
+                cur = at(&next, cur as usize)?;
+            }
+        }
+
+        // Assign new dense InstIds in merged block order, dropping interior `Br` terminators.
+        let mut inst_map = filled(m, held, body.insts.len(), InstId::new(NONE))?;
+        let mut new_ni = 0u32;
+        for b in body.blocks.ids() {
+            if at(&absorbed, b.index())? {
+                continue;
+            }
+            let mut cur = b.raw();
+            while cur != NONE {
+                m.tick(1)?;
+                let cb = BlockId::new(cur);
+                let nx = at(&next, cur as usize)?;
+                let blk = *body
+                    .blocks
+                    .get(cb)
+                    .ok_or_else(|| invariant("block out of range"))?;
+                let term_raw = blk.end.raw().checked_sub(1);
+                for (i, _) in body.block_insts(cb) {
+                    if nx != NONE && Some(i.raw()) == term_raw {
+                        continue;
+                    }
+                    *at_mut(&mut inst_map, i.index())? = InstId::new(new_ni);
+                    new_ni += 1;
+                }
+                cur = nx;
+            }
+        }
+
+        let mut out = Body::with_capacity(new_ni as usize, new_nb as usize, m)?;
+        for b in body.blocks.ids() {
+            if at(&absorbed, b.index())? {
+                continue;
+            }
+            let head_blk = *body
+                .blocks
+                .get(b)
+                .ok_or_else(|| invariant("block out of range"))?;
+            let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
+            let mut cur = b.raw();
+            while cur != NONE {
+                m.tick(1)?;
+                let cb = BlockId::new(cur);
+                let nx = at(&next, cur as usize)?;
+                let blk = *body
+                    .blocks
+                    .get(cb)
+                    .ok_or_else(|| invariant("block out of range"))?;
+                let term_raw = blk.end.raw().checked_sub(1);
+                for (i, inst) in body.block_insts(cb) {
+                    if nx != NONE && Some(i.raw()) == term_raw {
+                        continue;
+                    }
+                    let mut kind = inst.kind.clone();
+                    kind.for_each_value_mut(|v| {
+                        if let Value::Inst(old) = *v {
+                            if let Some(&mapped) = inst_map.get(old.index()) {
+                                *v = Value::Inst(mapped);
+                            }
+                        }
+                    });
+                    let remap_blk = |target: &mut BlockId| {
+                        if let Some(&mapped) = old_to_new_block.get(target.index()) {
+                            *target = BlockId::new(mapped);
+                        }
+                    };
+                    match &mut kind {
+                        InstKind::Br { dest, .. } => remap_blk(dest),
+                        InstKind::CondBr { t, f, .. } => {
+                            remap_blk(t);
+                            remap_blk(f);
+                        }
+                        InstKind::Switch { default, cases, .. } => {
+                            remap_blk(default);
+                            for (_, dst) in cases.iter_mut() {
+                                remap_blk(dst);
+                            }
+                        }
+                        InstKind::Phi { incoming, .. } => {
+                            for (_, pred) in incoming.iter_mut() {
+                                remap_blk(pred);
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.push_inst(Inst { ty: inst.ty, kind }, m)?;
+                }
+                cur = nx;
+            }
+            let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
+            out.blocks.push(
+                Block {
+                    start,
+                    end,
+                    name: head_blk.name,
+                },
+                m,
+            )?;
+        }
+        Ok(Some(out))
+    })?;
+    match merged {
+        Some(rebuilt) => {
+            body.release(m);
+            Ok(rebuilt)
+        }
+        None => Ok(body),
+    }
 }
