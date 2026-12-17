@@ -1647,6 +1647,31 @@ fn finish(
     }
     // A fragment function's group operations run full quads, as Metal runs its helpers.
     simd::full_quads(&mut cx)?;
+    // On tiers that promote `Subgroup`-scope barriers/fences to `Workgroup` scope, upgrade any
+    // promoted `mem_device` or `mem_texture` barrier/fence to the Vulkan memory model as well.
+    if sync::barrier::scope_on(stage, tier, crate::spirv::ir::Scope::Subgroup)
+        == crate::spirv::ir::Scope::Workgroup
+        && sync::memory_model::vulkan_model(cx.profile)
+        && sel.strategy.iter().flatten().any(|s| match s {
+            Strategy::Barrier(sync::barrier::BarrierStrategy::Barrier(b)) => {
+                sync::barrier::requires_vulkan_coherency(
+                    sync::barrier::scope_on(stage, tier, b.memory),
+                    b.flags,
+                    b.order,
+                )
+            }
+            Strategy::Barrier(sync::barrier::BarrierStrategy::Fence(f)) => {
+                sync::barrier::requires_vulkan_coherency(
+                    sync::barrier::scope_on(stage, tier, f.scope),
+                    f.flags,
+                    f.order,
+                )
+            }
+            _ => false,
+        })
+    {
+        sync::memory_model::require_vulkan(&mut cx);
+    }
     // The threadgroup arena's words, now that every access and the tier are known.
     access::local::choose_words(&mut cx, tier);
     // Plan `2×2` `8×8` -> `16×16×16` Wave32 WMMA coalescing when supported by the target profile.

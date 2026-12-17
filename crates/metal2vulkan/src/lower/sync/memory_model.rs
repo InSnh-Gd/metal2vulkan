@@ -1,9 +1,10 @@
 //! `lower::sync::memory_model`: the module's memory-model choice and LLVM `fence` instructions.
 //!
 //! - **The choice.** A profile with `vulkanMemoryModel` and its device scope uses the Vulkan
-//!   model for a decoded `*_coherent` access ([`coherent_access`]) or a kernel, vertex function
-//!   or fragment function outside an interlock with volatile images ([`volatile_images`]). The
-//!   default is `GLSL450`. The family's
+//!   model for a decoded `*_coherent` access ([`coherent_access`]), a `Workgroup`-scope (or wider)
+//!   barrier or fence naming `mem_device` or `mem_texture` (`sync::barrier::requires_vulkan_coherency`),
+//!   or a kernel, vertex function or fragment function outside an interlock with volatile images
+//!   ([`volatile_images`]). The default is `GLSL450`. The family's
 //!   [`MemoryModelPlan::model`] also determines the barrier and fence semantics in
 //!   `sync::barrier::memory_model` (`MakeAvailable` and `MakeVisible` only under `Vulkan`).
 //! - **Coherent accesses without the Vulkan model** ([`coherent_access`]). On a profile without
@@ -190,7 +191,7 @@ pub fn coherent_access(cx: &mut SelectCx<'_>) -> Coherence {
 }
 
 /// Whether `p` enables the Vulkan memory model with its device scope.
-fn vulkan_model(p: &DeviceProfile) -> bool {
+pub(crate) fn vulkan_model(p: &DeviceProfile) -> bool {
     p.fields().vulkan_memory_model
         && p.fields()
             .enabled
@@ -331,6 +332,9 @@ pub fn select(
         SyncScope::SingleThread => Ok(MemoryModelStrategy::NoFence),
         SyncScope::System => {
             note_device_scope(cx);
+            if vulkan_model(cx.profile) {
+                require_vulkan(cx);
+            }
             let total = a.ordering == Ordering::SeqCst;
             if total {
                 barrier::total_order(cx);

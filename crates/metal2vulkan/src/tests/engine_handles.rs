@@ -948,7 +948,15 @@ fn a_volatile_image_kernel_s_barrier_and_shared_accesses_follow_its_memory_model
         return;
     };
     for (stem, p, volatile, model) in volatile_profiles() {
-        let vulkan = model == BarrierModel::Vulkan;
+        // `VOLATILE_ARENA` has a `Workgroup`-scope `mem_device | mem_threadgroup` barrier, which
+        // selects the Vulkan memory model on every profile that supports it, even when the heap
+        // array itself is not volatile (no `robustImageAccess2`).
+        let vulkan = model == BarrierModel::Vulkan
+            || (p.fields().vulkan_memory_model
+                && p.fields()
+                    .enabled
+                    .features
+                    .contains(&VkFeature::VulkanMemoryModelDeviceScope));
         let a = ok(&bc, "volatile_arena", &p);
         let bytes: Vec<u8> = (a.module.words.iter())
             .flat_map(|w| w.to_le_bytes())

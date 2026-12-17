@@ -227,6 +227,7 @@ mod engine_variant_reconvergence;
 mod engine_vertex_fetch;
 mod engine_vertex_variants;
 mod engine_volatile;
+mod engine_wgp_coherency;
 mod engine_widest_pin;
 mod engine_wmma;
 mod engine_word_attachments;

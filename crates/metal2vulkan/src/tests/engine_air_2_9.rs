@@ -457,7 +457,8 @@ fn msl_4_1_orders_reach_spirv() {
         compile(&bc, "a27_memory_order", &p).unwrap_or_else(|e| panic!("a27_memory_order: {e}"));
     let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("a27_memory_order: {e}"));
     let text = spirv_dis(&words);
-    let vulkan = text.contains("OpMemoryModel Logical Vulkan");
+    let vulkan = text.contains("OpMemoryModel Logical Vulkan")
+        || text.contains("OpMemoryModel PhysicalStorageBuffer64 Vulkan");
     let device_barrier = (
         "OpControlBarrier".to_owned(),
         vec![2, 1, under(vulkan, 0x8 | 0x40)],
@@ -499,7 +500,8 @@ fn msl_4_1_orders_reach_spirv() {
         let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry}: {e}"));
         let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{entry}: {e}"));
         let text = spirv_dis(&words);
-        let vulkan = text.contains("OpMemoryModel Logical Vulkan");
+        let vulkan = text.contains("OpMemoryModel Logical Vulkan")
+        || text.contains("OpMemoryModel PhysicalStorageBuffer64 Vulkan");
         let mut want: Vec<(String, Vec<u32>)> = want
             .into_iter()
             .map(|(op, mut v)| {
@@ -550,7 +552,8 @@ fn a_compare_exchange_failing_acquiring_keeps_its_acquire() {
     let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("k: {e}"));
     let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("k: {e}"));
     let text = spirv_dis(&words);
-    let vulkan = text.contains("OpMemoryModel Logical Vulkan");
+    let vulkan = text.contains("OpMemoryModel Logical Vulkan")
+        || text.contains("OpMemoryModel PhysicalStorageBuffer64 Vulkan");
     let cx = |success: u32, failure: u32| {
         (
             "OpAtomicCompareExchange".to_owned(),

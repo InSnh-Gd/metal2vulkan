@@ -1321,8 +1321,14 @@ pub fn select(
         | TexOp::CalculateLod { .. } => {}
         // The null handle (`memory::handles`).
         TexOp::GetNull => return Ok(TextureStrategy::NullHandle),
-        // An image memory barrier: it names no image.
-        TexOp::Fence => return Ok(TextureStrategy::Fence),
+        // An image memory barrier: emits a Device-scope ImageMemory OpMemoryBarrier.
+        TexOp::Fence => {
+            crate::lower::sync::memory_model::note_device_scope(cx);
+            if crate::lower::sync::memory_model::vulkan_model(cx.profile) {
+                crate::lower::sync::memory_model::require_vulkan(cx);
+            }
+            return Ok(TextureStrategy::Fence);
+        }
         // A block read canonicalization did not make reads (`canon::block_read`): its size is
         // not a literal one Metal takes.
         TexOp::BlockRead => return Err(refuse()),

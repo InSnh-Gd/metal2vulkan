@@ -98,6 +98,24 @@ pub fn memory_model(plan: &Plan) -> BarrierModel {
     plan.families.memory_model.model
 }
 
+/// Whether a barrier or fence at memory scope `scope` ordering `flags` with `order` must select
+/// the Vulkan memory model (`MakeAvailable | MakeVisible` + `NonPrivate*`) when the target profile
+/// enables `vulkanMemoryModel` and `vulkanMemoryModelDeviceScope`. On architectures with
+/// sub-workgroup L0 caches (such as RDNA 4 WGP dual-CU L0 vector caches), `GLSL450` workgroup
+/// barriers over device or image memory do not imply cache availability/visibility operations
+/// across CUs inside a WGP; upgrading only shaders with `Workgroup`-or-wider `mem_device` or
+/// `mem_texture` barriers keeps barrier-free and LDS-only kernels on `GLSL450` with zero
+/// per-access coherency overhead.
+pub(crate) fn requires_vulkan_coherency(
+    scope: Scope,
+    flags: MemFlags,
+    order: MemoryOrder,
+) -> bool {
+    order != MemoryOrder::Relaxed
+        && matches!(scope, Scope::Workgroup | Scope::Device)
+        && (flags.device || flags.texture)
+}
+
 /// The semantics of Metal memory flags `flags` at ordering `order` under `model`: `None` (the
 /// relaxed, storage-free operand) when no flag names memory.
 pub fn semantics(flags: MemFlags, order: MemoryOrder, model: BarrierModel) -> Semantics {
@@ -373,6 +391,11 @@ fn select_barrier(
             }
         }
     };
+    if requires_vulkan_coherency(memory, flags, order)
+        && crate::lower::sync::memory_model::vulkan_model(cx.profile)
+    {
+        crate::lower::sync::memory_model::require_vulkan(cx);
+    }
     // A `seq_cst` barrier ordering memory past its threadgroup is also a sequentially consistent
     // fence there, which adds to the device's fence word ([`total_order`]); within its execution
     // scope the barrier itself orders every participant, so one ordering memory no further adds
@@ -419,6 +442,11 @@ fn select_fence(
     if scope == Scope::Device {
         // Under the Vulkan memory model it needs `vulkanMemoryModelDeviceScope`.
         crate::lower::sync::memory_model::note_device_scope(cx);
+    }
+    if requires_vulkan_coherency(scope, flags, order)
+        && crate::lower::sync::memory_model::vulkan_model(cx.profile)
+    {
+        crate::lower::sync::memory_model::require_vulkan(cx);
     }
     if seq_cst {
         total_order(cx);
