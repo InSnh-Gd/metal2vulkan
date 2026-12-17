@@ -257,3 +257,111 @@ fn a_loop_whose_branches_the_run_decides_stays() {
     let text = body_text(&counted(Bound::Trips(3), Ops::Run, None).unwrap());
     assert!(text.contains("switch"), "{text}");
 }
+
+#[test]
+fn normalize_bool_loops_rewrites_two_iteration_bool_phi_exits() {
+    // Build a 2-iteration loop whose latch CondBr tests an alternating constant i1 header PHI:
+    // both `(false -> true, exit_on_true)` with no other uses (dropped) and `(true -> false,
+    // !exit_on_true)` with an extra body `select` use (preserved).
+    for (exit_on_true, extra_use) in [(true, false), (false, true)] {
+        let mut m = ModuleBuilder::new();
+        let void = m.void();
+        let i1 = m.int(1);
+        let i32t = m.int(32);
+        let dev = m.ptr(AddrSpace::Device);
+        let fty = m.fn_ty(void, &[dev, dev]);
+        let c_false = m.const_int(i1, 0);
+        let c_true = m.const_int(i1, 1);
+        let c10 = m.const_int(i32t, 10);
+        let c20 = m.const_int(i32t, 20);
+        let c1 = m.const_int(i32t, 1);
+
+        let mut f = m.define("k", fty);
+        let entry = BlockId::new(0);
+        let header = f.block();
+        let exit = f.block();
+
+        let init = load(&mut f, i32t, arg(1));
+        f.br(header);
+
+        f.switch_to(header);
+        let (init_b, back_b) = if exit_on_true {
+            (c_false, c_true)
+        } else {
+            (c_true, c_false)
+        };
+        let flag = f.push(
+            i1,
+            InstKind::Phi {
+                incoming: Box::new([(init_b, entry)]),
+                fmf: FastMath::NONE,
+            },
+        );
+        let acc = f.push(
+            i32t,
+            InstKind::Phi {
+                incoming: Box::new([(init, entry)]),
+                fmf: FastMath::NONE,
+            },
+        );
+        let delta = if extra_use {
+            f.push(
+                i32t,
+                InstKind::Select {
+                    c: flag,
+                    t: c10,
+                    f: c20,
+                    fmf: FastMath::NONE,
+                },
+            )
+        } else {
+            c1
+        };
+        let next = f.bin(BinOp::Add, acc, delta);
+        if exit_on_true {
+            f.cond_br(flag, exit, header);
+        } else {
+            f.cond_br(flag, header, exit);
+        }
+
+        f.switch_to(exit);
+        store(&mut f, next, arg(0));
+        f.ret(None);
+
+        let k = f.finish();
+        let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
+        for (phi, back) in [(flag, back_b), (acc, next)] {
+            let Value::Inst(phi) = phi else {
+                unreachable!()
+            };
+            let InstKind::Phi { incoming, .. } = &mut body.insts.get_mut(phi).unwrap().kind else {
+                unreachable!()
+            };
+            let mut entries = incoming.to_vec();
+            entries.push((back, header));
+            *incoming = entries.into_boxed_slice();
+        }
+        let module = m.finish().unwrap();
+        let abi = abi(vec![kernel(k, vec![buffer(0, 0), buffer(1, 1)])], vec![]);
+        let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
+        let text = body_text(&e);
+        if exit_on_true {
+            assert!(text.contains("icmp eq"), "expected icmp eq counter:\n{text}");
+        } else {
+            assert!(text.contains("icmp ne"), "expected icmp ne counter:\n{text}");
+        }
+        assert!(text.contains("i32 2"), "expected trip bound 2:\n{text}");
+        if extra_use {
+            assert!(
+                text.contains("phi i1"),
+                "in-body i1 phi must be kept when used by select:\n{text}"
+            );
+            assert!(text.contains("select"), "select preserved:\n{text}");
+        } else {
+            assert!(
+                !text.contains("phi i1"),
+                "unused bool loop-exit phi must be dropped:\n{text}"
+            );
+        }
+    }
+}

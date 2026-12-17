@@ -759,3 +759,111 @@ declare bfloat @air.read_tensor.bf16(ptr addrspace(1), i16, ptr)
     assert_eq!(i32::from_le_bytes(ob2[16..20].try_into().unwrap()), 6);
     assert_eq!(out2.buffers[3][0], 0xBD);
 }
+
+#[test]
+fn identity_multi_tap_runtime_sampler_hoists_pixel_scale_once() {
+    let profiles = identity_profiles();
+    assert!(!profiles.is_empty(), "need at least one identity profile");
+    let (_, p) = &profiles[0];
+
+    let make_ll = |fast_flag: &str| {
+        format!(
+            r#"target triple = "air64_v28-apple-macosx26.7.0"
+
+define void @multi_tap(ptr addrspace(1) %tex, ptr addrspace(2) %smp, ptr addrspace(1) %out, i32 %tid) {{
+entry:
+  %x0 = sitofp i32 %tid to float
+  %x1 = fadd float %x0, 1.0
+  %x2 = fadd float %x0, 2.0
+  %x3 = fadd float %x0, 3.0
+  %u0 = insertelement <2 x float> <float 0.0, float 0.5>, float %x0, i32 0
+  %u1 = insertelement <2 x float> <float 0.0, float 0.5>, float %x1, i32 0
+  %u2 = insertelement <2 x float> <float 0.0, float 0.5>, float %x2, i32 0
+  %u3 = insertelement <2 x float> <float 0.0, float 0.5>, float %x3, i32 0
+  %r0 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> %u0, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %r1 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> %u1, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %r2 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> %u2, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %r3 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> %u3, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %v0 = extractvalue {{ <4 x float>, i8 }} %r0, 0
+  %v1 = extractvalue {{ <4 x float>, i8 }} %r1, 0
+  %v2 = extractvalue {{ <4 x float>, i8 }} %r2, 0
+  %v3 = extractvalue {{ <4 x float>, i8 }} %r3, 0
+  %s01 = fadd <4 x float> %v0, %v1
+  %s23 = fadd <4 x float> %v2, %v3
+  %sum = fadd <4 x float> %s01, %s23
+  %idx = zext i32 %tid to i64
+  %dst = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %idx
+  store <4 x float> %sum, ptr addrspace(1) %dst, align 16
+  ret void
+}}
+
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{{!0}}
+!air.compile_options = !{{!10}}
+!air.version = !{{!90}}
+!air.language_version = !{{!91}}
+!0 = !{{ptr @multi_tap, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5, !6}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, access::sample>"}}
+!4 = !{{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}}
+!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4"}}
+!6 = !{{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}}
+!10 = !{{!"{fast_flag}"}}
+!90 = !{{i32 2, i32 8, i32 0}}
+!91 = !{{!"Metal", i32 4, i32 0, i32 0}}
+"#
+        )
+    };
+
+    for (fast_flag, expect_fdiv, expect_fmul) in [
+        ("air.compile.fast_math_enable", 1usize, 4usize),
+        ("air.compile.fast_math_disable", 4usize, 0usize),
+    ] {
+        let Some(bc) = assemble(&format!("multi_tap_{fast_flag}"), &make_ll(fast_flag)) else {
+            return;
+        };
+        let (art, _plan, module) =
+            compile_kept(&bc, "multi_tap", p).unwrap_or_else(|e| panic!("{fast_flag}: {e}"));
+        link_and_validate(&art, p).unwrap_or_else(|e| panic!("{fast_flag} L3: {e}"));
+
+        let mut size_queries = 0usize;
+        let mut cond_branches = 0usize;
+        let mut fdivs = 0usize;
+        let mut fmuls = 0usize;
+        for b in module.blocks() {
+            for node in &b.insts {
+                match &node.inst {
+                    crate::spirv::ir::Inst::ImageQuery {
+                        query: crate::spirv::ir::ImageQuery::SizeLod(_),
+                        ..
+                    } => size_queries += 1,
+                    crate::spirv::ir::Inst::Binary {
+                        op: crate::spirv::ir::BinOp::FDiv,
+                        ..
+                    } => fdivs += 1,
+                    crate::spirv::ir::Inst::Binary {
+                        op: crate::spirv::ir::BinOp::FMul,
+                        ..
+                    } => fmuls += 1,
+                    _ => {}
+                }
+            }
+            if matches!(b.term, crate::spirv::ir::Terminator::CondBranch { .. }) {
+                cond_branches += 1;
+            }
+        }
+        assert_eq!(
+            size_queries, 1,
+            "{fast_flag}: expected single hoisted OpImageQuerySizeLod"
+        );
+        // 1 dispatch grid-bounds branch + 1 hoisted pixel-coordinate branch (not 1 + 4 per-tap).
+        assert!(
+            cond_branches <= 2,
+            "{fast_flag}: expected at most 2 conditional branches (grid guard + 1 hoisted pixel check), saw {cond_branches}"
+        );
+        assert_eq!(fdivs, expect_fdiv, "{fast_flag}: unexpected OpFDiv count");
+        assert_eq!(fmuls, expect_fmul, "{fast_flag}: unexpected OpFMul count");
+    }
+}

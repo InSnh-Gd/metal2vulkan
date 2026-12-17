@@ -1752,7 +1752,8 @@ enum Indexed {
 }
 
 /// A dynamic term of a GEP offset ([`gep_offset_indexed`]): the GEP's index operand, that index
-/// read through the index-extension rule, its byte stride mod 2^64, and what it steps over.
+/// read through the index-extension rule, its byte stride mod 2^64, what it steps over, and the
+/// constant byte offset accumulated within this GEP since the previous dynamic term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IndexedTerm {
     operand: Value,
@@ -1760,6 +1761,7 @@ struct IndexedTerm {
     form: IndexForm,
     stride: u64,
     over: Indexed,
+    before: u64,
 }
 
 /// [`gep_offset_wide`]'s constant part and dynamic terms, each with what its index steps over, in
@@ -1773,6 +1775,7 @@ fn gep_offset_indexed(
     let types = cx.entry.module.types();
     let mut dynamic = Vec::new();
     let mut konst: u64 = 0;
+    let mut since_last: u64 = 0;
     let mut terms = Vec::new();
     let mut cur = src_ty;
     for (n, &i) in indices.iter().enumerate() {
@@ -1790,6 +1793,7 @@ fn gep_offset_indexed(
                         .and_then(|o| o.get(k).copied())
                         .ok_or_else(|| refuse(AccessCause::AddressComputation))?;
                     konst = konst.wrapping_add(off);
+                    since_last = since_last.wrapping_add(off);
                     cur = *fields
                         .get(k)
                         .ok_or_else(|| refuse(AccessCause::AddressComputation))?;
@@ -1808,12 +1812,19 @@ fn gep_offset_indexed(
         };
         let scale = scale.ok_or_else(|| refuse(AccessCause::AddressComputation))?;
         match const_index(cx, i) {
-            Some(k) => konst = konst.wrapping_add((k as u64).wrapping_mul(scale)),
+            Some(k) => {
+                let d = (k as u64).wrapping_mul(scale);
+                konst = konst.wrapping_add(d);
+                since_last = since_last.wrapping_add(d);
+            }
             None if scale == 0 => {}
-            None => dynamic.push((i, scale, over)),
+            None => {
+                dynamic.push((i, scale, over, since_last));
+                since_last = 0;
+            }
         }
     }
-    for (i, stride, over) in dynamic {
+    for (i, stride, over, before) in dynamic {
         // An index extension is read as its narrow operand; any other index as itself.
         let (v, form) = match index::narrowed(cx, i) {
             Some(n) => n,
@@ -1825,6 +1836,7 @@ fn gep_offset_indexed(
             form,
             stride,
             over,
+            before,
         });
     }
     Ok((konst, terms))

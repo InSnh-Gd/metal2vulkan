@@ -48,7 +48,10 @@ use crate::error::Error;
 use crate::graph::{Cfg, LoopForest, LoopId};
 use crate::intrinsics::{AirIntrinsic, TexRole};
 use crate::ir::{Arena, Block, BlockId, Body, CastOp, Const, ConstId, Constant, Global};
-use crate::ir::{Callee, GlobalId, Idx, Inst, InstId, InstKind, ModuleParts, Unroll, Value};
+use crate::ir::{
+    BinOp, Callee, FastMath, GlobalId, Idx, Inst, InstId, InstKind, IntFlags, IntPredicate,
+    ModuleParts, Type, Unroll, Value,
+};
 
 use super::const_loads;
 use super::fold::Folder;
@@ -1285,4 +1288,397 @@ impl Map<'_> {
         }
         Ok(kind)
     }
+}
+
+/// A 2-iteration loop whose latch exits on an alternating constant `i1` header PHI
+/// (`phi i1 [false, %pre], [true, %latch]` or vice versa): LLVM's canonical form for a 2-trip
+/// loop, which Mesa NIR's `nir_loop_analyze` cannot compute a trip count for because its branch
+/// condition is a `phi` rather than an ALU comparison on an integer induction variable.
+struct BoolLoop {
+    header: BlockId,
+    latch: BlockId,
+    phi: InstId,
+    /// `true` when the loop exits when the PHI is `true` (so `false -> true`, `f == header`);
+    /// `false` when it exits when the PHI is `false` (`true -> false`, `t == header`).
+    exit_on_true: bool,
+    /// Whether the original `i1` PHI is used solely as the latch branch condition and can be
+    /// dropped once replaced.
+    drop_phi: bool,
+}
+
+fn const_i1(parts: &ModuleParts, v: Value) -> Option<bool> {
+    let Value::Const(c) = v else {
+        return None;
+    };
+    let k = parts.consts.get(c)?;
+    if parts.types.get(k.ty) != Some(&Type::Int(1)) {
+        return None;
+    }
+    match k.value {
+        Const::Int(0) | Const::Null => Some(false),
+        Const::Int(1) => Some(true),
+        _ => None,
+    }
+}
+
+/// Rewrite every 2-iteration boolean-PHI latch exit in `body` to an equivalent `i32` counter
+/// (`0 -> +1 -> == 2` / `!= 2`), preserving exact semantics on every path (including early exits)
+/// while letting downstream SPIR-V/NIR backends recognise `trip_count = 2` and unroll `Unroll`
+/// loops cleanly. Runs after the final SCCP pass so SCCP does not fold the induction variable
+/// back into a boolean PHI.
+pub(super) fn normalize_bool_loops(
+    body: Body,
+    parts: &mut ModuleParts,
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    if !has_back_edge(&body) {
+        return Ok(body);
+    }
+    let cfg = Cfg::build(&body, m)?;
+    let r = LoopForest::compute(&cfg, m).and_then(|forest| {
+        let r = scoped(m, |m, held| {
+            normalize_bool_loops_in(&body, parts, (&cfg, &forest), m, held)
+        });
+        m.release(forest.ledger_bytes());
+        r
+    });
+    m.release(cfg.ledger_bytes());
+    match r? {
+        Some(rebuilt) => {
+            body.release(m);
+            Ok(rebuilt)
+        }
+        None => Ok(body),
+    }
+}
+
+fn normalize_bool_loops_in(
+    body: &Body,
+    parts: &mut ModuleParts,
+    (cfg, forest): (&Cfg<BlockId>, &LoopForest<BlockId>),
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<Option<Body>, Error> {
+    let cx = Cx::new(body, (cfg, forest), m, held)?;
+    let mut found: Vec<BoolLoop> = Vec::new();
+    let mut used_latches: Vec<BlockId> = Vec::new();
+    for l in forest.loops() {
+        m.tick(1)?;
+        let header = forest.header(l);
+        if !forest.is_reducible(l) || header.index() == 0 {
+            continue;
+        }
+        let mut latch: Option<BlockId> = None;
+        let mut outside_preds = 0usize;
+        let mut multi_back = false;
+        for p in cfg.predecessors(header) {
+            if forest.contains(l, p) {
+                if latch.replace(p).is_some() {
+                    multi_back = true;
+                    break;
+                }
+            } else {
+                outside_preds += 1;
+            }
+        }
+        let Some(latch) = latch else {
+            continue;
+        };
+        if multi_back || outside_preds == 0 || used_latches.contains(&latch) {
+            continue;
+        }
+        if body.successors(latch).filter(|&s| s == header).count() != 1 {
+            continue;
+        }
+        let Some(term) = body.terminator(latch) else {
+            continue;
+        };
+        let InstKind::CondBr {
+            c: Value::Inst(phi_id),
+            t,
+            f,
+            ..
+        } = term.kind
+        else {
+            continue;
+        };
+        let exit_on_true = if f == header && !forest.contains(l, t) {
+            true
+        } else if t == header && !forest.contains(l, f) {
+            false
+        } else {
+            continue;
+        };
+        if cx.block_of(phi_id)? != header {
+            continue;
+        }
+        let Some(phi_inst) = body.insts.get(phi_id) else {
+            continue;
+        };
+        if parts.types.get(phi_inst.ty) != Some(&Type::Int(1)) {
+            continue;
+        }
+        let InstKind::Phi { incoming, .. } = &phi_inst.kind else {
+            continue;
+        };
+        let mut saw_latch = false;
+        let mut saw_outside = false;
+        let mut ok = true;
+        for &(v, p) in incoming.iter() {
+            let Some(val) = const_i1(parts, v) else {
+                ok = false;
+                break;
+            };
+            if p == latch {
+                if saw_latch || val != exit_on_true {
+                    ok = false;
+                    break;
+                }
+                saw_latch = true;
+            } else {
+                if val != !exit_on_true {
+                    ok = false;
+                    break;
+                }
+                saw_outside = true;
+            }
+        }
+        if !ok || !saw_latch || !saw_outside {
+            continue;
+        }
+        m.grow(&mut found, 1)?;
+        m.grow(&mut used_latches, 1)?;
+        used_latches.push(latch);
+        found.push(BoolLoop {
+            header,
+            latch,
+            phi: phi_id,
+            exit_on_true,
+            drop_phi: true,
+        });
+    }
+    *held = held
+        .saturating_add(found.capacity() * std::mem::size_of::<BoolLoop>())
+        .saturating_add(used_latches.capacity() * std::mem::size_of::<BlockId>());
+    if found.is_empty() {
+        return Ok(None);
+    }
+
+    // Check which replaced boolean PHIs have uses outside their latch's CondBr.
+    let mut phi_uses = filled(m, held, body.insts.len(), 0u32)?;
+    for (_, inst) in body.insts.iter() {
+        m.tick(1)?;
+        inst.kind.for_each_value(|v| {
+            if let Value::Inst(id) = v {
+                if let Some(c) = phi_uses.get_mut(id.index()) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        });
+    }
+    let mut drop_inst = filled(m, held, body.insts.len(), false)?;
+    for bl in &mut found {
+        let uses = phi_uses.get(bl.phi.index()).copied().unwrap_or(2);
+        bl.drop_phi = uses <= 1;
+        if bl.drop_phi {
+            if let Some(slot) = drop_inst.get_mut(bl.phi.index()) {
+                *slot = true;
+            }
+        }
+    }
+
+    let i32_ty = parts.types.intern(Type::Int(32), m)?;
+    let i1_ty = parts.types.intern(Type::Int(1), m)?;
+    let c0 = Value::Const(parts.consts.intern(
+        Constant {
+            ty: i32_ty,
+            value: Const::Int(0),
+        },
+        m,
+    )?);
+    let c1 = Value::Const(parts.consts.intern(
+        Constant {
+            ty: i32_ty,
+            value: Const::Int(1),
+        },
+        m,
+    )?);
+    let c2 = Value::Const(parts.consts.intern(
+        Constant {
+            ty: i32_ty,
+            value: Const::Int(2),
+        },
+        m,
+    )?);
+
+    // Dense maps: per block, optional BoolLoop index where block is header or latch.
+    let mut header_of = filled(m, held, body.blocks.len(), NONE)?;
+    let mut latch_of = filled(m, held, body.blocks.len(), NONE)?;
+    for (idx, bl) in found.iter().enumerate() {
+        let idx = u32::try_from(idx).map_err(|_| invariant("bool loop count"))?;
+        *at_mut(&mut header_of, bl.header.index())? = idx;
+        *at_mut(&mut latch_of, bl.latch.index())? = idx;
+    }
+
+    // First pass: assign new InstIds to every surviving old instruction and every inserted one.
+    let mut inst_map = filled(m, held, body.insts.len(), InstId::new(NONE))?;
+    let mut iv_ids = filled(m, held, found.len(), InstId::new(NONE))?;
+    let mut iv_next_ids = filled(m, held, found.len(), InstId::new(NONE))?;
+    let mut cmp_ids = filled(m, held, found.len(), InstId::new(NONE))?;
+    let mut next_id = 0u32;
+    for b in body.blocks.ids() {
+        m.tick(1)?;
+        let h_idx = at(&header_of, b.index())?;
+        if h_idx != NONE {
+            *at_mut(&mut iv_ids, h_idx as usize)? = InstId::new(next_id);
+            next_id = next_id
+                .checked_add(1)
+                .ok_or_else(|| invariant("instruction id overflow"))?;
+        }
+        let l_idx = at(&latch_of, b.index())?;
+        let block = *body
+            .blocks
+            .get(b)
+            .ok_or_else(|| invariant("block out of range"))?;
+        let term_id = block.end.raw().checked_sub(1);
+        for (i, _) in body.block_insts(b) {
+            if drop_inst[i.index()] {
+                continue;
+            }
+            if l_idx != NONE && Some(i.raw()) == term_id {
+                *at_mut(&mut iv_next_ids, l_idx as usize)? = InstId::new(next_id);
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| invariant("instruction id overflow"))?;
+                *at_mut(&mut cmp_ids, l_idx as usize)? = InstId::new(next_id);
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| invariant("instruction id overflow"))?;
+            }
+            *at_mut(&mut inst_map, i.index())? = InstId::new(next_id);
+            next_id = next_id
+                .checked_add(1)
+                .ok_or_else(|| invariant("instruction id overflow"))?;
+        }
+    }
+
+    // Second pass: rebuild the body with remapped operands.
+    let mut out = Body::with_capacity(next_id as usize, body.blocks.len(), m)?;
+    for b in body.blocks.ids() {
+        m.tick(1)?;
+        let block = *body
+            .blocks
+            .get(b)
+            .ok_or_else(|| invariant("block out of range"))?;
+        let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
+        let h_idx = at(&header_of, b.index())?;
+        if h_idx != NONE {
+            let bl = &found[h_idx as usize];
+            let iv_next = at(&iv_next_ids, h_idx as usize)?;
+            let phi_inst = body
+                .insts
+                .get(bl.phi)
+                .ok_or_else(|| invariant("bool loop phi out of range"))?;
+            let InstKind::Phi { incoming, .. } = &phi_inst.kind else {
+                return Err(invariant("bool loop phi is not a phi"));
+            };
+            let mut iv_in = Vec::with_capacity(incoming.len());
+            for &(_, p) in incoming.iter() {
+                if p == bl.latch {
+                    iv_in.push((Value::Inst(iv_next), p));
+                } else {
+                    iv_in.push((c0, p));
+                }
+            }
+            out.push_inst(
+                Inst {
+                    ty: i32_ty,
+                    kind: InstKind::Phi {
+                        incoming: iv_in.into_boxed_slice(),
+                        fmf: FastMath::NONE,
+                    },
+                },
+                m,
+            )?;
+        }
+        let l_idx = at(&latch_of, b.index())?;
+        let term_id = block.end.raw().checked_sub(1);
+        for (i, inst) in body.block_insts(b) {
+            if drop_inst[i.index()] {
+                continue;
+            }
+            if l_idx != NONE && Some(i.raw()) == term_id {
+                let bl = &found[l_idx as usize];
+                let iv = at(&iv_ids, l_idx as usize)?;
+                let iv_next = at(&iv_next_ids, l_idx as usize)?;
+                let cmp = at(&cmp_ids, l_idx as usize)?;
+                out.push_inst(
+                    Inst {
+                        ty: i32_ty,
+                        kind: InstKind::BinOp {
+                            op: BinOp::Add,
+                            flags: IntFlags::NONE,
+                            fmf: FastMath::NONE,
+                            a: Value::Inst(iv),
+                            b: c1,
+                        },
+                    },
+                    m,
+                )?;
+                out.push_inst(
+                    Inst {
+                        ty: i1_ty,
+                        kind: InstKind::ICmp {
+                            pred: if bl.exit_on_true {
+                                IntPredicate::Eq
+                            } else {
+                                IntPredicate::Ne
+                            },
+                            a: Value::Inst(iv_next),
+                            b: c2,
+                        },
+                    },
+                    m,
+                )?;
+                let InstKind::CondBr { t, f, hints, .. } = inst.kind else {
+                    return Err(invariant("bool loop latch terminator is not CondBr"));
+                };
+                out.push_inst(
+                    Inst {
+                        ty: inst.ty,
+                        kind: InstKind::CondBr {
+                            c: Value::Inst(cmp),
+                            t,
+                            f,
+                            hints,
+                        },
+                    },
+                    m,
+                )?;
+                continue;
+            }
+            let mut kind = inst.kind.clone();
+            kind.for_each_value_mut(|v| {
+                if let Value::Inst(old) = *v {
+                    let mapped = inst_map[old.index()];
+                    debug_assert_ne!(mapped.raw(), NONE);
+                    *v = Value::Inst(mapped);
+                }
+            });
+            out.push_inst(Inst { ty: inst.ty, kind }, m)?;
+        }
+        let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
+        out.blocks.push(
+            Block {
+                start,
+                end,
+                name: block.name,
+            },
+            m,
+        )?;
+    }
+    if out.insts.len() != next_id as usize {
+        return Err(invariant("normalized bool-loop body size mismatch"));
+    }
+    Ok(Some(out))
 }
