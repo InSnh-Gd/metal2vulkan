@@ -2010,8 +2010,11 @@ fn typed_access(
     count: u64,
     shape: Shape,
     a: TypeId,
+    allow_vector_dyn: bool,
 ) -> bool {
-    alloca_shape(shape).is_some_and(|s| alloca::path(e, layouts, obj, count, s, a).is_some())
+    alloca_shape(shape).is_some_and(|s| {
+        alloca::path_leaf_for(e, layouts, obj, count, s, a, allow_vector_dyn).is_some()
+    })
 }
 
 /// A pointer's offset shape as a typed access resolves it, `None` for no single shape.
@@ -3174,7 +3177,7 @@ impl Walk<'_, '_> {
         };
         // An access of a simdgroup matrix's held elements is typed too: the plan holds such an
         // alloca typed only when its matrices hold fragments (`memory::fragment`).
-        typed_access(e, self.cx.layouts, *ty, count, shape, a)
+        typed_access(e, self.cx.layouts, *ty, count, shape, a, true)
             || alloca_shape(shape).is_some_and(|s| {
                 alloca::fragment_path(e, self.cx.layouts, *ty, count, s, a).is_some()
             })
@@ -3185,7 +3188,7 @@ impl Walk<'_, '_> {
         let Some(global) = e.module.global(g) else {
             return false;
         };
-        typed_access(e, self.cx.layouts, global.value_ty, 1, shape, a)
+        typed_access(e, self.cx.layouts, global.value_ty, 1, shape, a, false)
     }
 
     /// Record `v` as the pointer that instruction `id` stores or loads through `ptr` when `ptr`

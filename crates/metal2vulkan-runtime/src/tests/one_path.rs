@@ -189,6 +189,11 @@ const ALLOWED: &[(&str, &str)] = &[
         "std::env::var_os(\"METAL2VULKAN_REPRO_DIR\")",
     ),
     ("metal2vulkan/src/env_vars.rs", "std::env::var_os(format!("),
+    // Explicit Garnet WMMA kill-switch (default-ON; opt-out only for triage).
+    (
+        "metal2vulkan/src/env_vars.rs",
+        "std::env::var_os(\"GARNET_NO_SIMD_WMMA\").is_some_and(|v| v == \"1\")",
+    ),
     // The command line's device file: its name in a repro bundle, not the device's.
     (
         "metal2vulkan/src/main.rs",

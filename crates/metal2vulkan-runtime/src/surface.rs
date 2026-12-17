@@ -2421,11 +2421,13 @@ impl Device {
             .handle_type(spec.handle_type)
             .fd(raw_fd);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut flags = memory::payload_flags();
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(alloc_size)
             .memory_type_index(memory_type_index)
             .push_next(&mut import_fd)
-            .push_next(&mut dedicated);
+            .push_next(&mut dedicated)
+            .push_next(&mut flags);
 
         // SAFETY: valid dedicated fd import for `image`; `raw_fd` ownership moves on success.
         let memory = match unsafe { core.device.allocate_memory(&alloc_info, None) } {

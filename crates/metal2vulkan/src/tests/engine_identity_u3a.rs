@@ -92,6 +92,7 @@ fn dynamic_i64_offsets_past_2_gib_and_4_gib_execute_exact_64bit_bda() {
                     push[o..o + 8].copy_from_slice(&slot_word(addr).to_le_bytes());
                 }
                 PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
+                PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&0xF0_0000_0000u64.to_le_bytes()),
                 _ => panic!("{stem}: unexpected push field {f:?}"),
             }
         }
@@ -160,6 +161,7 @@ fn constant_offsets_past_2_gib_and_4_gib_execute_exact_64bit_bda() {
                 PushField::SlotGuestBase(_) => {
                     push[o..o + 8].copy_from_slice(&slot_word(BIG_BUF).to_le_bytes());
                 }
+                PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&0xF0_0000_0000u64.to_le_bytes()),
                 _ => panic!("{stem}: unexpected push field {f:?}"),
             }
         }
@@ -234,6 +236,7 @@ fn psb_slots_widens_u32_indexed_buffer_past_4_gib() {
                     };
                     push[o..o + 8].copy_from_slice(&slot_word(addr).to_le_bytes());
                 }
+                PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&0xF0_0000_0000u64.to_le_bytes()),
                 _ => panic!("{stem}: unexpected push field {f:?}"),
             }
         }

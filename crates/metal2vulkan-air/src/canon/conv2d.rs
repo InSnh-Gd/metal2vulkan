@@ -2128,16 +2128,34 @@ pub(super) fn refuse_left(
     if !declares_conv2d(parts, m)? {
         return Ok(());
     }
-    for inst in body.insts.values() {
-        m.tick(1)?;
-        if let Some((cf, _)) = site(parts, &inst.kind) {
-            let detail = if !matches!(stage, Stage::Kernel { .. }) {
+    for (b, block) in body.blocks.iter() {
+        for i in block.inst_ids() {
+            m.tick(1)?;
+            let Some((cf, call)) = body.insts.get(i).and_then(|inst| site(parts, &inst.kind)) else {
+                continue;
+            };
+            let sym = match call.callee {
+                Callee::Direct(fid) => parts
+                    .funcs
+                    .get(fid)
+                    .and_then(|f| parts.symbols.get(f.name))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .map(ToOwned::to_owned),
+                _ => None,
+            };
+            let detail = if let Some(s) = sym {
+                s
+            } else if !matches!(stage, Stage::Kernel { .. }) {
                 "convolution2d outside a kernel".to_owned()
             } else {
                 format!("unmodeled convolution2d operation {cf:?}")
             };
             return Err(Unsupported::not_implemented(Feature::Tensors)
-                .at(Location::function(name.clone(), None, None))
+                .at(Location::function(
+                    name.clone(),
+                    Some(b.raw()),
+                    Some(i.raw()),
+                ))
                 .naming(DiagName::new(detail))
                 .into());
         }

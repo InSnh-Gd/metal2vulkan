@@ -264,6 +264,8 @@ pub(super) enum Structure {
     CooperativeMatrix,
     /// `VkPhysicalDeviceShaderBfloat16FeaturesKHR`.
     ShaderBfloat16,
+    /// `VkPhysicalDeviceMultiLevelAccelerationStructureFeaturesAMDX`.
+    MultiLevelAccelerationStructureAmdx,
     FloatControls2,
     Maintenance5,
     BorderColorSwizzle,
@@ -334,6 +336,7 @@ impl Structure {
         Structure::ShaderFloat8,
         Structure::CooperativeMatrix,
         Structure::ShaderBfloat16,
+        Structure::MultiLevelAccelerationStructureAmdx,
         Structure::FloatControls2,
         Structure::Maintenance5,
         Structure::BorderColorSwizzle,
@@ -399,6 +402,9 @@ impl Structure {
             Structure::ShaderFloat8 => &[c"VK_EXT_shader_float8"],
             Structure::CooperativeMatrix => &[c"VK_KHR_cooperative_matrix"],
             Structure::ShaderBfloat16 => &[c"VK_KHR_shader_bfloat16"],
+            Structure::MultiLevelAccelerationStructureAmdx => {
+                &[c"VK_AMDX_multi_level_acceleration_structure"]
+            }
             Structure::FloatControls2 => &[c"VK_KHR_shader_float_controls2"],
             Structure::Maintenance5 => &[c"VK_KHR_maintenance5"],
             Structure::BorderColorSwizzle => &[c"VK_EXT_border_color_swizzle"],
@@ -620,6 +626,7 @@ pub(super) struct FeatureChain {
     pub(super) shader_float8: ShaderFloat8Features,
     pub(super) cooperative_matrix: vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>,
     pub(super) shader_bfloat16: ShaderBfloat16Features,
+    pub(super) multi_level_acceleration_structure_amdx: MultiLevelAccelerationStructureAmdxFeatures,
     pub(super) float_controls2: vk::PhysicalDeviceShaderFloatControls2FeaturesKHR<'static>,
     pub(super) maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
     pub(super) border_color_swizzle: vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
@@ -678,6 +685,7 @@ macro_rules! link_extensions {
             ShaderFloat8 => shader_float8,
             CooperativeMatrix => cooperative_matrix,
             ShaderBfloat16 => shader_bfloat16,
+            MultiLevelAccelerationStructureAmdx => multi_level_acceleration_structure_amdx,
             FloatControls2 => float_controls2,
             Maintenance5 => maintenance5,
             BorderColorSwizzle => border_color_swizzle,
@@ -1163,6 +1171,9 @@ members! {
     ShaderBfloat16.shader_bfloat16.shader_bfloat16_type => Some(F::ShaderBFloat16Type);
     ShaderBfloat16.shader_bfloat16.shader_bfloat16_cooperative_matrix =>
         Some(F::ShaderBFloat16CooperativeMatrix);
+    MultiLevelAccelerationStructureAmdx
+        .multi_level_acceleration_structure_amdx
+        .multi_level_acceleration_structure => Some(F::MultiLevelAccelerationStructureAmdx);
     FloatControls2.float_controls2.shader_float_controls2 => None,
         registry = "shaderFloatControls2";
     Maintenance5.maintenance5.maintenance5 => Some(F::Maintenance5);
@@ -1394,6 +1405,10 @@ const EXTENSIONS: &[ExtensionName] = {
         e(c"VK_EXT_shader_float8", Some(X::ExtShaderFloat8)),
         e(c"VK_KHR_cooperative_matrix", Some(X::KhrCooperativeMatrix)),
         e(c"VK_KHR_shader_bfloat16", Some(X::KhrShaderBfloat16)),
+        e(
+            c"VK_AMDX_multi_level_acceleration_structure",
+            Some(X::AmdxMultiLevelAccelerationStructure),
+        ),
         e(c"VK_EXT_post_depth_coverage", Some(X::ExtPostDepthCoverage)),
         e(c"VK_EXT_mesh_shader", Some(X::ExtMeshShader)),
         e(c"VK_KHR_shader_float_controls2", None),

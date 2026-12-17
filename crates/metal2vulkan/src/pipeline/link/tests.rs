@@ -1387,7 +1387,7 @@ fn opengl_mode_allows_wider_same_class_varying_while_metal_refuses() {
     );
     assert_eq!(
         link(&[&vs, &fs_narrow], &render(), &p).unwrap_err(),
-        Error::Unsupported(Unsupported::not_representable(Feature::UnmatchedVarying))
+        unmatched(Needs::NotRepresentable, VaryingCause::ComponentCount)
     );
     let gl_linked = crate::pipeline::link::link_with_opengl(&[&vs, &fs_narrow], &render(), true, &p)
         .expect("OpenGL mode links float4 -> float2 varying");
@@ -1405,15 +1405,21 @@ fn opengl_mode_allows_wider_same_class_varying_while_metal_refuses() {
     }
 
     // Cross-class (float4 -> uint1) and missing producer remain fail-closed even in OpenGL mode.
-    for bad in [
-        varying("slot8", u1, Some(Interpolation::Flat)),
-        varying("missing", f2, SMOOTH),
+    for (bad, cause) in [
+        (
+            varying("slot8", u1, Some(Interpolation::Flat)),
+            VaryingCause::NumericClass,
+        ),
+        (
+            varying("missing", f2, SMOOTH),
+            VaryingCause::KeyUnwritten,
+        ),
     ] {
         let fs_bad = io_stage(Stage::Fragment, stage_io(vec![bad], vec![color(0, 0, f4)]));
         assert_eq!(
             crate::pipeline::link::link_with_opengl(&[&vs, &fs_bad], &render(), true, &p)
                 .unwrap_err(),
-            Error::Unsupported(Unsupported::not_representable(Feature::UnmatchedVarying))
+            unmatched(Needs::NotRepresentable, cause)
         );
     }
 }

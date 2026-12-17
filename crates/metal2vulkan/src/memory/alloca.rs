@@ -808,7 +808,31 @@ pub fn same_width_bitcast(
 /// The access chain of an access of type `a` at `shape` into an object of `count` elements of
 /// type `obj` (the memory plan's typed-access rule), together with the storage leaf AIR type
 /// reached (either `a` itself or a [`same_width_bitcast`] partner), or `None` when the shape does
-/// not name a compatible subobject.
+/// not name a compatible subobject. `allow_vector_dyn` enables dynamic lane indexing into
+/// `2..=4`-lane vectors (used for `Private` allocas; `Threadgroup` globals keep vector-component
+/// GEPs in the bounded arena).
+pub fn path_leaf_for(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    obj: AirTypeId,
+    count: u64,
+    shape: Shape,
+    a: AirTypeId,
+    allow_vector_dyn: bool,
+) -> Option<(TypedPath, AirTypeId)> {
+    let types = e.module.types();
+    path_to(
+        e,
+        layouts,
+        obj,
+        count,
+        shape,
+        allow_vector_dyn,
+        &|ty, off| (off == 0 && (ty == a || same_width_bitcast(types, ty, a))).then_some(ty),
+    )
+}
+
+/// [`path_leaf_for`] with `allow_vector_dyn = false`.
 pub fn path_leaf(
     e: &Entry,
     layouts: &TypeLayouts,
@@ -817,10 +841,7 @@ pub fn path_leaf(
     shape: Shape,
     a: AirTypeId,
 ) -> Option<(TypedPath, AirTypeId)> {
-    let types = e.module.types();
-    path_to(e, layouts, obj, count, shape, &|ty, off| {
-        (off == 0 && (ty == a || same_width_bitcast(types, ty, a))).then_some(ty)
-    })
+    path_leaf_for(e, layouts, obj, count, shape, a, false)
 }
 
 /// The access chain of an access of type `a` at `shape` into an object of `count` elements of
@@ -876,7 +897,7 @@ pub fn fragment_path(
         _ => (a, false),
     };
     let size = layouts.alloc_size(elem).filter(|&s| s > 0)?;
-    path_to(e, layouts, obj, count, shape, &|ty, off| {
+    path_to(e, layouts, obj, count, shape, false, &|ty, off| {
         match types.get(ty) {
             Some(Type::Vector { elem: m, .. }) if fragment::is_matrix(types, ty) && *m == elem => {}
             _ => return None,
@@ -898,6 +919,7 @@ fn path_to<R>(
     obj: AirTypeId,
     count: u64,
     shape: Shape,
+    allow_vector_dyn: bool,
     stop: &dyn Fn(AirTypeId, u64) -> Option<R>,
 ) -> Option<(TypedPath, R)> {
     let size = layouts.alloc_size(obj).filter(|&s| s > 0)?;
@@ -959,7 +981,9 @@ fn path_to<R>(
                 }
             }
             Some(Type::Vector { elem, len })
-                if (2..=4).contains(len) && !fragment::is_matrix(e.module.types(), ty) =>
+                if allow_vector_dyn
+                    && (2..=4).contains(len)
+                    && !fragment::is_matrix(e.module.types(), ty) =>
             {
                 // A 2..=4-lane vector is a SPIR-V `OpTypeVector` whose lanes are byte-packed at
                 // `es` bytes; `OpAccessChain` indexes its lanes dynamically, bounded by `len`.

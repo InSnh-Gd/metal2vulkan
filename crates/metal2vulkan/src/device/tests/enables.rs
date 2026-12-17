@@ -72,6 +72,7 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
             VkFeature::ShaderFmaFloat16,
             VkFeature::ShaderFmaFloat32,
             VkFeature::ShaderFloat8,
+            VkFeature::ShaderFloat8CooperativeMatrix,
             VkFeature::ShaderImageInt64Atomics,
             VkFeature::RasterizationOrderColorAttachmentAccess,
             VkFeature::RasterizationOrderDepthAttachmentAccess,

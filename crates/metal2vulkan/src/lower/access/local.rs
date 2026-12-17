@@ -699,7 +699,7 @@ fn use_home(cx: &mut SelectCx<'_>, home: Home, m: &mut Meter) -> Result<(), Erro
         return Ok(());
     }
     if let Home::Shared(_) = home {
-        if threadgroup_needs_zero_init(cx, home) {
+        if shared_flat(cx, home).is_some() || threadgroup_needs_zero_init(cx, home) {
             zero_threadgroup(cx)?;
         }
     }
@@ -2129,9 +2129,17 @@ fn typed_access_offset(
             (path, None, Some(part), None)
         }
         None => {
-            let (path, leaf_ty) =
-                alloca::path_leaf(cx.entry, &cx.memory.layouts, obj, count, shape, ty)
-                    .ok_or_else(|| refuse(AccessCause::AccessType))?;
+            let allow_vec = matches!(home, Home::Alloca(_));
+            let (path, leaf_ty) = alloca::path_leaf_for(
+                cx.entry,
+                &cx.memory.layouts,
+                obj,
+                count,
+                shape,
+                ty,
+                allow_vec,
+            )
+            .ok_or_else(|| refuse(AccessCause::AccessType))?;
             // A typed object holds a simdgroup matrix only as its fragment, which is accessed
             // whole or by its held elements: the memory plan typed no object whose matrices
             // hold more (`memory::fragment`).

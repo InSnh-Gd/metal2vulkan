@@ -3263,8 +3263,46 @@ fn opengl_glsl_multi_tu_metadata_and_center_flat_decode() {
     };
     assert_eq!(v.interpolation, Interpolation::Flat);
 
-    // Pure Metal modules still refuse `air.center` + `air.flat` and multi-node version lists.
-    expect_abi(build_frag(false), AbiError::BadValue);
+    // Pure Metal modules accept `air.center` + `air.flat` as `Flat` (upstream center-flat
+    // support), while multi-node `air.version` lists remain OpenGL-only and refuse on pure Metal.
+    let pure_single = build_frag(false).expect("pure Metal accepts air.center + air.flat");
+    let ParamRole::FragmentInput(pv) = &pure_single.entries[0].params[0].role else {
+        panic!("expected FragmentInput");
+    };
+    assert_eq!(pv.interpolation, Interpolation::Flat);
+
+    let mut b_multi = ModuleBuilder::new();
+    let f32t = b_multi.float();
+    let f4 = b_multi.vector(f32t, 4);
+    let rt_ty = b_multi.struct_ty(&[f4]);
+    let fs = entry_fn(&mut b_multi, "__main", rt_ty, &[f4]);
+    let out = node(&mut b_multi, &[S("air.render_target"), I(0), I(0)]);
+    let outs = node(&mut b_multi, &[N(out)]);
+    let inp = node(
+        &mut b_multi,
+        &[
+            I(0),
+            S("air.fragment_input"),
+            S("user(slot8)"),
+            S("air.centroid"),
+            S("air.flat"),
+            S("air.arg_type_name"),
+            S("float4"),
+        ],
+    );
+    let ins = node(&mut b_multi, &[N(inp)]);
+    let e = node(&mut b_multi, &[F(fs), N(outs), N(ins)]);
+    b_multi.named_md("air.fragment", &[e]);
+    let v1 = node(&mut b_multi, &[I(2), I(3), I(0)]);
+    let v2 = node(&mut b_multi, &[I(2), I(8), I(0)]);
+    let l1 = node(&mut b_multi, &[S("Metal"), I(4), I(0), I(0)]);
+    b_multi.named_md("air.version", &[v1, v2]);
+    b_multi.named_md("air.language_version", &[l1]);
+    let m_multi = b_multi.finish().unwrap();
+    expect_abi(
+        decode(&m_multi, &PointeeTable::default(), &mut meter()),
+        AbiError::BadValue,
+    );
 }
 
 /// What `-gline-tables-only` and `-frecord-sources` add to a module (Xcode's

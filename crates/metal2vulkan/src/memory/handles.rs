@@ -556,6 +556,8 @@ enum LoadKey {
 enum MemberHandle {
     Texture(ImageAccess),
     Sampler,
+    AccelerationStructure,
+    IntersectionTable,
 }
 
 /// The heap array access of a texture handle loaded through buffer pointer `ptr` with alignment
@@ -585,7 +587,29 @@ pub fn member_access(
 ) -> Result<(), Error> {
     match loaded_member(e, mp, body, ptr, align, m)?.access {
         Some(MemberHandle::Texture(_)) | None => Ok(()),
-        Some(MemberHandle::Sampler) => Err(refused(Abc::MemberKind)),
+        Some(
+            MemberHandle::Sampler
+            | MemberHandle::AccelerationStructure
+            | MemberHandle::IntersectionTable,
+        ) => Err(refused(Abc::MemberKind)),
+    }
+}
+
+/// Check that the argument-buffer member loaded at `ptr` (alignment `align` bytes) holds an
+/// acceleration-structure or intersection-function-table address (or untyped plain buffer bytes).
+pub fn address_member(
+    e: &Entry,
+    mp: &MemoryPlan,
+    body: &Body,
+    ptr: Value,
+    align: u64,
+    m: &mut Meter,
+) -> Result<(), Error> {
+    match loaded_member(e, mp, body, ptr, align, m)?.access {
+        Some(MemberHandle::AccelerationStructure | MemberHandle::IntersectionTable) | None => {
+            Ok(())
+        }
+        Some(MemberHandle::Texture(_) | MemberHandle::Sampler) => Err(refused(Abc::MemberKind)),
     }
 }
 
@@ -1108,7 +1132,7 @@ fn nested_address(
     None
 }
 
-/// What argument-buffer member `m` holds, if it is a texture or a sampler handle.
+/// What argument-buffer member `m` holds, if it is a texture, sampler, or ray-tracing handle.
 fn handle_of(m: &crate::air::abi::Member) -> Option<MemberHandle> {
     match m.handle()? {
         AbiHandle::Texture(AbiAccess::Sample | AbiAccess::Read) => {
@@ -1118,6 +1142,8 @@ fn handle_of(m: &crate::air::abi::Member) -> Option<MemberHandle> {
             Some(MemberHandle::Texture(ImageAccess::Storage))
         }
         AbiHandle::Sampler => Some(MemberHandle::Sampler),
+        AbiHandle::AccelerationStructure(_) => Some(MemberHandle::AccelerationStructure),
+        AbiHandle::IntersectionTable => Some(MemberHandle::IntersectionTable),
         _ => None,
     }
 }
@@ -1173,7 +1199,11 @@ pub fn sampler_member(
 ) -> Result<(), Error> {
     match loaded_member(e, mp, body, ptr, align, m)?.access {
         Some(MemberHandle::Sampler) | None => Ok(()),
-        Some(MemberHandle::Texture(_)) => Err(refused(Abc::MemberKind)),
+        Some(
+            MemberHandle::Texture(_)
+            | MemberHandle::AccelerationStructure
+            | MemberHandle::IntersectionTable,
+        ) => Err(refused(Abc::MemberKind)),
     }
 }
 
@@ -1407,7 +1437,11 @@ impl Working {
                                 *s = Some(access);
                             }
                         }
-                        Some(MemberHandle::Sampler) => return Err(refused(Abc::MemberKind)),
+                        Some(
+                            MemberHandle::Sampler
+                            | MemberHandle::AccelerationStructure
+                            | MemberHandle::IntersectionTable,
+                        ) => return Err(refused(Abc::MemberKind)),
                         // A plain buffer's bytes: the group's operations state the access.
                         None => {
                             if let Some(p) = self.seed_plain.get_mut(me as usize) {

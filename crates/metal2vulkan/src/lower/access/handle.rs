@@ -1299,7 +1299,7 @@ fn lookup_address(
     m: &mut Meter,
 ) -> Result<IdLoad, Error> {
     let bytes = align.map_or(1, |a| a.bytes());
-    handles::member_access(cx.entry, cx.memory, cx.body, ptr, bytes, m)?;
+    handles::address_member(cx.entry, cx.memory, cx.body, ptr, bytes, m)?;
     let leaf = Leaf {
         form: Form {
             held: Held::Int {

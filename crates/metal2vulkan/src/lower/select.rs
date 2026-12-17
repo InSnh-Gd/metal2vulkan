@@ -1833,7 +1833,13 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
     // A kernel on a device that binds its buffer arguments reaches each storage view at its
     // pushed bind offset (`AccessPlan::robust_views`).
     let views = plan.families.access.robust_views;
-    let field = (plan.push.fields.iter()).find(|f| !identity_pushes(f.field, f.loc, views));
+    let field = (plan.push.fields.iter()).find(|f| {
+        !identity_pushes(f.field, f.loc, views)
+            && !matches!(
+                f.field,
+                PushField::SlotBindOffset(s) if plan.families.raytracing.tables.contains(&s.index)
+            )
+    });
     if let Some(f) = field {
         return Some((
             IdentityCause::EncoderValue,
@@ -1903,11 +1909,15 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
     // A bound kernel's views, ray-query acceleration structures, and tile-function staging
     // attachments/imageblocks are set 0's descriptors.
     let tile_fn = plan.facts.contains(&RuntimeFact::TileFunction);
+    let rt_tables = plan.families.raytracing.tables.len() as u64;
     let bound = match views {
-        true => (plan.slots.iter().flatten())
-            .filter(|c| c.form == BufferForm::Descriptor)
-            .count() as u64,
-        false => 0,
+        true => {
+            (plan.slots.iter().flatten())
+                .filter(|c| c.form == BufferForm::Descriptor)
+                .count() as u64
+                + rt_tables
+        }
+        false => rt_tables,
     };
     let accel = u64::from(plan.descriptors.acceleration_structures);
     let uniform = plan.families.access.uniform.len() as u64;
