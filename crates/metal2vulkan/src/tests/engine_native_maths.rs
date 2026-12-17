@@ -383,3 +383,468 @@ fn dot_mix_and_fast_sqrt_are_the_device_s_on_every_profile() {
     assert_eq!(sqrt(0.0).to_bits(), 0);
     assert_eq!(sqrt(f32::INFINITY), f32::INFINITY);
 }
+
+fn assemble_custom_math_module(body_decls: &str, entries: &[&str]) -> Option<Vec<u8>> {
+    let mut text = String::from(
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
+         target triple = \"air64_v28-apple-macosx26.0.0\"\n\n",
+    );
+    text.push_str(body_decls);
+    let mut klist = Vec::new();
+    let mut md = String::new();
+    for (idx, name) in entries.iter().enumerate() {
+        let kn = 100 + idx;
+        klist.push(format!("!{kn}"));
+        md.push_str(&format!("!{kn} = !{{ptr @{name}, !10, !11}}\n"));
+    }
+    text.push_str(&format!(
+        "\n!air.kernel = !{{{}}}\n\
+         !air.version = !{{!17}}\n\
+         !air.language_version = !{{!18}}\n\
+         !10 = !{{}}\n\
+         !11 = !{{!20}}\n\
+         !20 = !{{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"b\"}}\n\
+         !17 = !{{i32 2, i32 8, i32 0}}\n\
+         !18 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n{md}",
+        klist.join(", ")
+    ));
+    let dir = Scratch::new("arith-opt");
+    let ll = dir.path().join("m.ll");
+    std::fs::write(&ll, &text).expect("write");
+    match llvm_assemble(&ll) {
+        Ok(b) => Some(b),
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            None
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected:\n{why}\n{text}"),
+    }
+}
+
+fn lower_module_for_test(
+    bc: &[u8],
+    entry: &str,
+    p: &DeviceProfile,
+) -> crate::spirv::ir::TypedModule {
+    let mut m = meter();
+    let decoded = air::decode(bc, &mut m).expect("decode");
+    let req = SpecRequest {
+        call_stack_depth: 1,
+        entry: entry.to_owned(),
+        ..SpecRequest::default()
+    };
+    let spec = air::specialize(decoded, &req, &mut m).expect("specialize");
+    let mem = analyze_memory(&spec, p, &mut m).expect("memory");
+    let plan = select(
+        &spec,
+        &mem,
+        p,
+        (&LowerInputs::new(), WidestPin::Weighed),
+        &mut m,
+    )
+    .expect("select");
+    let mut spv = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    crate::spirv::dead::remove_dead(&mut spv, &mut m).expect("dce");
+    spv
+}
+
+#[test]
+fn fast_fdiv_sqrt_folds_to_mul_inverse_sqrt_while_ieee_strict_stays_fdiv() {
+    use crate::spirv::ir::{BinOp, GlslOp, Inst};
+
+    let ir = r#"
+declare float @air.sqrt.f32(float)
+declare float @air.fast_sqrt.f32(float)
+declare float @llvm.sqrt.f32(float)
+
+define void @fdiv_sqrt_fast(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 1
+  %pr = getelementptr inbounds float, ptr addrspace(1) %b, i64 3
+  %k = load float, ptr addrspace(1) %pa, align 4
+  %x = load float, ptr addrspace(1) %pb, align 4
+  %s = tail call float @air.sqrt.f32(float %x)
+  %r = fdiv fast float %k, %s
+  store float %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @fdiv_fast_sqrt_arcp(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 1
+  %pr = getelementptr inbounds float, ptr addrspace(1) %b, i64 3
+  %k = load float, ptr addrspace(1) %pa, align 4
+  %x = load float, ptr addrspace(1) %pb, align 4
+  %s = tail call float @air.fast_sqrt.f32(float %x)
+  %r = fdiv arcp float %k, %s
+  store float %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @fdiv_llvm_sqrt_afn(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 1
+  %pr = getelementptr inbounds float, ptr addrspace(1) %b, i64 3
+  %k = load float, ptr addrspace(1) %pa, align 4
+  %x = load float, ptr addrspace(1) %pb, align 4
+  %s = tail call float @llvm.sqrt.f32(float %x)
+  %r = fdiv afn float %k, %s
+  store float %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @fdiv_sqrt_strict(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 1
+  %pr = getelementptr inbounds float, ptr addrspace(1) %b, i64 3
+  %k = load float, ptr addrspace(1) %pa, align 4
+  %x = load float, ptr addrspace(1) %pb, align 4
+  %s = tail call float @air.sqrt.f32(float %x)
+  %r = fdiv float %k, %s
+  store float %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @fdiv_strict_fast_sqrt(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 1
+  %pr = getelementptr inbounds float, ptr addrspace(1) %b, i64 3
+  %k = load float, ptr addrspace(1) %pa, align 4
+  %x = load float, ptr addrspace(1) %pb, align 4
+  %s = tail call float @air.fast_sqrt.f32(float %x)
+  %r = fdiv float %k, %s
+  store float %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+"#;
+    let Some(bc) = assemble_custom_math_module(
+        ir,
+        &[
+            "fdiv_sqrt_fast",
+            "fdiv_fast_sqrt_arcp",
+            "fdiv_llvm_sqrt_afn",
+            "fdiv_sqrt_strict",
+            "fdiv_strict_fast_sqrt",
+        ],
+    ) else {
+        return;
+    };
+    let p = profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let count_ops = |m: &crate::spirv::ir::TypedModule| -> (usize, usize, usize, usize) {
+        let mut rsqrt = 0;
+        let mut sqrt = 0;
+        let mut fmul = 0;
+        let mut fdiv = 0;
+        for b in m.blocks() {
+            for ins in &b.insts {
+                match ins.inst {
+                    Inst::Glsl {
+                        op: GlslOp::InverseSqrt,
+                        ..
+                    } => rsqrt += 1,
+                    Inst::Glsl {
+                        op: GlslOp::Sqrt, ..
+                    } => sqrt += 1,
+                    Inst::Binary {
+                        op: BinOp::FMul, ..
+                    } => fmul += 1,
+                    Inst::Binary {
+                        op: BinOp::FDiv, ..
+                    } => fdiv += 1,
+                    _ => {}
+                }
+            }
+        }
+        (rsqrt, sqrt, fmul, fdiv)
+    };
+
+    for name in [
+        "fdiv_sqrt_fast",
+        "fdiv_fast_sqrt_arcp",
+        "fdiv_llvm_sqrt_afn",
+    ] {
+        let art = compile(&bc, name, &p).expect("compile");
+        link_and_validate(&art, &p).expect("spirv-val");
+        let m = lower_module_for_test(&bc, name, &p);
+        let (rsqrt, sqrt, fmul, fdiv) = count_ops(&m);
+        assert_eq!(rsqrt, 1, "{name}: expected 1 InverseSqrt");
+        assert_eq!(fmul, 1, "{name}: expected 1 FMul");
+        assert_eq!(sqrt, 0, "{name}: dead Sqrt should be eliminated");
+        assert_eq!(fdiv, 0, "{name}: FDiv should be folded");
+        for (k, x) in [(1.0f32, 4.0f32), (-3.5, 9.0), (2.25, 0.25)] {
+            let got = interpret(&bc, name, &p, [k, x, 0.0]);
+            let want = f64::from(k) / f64::from(x).sqrt();
+            assert!(ulps(got, want) <= 3.0, "{name}({k}, {x}) = {got} vs {want}");
+        }
+    }
+
+    for name in ["fdiv_sqrt_strict", "fdiv_strict_fast_sqrt"] {
+        let art_s = compile(&bc, name, &p).expect("compile strict");
+        link_and_validate(&art_s, &p).expect("spirv-val strict");
+        let m_s = lower_module_for_test(&bc, name, &p);
+        let (rsqrt_s, sqrt_s, _, fdiv_s) = count_ops(&m_s);
+        assert_eq!(
+            rsqrt_s, 0,
+            "{name}: IEEE-strict fdiv must not emit InverseSqrt"
+        );
+        assert_eq!(sqrt_s, 1, "{name}: IEEE-strict fdiv must keep Sqrt");
+        assert_eq!(fdiv_s, 1, "{name}: IEEE-strict fdiv must keep FDiv");
+    }
+}
+
+#[test]
+fn to_int_guard_elision_is_sound_for_bounded_and_preserves_unbounded_nan_saturation() {
+    use crate::spirv::ir::{BinOp, ConvOp, GlslOp, Inst};
+
+    let ir = r#"
+declare float @air.clamp.f32(float, float, float)
+declare float @air.saturate.f32(float)
+declare float @air.floor.f32(float)
+declare float @air.ceil.f32(float)
+declare float @air.fmin.f32(float, float)
+declare float @air.fmax.f32(float, float)
+declare i32 @air.convert.s.i32.f.f32(float)
+declare i32 @air.convert.u.i32.f.f32(float)
+declare i8 @air.convert.u.i8.f.f32(float)
+declare i8 @air.convert.s.i8.f.f32(float)
+
+define void @conv_bounded_floor_clamp_s32(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %cl = tail call float @air.clamp.f32(float %x, float -100.0, float 100.0)
+  %fl = tail call float @air.floor.f32(float %cl)
+  %r = tail call i32 @air.convert.s.i32.f.f32(float %fl)
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @conv_bounded_saturate_mul_u32(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %s = tail call float @air.saturate.f32(float %x)
+  %m = fmul float %s, 255.0
+  %r = tail call i32 @air.convert.u.i32.f.f32(float %m)
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @conv_bounded_minmax_ceil_s32(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %lo = tail call float @air.fmax.f32(float %x, float -50.0)
+  %hi = tail call float @air.fmin.f32(float %lo, float 50.0)
+  %ce = tail call float @air.ceil.f32(float %hi)
+  %r = tail call i32 @air.convert.s.i32.f.f32(float %ce)
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @conv_unbounded_s32(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %r = tail call i32 @air.convert.s.i32.f.f32(float %x)
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @conv_out_of_2p24_s32(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %cl = tail call float @air.clamp.f32(float %x, float -1.0e9, float 1.0e9)
+  %r = tail call i32 @air.convert.s.i32.f.f32(float %cl)
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @conv_neg_lo_u32(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %cl = tail call float @air.clamp.f32(float %x, float -1.0, float 255.0)
+  %r = tail call i32 @air.convert.u.i32.f.f32(float %cl)
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @conv_f32_rounding_u8_boundary(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %cl = tail call float @air.clamp.f32(float %x, float 0.0, float 255.0)
+  %sum = fadd float %cl, 0x3FEFFFFFE0000000
+  %r8 = tail call i8 @air.convert.u.i8.f.f32(float %sum)
+  %r = zext i8 %r8 to i32
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+
+define void @conv_f32_rounding_i8_boundary(ptr addrspace(1) %b) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %b, i64 0
+  %pr = getelementptr inbounds i32, ptr addrspace(1) %b, i64 3
+  %x = load float, ptr addrspace(1) %pa, align 4
+  %cl = tail call float @air.clamp.f32(float %x, float 0.0, float 127.0)
+  %sum = fadd float %cl, 0x3FEFFFFFE0000000
+  %r8 = tail call i8 @air.convert.s.i8.f.f32(float %sum)
+  %r = sext i8 %r8 to i32
+  store i32 %r, ptr addrspace(1) %pr, align 4
+  ret void
+}
+"#;
+    let Some(bc) = assemble_custom_math_module(
+        ir,
+        &[
+            "conv_bounded_floor_clamp_s32",
+            "conv_bounded_saturate_mul_u32",
+            "conv_bounded_minmax_ceil_s32",
+            "conv_unbounded_s32",
+            "conv_out_of_2p24_s32",
+            "conv_neg_lo_u32",
+            "conv_f32_rounding_u8_boundary",
+            "conv_f32_rounding_i8_boundary",
+        ],
+    ) else {
+        return;
+    };
+    let p = profile("lavapipe", DevicePolicy::RESIDENT_TABLES).expect("profile");
+    let count_guard = |m: &crate::spirv::ir::TypedModule| -> (usize, usize, usize) {
+        let mut nclamp = 0;
+        let mut fge = 0;
+        let mut bitcast = 0;
+        for b in m.blocks() {
+            for ins in &b.insts {
+                match ins.inst {
+                    Inst::Glsl {
+                        op: GlslOp::NClamp, ..
+                    } => nclamp += 1,
+                    Inst::Binary {
+                        op: BinOp::FOrdGreaterThanEqual,
+                        ..
+                    } => fge += 1,
+                    Inst::Convert {
+                        op: ConvOp::Bitcast,
+                        ..
+                    } => bitcast += 1,
+                    _ => {}
+                }
+            }
+        }
+        (nclamp, fge, bitcast)
+    };
+    let run_i32 = |name: &str, x: f32| -> u32 { interpret(&bc, name, &p, [x, 0.0, 0.0]).to_bits() };
+
+    // Bounded kernels: guard must be elided (0 FOrdGreaterThanEqual, only the 1 buffer-load Bitcast,
+    // and only the user's NClamp).
+    for (name, user_nclamps) in [
+        ("conv_bounded_floor_clamp_s32", 1usize),
+        ("conv_bounded_saturate_mul_u32", 1usize),
+        ("conv_bounded_minmax_ceil_s32", 0usize),
+    ] {
+        let art = compile(&bc, name, &p).expect("compile");
+        link_and_validate(&art, &p).expect("spirv-val");
+        let m = lower_module_for_test(&bc, name, &p);
+        let (nclamp, fge, bitcast) = count_guard(&m);
+        assert_eq!(
+            nclamp, user_nclamps,
+            "{name}: extra NClamp guard should be elided"
+        );
+        assert_eq!(
+            fge, 0,
+            "{name}: FOrdGreaterThanEqual guard should be elided"
+        );
+        assert_eq!(
+            bitcast, 1,
+            "{name}: NaN Bitcast guard should be elided (only load bitcast)"
+        );
+    }
+
+    // Exact numeric parity on normal, boundary, Inf, and NaN inputs!
+    assert_eq!(run_i32("conv_bounded_floor_clamp_s32", -3.2) as i32, -4);
+    assert_eq!(run_i32("conv_bounded_floor_clamp_s32", -500.0) as i32, -100);
+    assert_eq!(
+        run_i32("conv_bounded_floor_clamp_s32", f32::INFINITY) as i32,
+        100
+    );
+    assert_eq!(
+        run_i32("conv_bounded_floor_clamp_s32", f32::NEG_INFINITY) as i32,
+        -100
+    );
+    assert_eq!(
+        run_i32("conv_bounded_floor_clamp_s32", f32::NAN) as i32,
+        -100
+    );
+
+    assert_eq!(run_i32("conv_bounded_saturate_mul_u32", 0.5), 127);
+    assert_eq!(run_i32("conv_bounded_saturate_mul_u32", -2.0), 0);
+    assert_eq!(run_i32("conv_bounded_saturate_mul_u32", 5.0), 255);
+    assert_eq!(run_i32("conv_bounded_saturate_mul_u32", f32::NAN), 0);
+
+    assert_eq!(run_i32("conv_bounded_minmax_ceil_s32", 1.2) as i32, 2);
+    assert_eq!(
+        run_i32("conv_bounded_minmax_ceil_s32", f32::NAN) as i32,
+        -50
+    );
+
+    // Unbounded / out-of-range / negative-for-u32 kernels MUST keep the full guard!
+    for (name, min_nclamps) in [
+        ("conv_unbounded_s32", 1usize),
+        ("conv_out_of_2p24_s32", 2usize),
+        ("conv_neg_lo_u32", 2usize),
+    ] {
+        let art = compile(&bc, name, &p).expect("compile");
+        link_and_validate(&art, &p).expect("spirv-val");
+        let m = lower_module_for_test(&bc, name, &p);
+        let (nclamp, fge, _) = count_guard(&m);
+        assert!(nclamp >= min_nclamps, "{name}: must keep NClamp guard");
+        assert!(
+            fge >= 1,
+            "{name}: must keep FOrdGreaterThanEqual saturation guard"
+        );
+    }
+    assert_eq!(run_i32("conv_unbounded_s32", f32::NAN) as i32, 0);
+    assert_eq!(
+        run_i32("conv_unbounded_s32", f32::INFINITY) as i32,
+        i32::MAX
+    );
+    assert_eq!(
+        run_i32("conv_unbounded_s32", f32::NEG_INFINITY) as i32,
+        i32::MIN
+    );
+    assert_eq!(run_i32("conv_neg_lo_u32", -5.0), 0);
+
+    // Sound f32 outward rounding boundary regressions: `255.0f32 + 0.99999994f32 == 256.0f32`
+    // (u8) and `127.0f32 + 0.99999994f32 == 128.0f32` (i8) MUST keep the saturation guard and
+    // saturate instead of wrapping to 0 / -128.
+    for name in [
+        "conv_f32_rounding_u8_boundary",
+        "conv_f32_rounding_i8_boundary",
+    ] {
+        let art = compile(&bc, name, &p).expect("compile rounding boundary");
+        link_and_validate(&art, &p).expect("spirv-val rounding boundary");
+        let m = lower_module_for_test(&bc, name, &p);
+        let (nclamp, _, _) = count_guard(&m);
+        assert!(
+            nclamp >= 2,
+            "{name}: must keep NClamp guard when f32 rounding crosses bound"
+        );
+    }
+    assert_eq!(run_i32("conv_f32_rounding_u8_boundary", 255.0), 255);
+    assert_eq!(run_i32("conv_f32_rounding_i8_boundary", 127.0) as i32, 127);
+}
