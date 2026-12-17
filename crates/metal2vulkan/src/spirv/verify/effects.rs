@@ -67,6 +67,7 @@ fn ends_inert(term: &Terminator) -> bool {
 fn leaves_nothing(m: &TypedModule, inst: &Inst) -> bool {
     match inst {
         Inst::Store { ptr, .. }
+        | Inst::CoopMatrix(crate::spirv::ir::CoopMatrixInst::Store { ptr, .. })
         | Inst::AtomicStore { ptr, .. }
         | Inst::Atomic { ptr, .. }
         | Inst::AtomicCompareExchange { ptr, .. } => local(m, *ptr),
@@ -110,7 +111,11 @@ fn leaves_nothing(m: &TypedModule, inst: &Inst) -> bool {
         | Inst::Derivative { .. }
         | Inst::Group { .. }
         | Inst::Glsl { .. }
-        | Inst::IsHelperInvocation => true,
+        | Inst::IsHelperInvocation
+        | Inst::CoopMatrix(
+            crate::spirv::ir::CoopMatrixInst::Load { .. }
+            | crate::spirv::ir::CoopMatrixInst::MulAdd { .. },
+        ) => true,
     }
 }
 

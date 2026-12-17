@@ -55,6 +55,7 @@ impl FunctionBuilder<'_> {
                 }
             }
             Type::Struct { members, .. } => members.to_vec(),
+            Type::CoopMatrix(cm) => vec![cm.elem],
             _ => return Err(err(OP, OperandRule::ResultType)),
         };
         if expected.len() != parts.len() {

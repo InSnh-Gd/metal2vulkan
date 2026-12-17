@@ -358,7 +358,8 @@ impl Analysis<'_> {
             | Inst::Derivative { .. }
             | Inst::Group { .. }
             | Inst::ImageQueryLod { .. }
-            | Inst::RayQuery(_) => true,
+            | Inst::RayQuery(_)
+            | Inst::CoopMatrix(_) => true,
             Inst::Call { func, args } => {
                 self.impure.get(func.index()).copied().unwrap_or(true)
                     || args.iter().any(|a| self.val(*a))
@@ -486,7 +487,8 @@ fn impure_functions(m: &TypedModule, entry: FuncId) -> (Vec<bool>, u32) {
                         | Inst::Group { .. }
                         | Inst::Derivative { .. }
                         | Inst::ImageQueryLod { .. }
-                        | Inst::RayQuery(_) => true,
+                        | Inst::RayQuery(_)
+                        | Inst::CoopMatrix(_) => true,
                         Inst::Call { func, .. } => {
                             impure.get(func.index()).copied().unwrap_or(true)
                         }

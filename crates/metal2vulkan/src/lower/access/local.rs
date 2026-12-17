@@ -772,9 +772,7 @@ fn callee_tg_effect(
         } => (false, false),
         Callee::Air {
             op:
-                AirIntrinsic::SimdMatrix(
-                    SimdMatrix::Load8x8 { .. } | SimdMatrix::Load8x8Legacy { .. },
-                ),
+                AirIntrinsic::SimdMatrix(SimdMatrix::Load8x8 { .. } | SimdMatrix::Load8x8Legacy { .. }),
             ..
         } => (args.iter().any(|&v| targets(v)), false),
         Callee::Air {
@@ -2149,8 +2147,14 @@ fn typed_access_offset(
 /// ([`emit_intrinsic_store`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IntrinsicStore {
-    Arena { access: LocalAccess, byte_offset: u32 },
-    Typed { access: TypedAccess, byte_offset: u32 },
+    Arena {
+        access: LocalAccess,
+        byte_offset: u32,
+    },
+    Typed {
+        access: TypedAccess,
+        byte_offset: u32,
+    },
 }
 
 impl IntrinsicStore {
@@ -2553,7 +2557,11 @@ pub(super) fn words_decl(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> B
     Ok(decl)
 }
 
-fn ptr_value(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, p: LocalPtr) -> BResult<SValue> {
+pub(crate) fn ptr_value(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    p: LocalPtr,
+) -> BResult<SValue> {
     match p {
         LocalPtr::Value(v) => cx.operand(fb, v),
         LocalPtr::Offset(o) => k32(fb, o),

@@ -30,6 +30,7 @@ pub fn writes_memory(m: &TypedModule) -> BResult<bool> {
                 Inst::ImageWrite { image, .. } if shadows.contains(image) => continue,
                 Inst::ImageWrite { .. } => return Ok(true),
                 Inst::Store { ptr, .. }
+                | Inst::CoopMatrix(crate::spirv::ir::CoopMatrixInst::Store { ptr, .. })
                 | Inst::AtomicStore { ptr, .. }
                 | Inst::Atomic { ptr, .. }
                 | Inst::AtomicCompareExchange { ptr, .. } => *ptr,

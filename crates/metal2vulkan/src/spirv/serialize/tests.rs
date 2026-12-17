@@ -4,6 +4,7 @@
 mod builder_properties;
 mod derivation;
 mod families;
+mod families_coop_matrix;
 mod families_image;
 mod families_memory;
 mod families_mesh;

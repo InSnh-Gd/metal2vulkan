@@ -532,6 +532,8 @@ impl Consts {
                     Type::Bool
                     | Type::Int { .. }
                     | Type::Float { .. }
+                    | Type::BFloat16
+                    | Type::CoopMatrix(_)
                     | Type::Vector { .. }
                     | Type::Matrix { .. }
                     | Type::Struct { .. } => true,
@@ -559,6 +561,7 @@ fn scalar_width(t: &Type) -> Option<u8> {
     match t {
         Type::Bool => Some(1),
         Type::Int { width, .. } | Type::Float { width } => Some(*width),
+        Type::BFloat16 => Some(16),
         _ => None,
     }
 }

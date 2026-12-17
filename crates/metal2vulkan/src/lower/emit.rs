@@ -155,7 +155,7 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
     f.sampler = sampler::declare(mb, plan, modes)?;
     f.raytracing = raytracing::declare(mb, plan, modes)?;
     f.mesh = mesh::declare(mb, plan, modes)?;
-    f.simd = simd::declare(mb, plan, modes)?;
+    f.simd = simd::declare(mb, plan, &f.dispatch, modes)?;
     f.barrier = sync::barrier::declare(mb, plan, modes)?;
     f.memory_model = sync::memory_model::declare(mb, plan, modes)?;
     f.arith = arith::declare(mb, plan, modes)?;
@@ -218,6 +218,8 @@ pub struct EmitCx<'a> {
     /// The quad votes and lanes the open SPIR-V block's fragment quad operations made, which its
     /// later ones share (`simd::QuadSeen`).
     pub(crate) quad: Rc<RefCell<crate::lower::simd::QuadSeen>>,
+    /// Per-function / per-block state for coalesced `16×16×16` WMMA (`simd::wmma_coalesce`).
+    pub(crate) wmma: crate::lower::simd::wmma_coalesce::WmmaEmitState,
 }
 
 /// A value that is the same wherever an invocation computes it, so a block computes it once, and
@@ -308,6 +310,7 @@ impl<'a> EmitCx<'a> {
             fault: None,
             sampling: Default::default(),
             quad: Default::default(),
+            wmma: Default::default(),
         }
     }
 
@@ -867,6 +870,7 @@ impl<'a> EmitCx<'a> {
     /// through its demotion variable, so a missed load is an invariant error, never a stale id.
     fn open_block(&mut self) {
         self.unwind((0, 0));
+        self.wmma.open_block();
     }
 
     /// The bound values and spine blocks so far, for [`EmitCx::unwind`].
@@ -1017,6 +1021,7 @@ impl<'a> Emitter<'a> {
                 fault: None,
                 sampling: Default::default(),
                 quad: Default::default(),
+                wmma: Default::default(),
             },
             vars: None,
             phis,
@@ -1091,6 +1096,9 @@ impl<'a> Emitter<'a> {
         copies_only: bool,
     ) -> BResult<()> {
         for v in self.phis.get(&b.raw()).cloned().unwrap_or_default() {
+            if self.cx.plan.families.simd.wmma.is_suppressed_phi(v) {
+                continue;
+            }
             let Some(var) = vars.phi_var(v) else {
                 return Err(self.cx.fail(format!("phi {v:?} has no variable")));
             };
@@ -1133,6 +1141,9 @@ impl<'a> Emitter<'a> {
                 let Some(phi) = values.inst(sid) else {
                     return Err(self.cx.fail(format!("{sid:?} is out of range")));
                 };
+                if self.cx.plan.families.simd.wmma.is_suppressed_phi(phi) {
+                    continue;
+                }
                 let Some(var) = vars.phi_var(phi) else {
                     return Err(self.cx.fail(format!("phi {phi:?} has no variable")));
                 };
@@ -1172,6 +1183,7 @@ impl<'a> Emitter<'a> {
         for (var, x) in copies {
             Self::store_var(fb, var, x)?;
         }
+        simd::wmma_coalesce::on_block_end(&mut self.cx, fb, b)?;
         Ok(())
     }
 
@@ -1252,6 +1264,16 @@ impl<'a> Emitter<'a> {
         for (idx, &(id, v)) in seq.iter().enumerate() {
             if reload {
                 self.ensure_operands(fb, id)?;
+            }
+            if let simd::wmma_coalesce::WmmaEmitResult::Handled(defined) =
+                simd::wmma_coalesce::try_emit_inst(&mut self.cx, fb, id)?
+            {
+                self.cx.on_spine(fb);
+                for (dv, sv) in defined {
+                    self.finish_value(fb, dv, sv, vars)?;
+                }
+                poll.count(fb)?;
+                continue;
             }
             match coalesced.action(idx) {
                 None => self.inst(fb, id, v, vars)?,
@@ -1528,10 +1550,16 @@ impl CodeEmitter for Emitter<'_> {
         }
         self.cx.open_block();
         self.cx.on_spine(fb);
+        for (dv, sv) in simd::wmma_coalesce::on_block_entry(&mut self.cx, fb, b)? {
+            self.finish_value(fb, dv, sv, &vars)?;
+        }
         let body = self.cx.body;
         let values = self.cx.plan.values;
         // Loads at the top: demoted values used here, and this block's phis.
         for v in self.imports.get(&b.raw()).cloned().unwrap_or_default() {
+            if self.cx.plan.families.simd.wmma.skip_import(b, v) {
+                continue;
+            }
             let Some(var) = vars.demoted_var(v) else {
                 return Err(self.cx.fail(format!("{v:?} is not demoted")));
             };

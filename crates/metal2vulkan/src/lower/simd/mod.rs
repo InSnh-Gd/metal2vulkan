@@ -218,6 +218,7 @@ pub mod reentry;
 #[cfg(test)]
 mod tests;
 pub mod uniform;
+pub(crate) mod wmma_coalesce;
 pub mod workgroup;
 
 use std::borrow::Cow;
@@ -414,6 +415,8 @@ pub struct SimdPlan {
     /// `Direct` tier pins no size and takes its quads from the subgroup at the size the device
     /// gives (`subgroup::quad_requirement`).
     pub quad_free: bool,
+    /// Coalesced `2×2` `8×8` -> `16×16×16` Wave32 WMMA plan (`wmma_coalesce`).
+    pub(crate) wmma: wmma_coalesce::WmmaPlan,
 }
 
 /// Whether every cross-lane operation of a function stays inside its quad: some group operation,
@@ -668,6 +671,7 @@ pub struct Declared {
     pub size: Option<GlobalId>,
     pub emu: Option<workgroup::Declared>,
     pub vote: Option<GlobalId>,
+    pub(crate) wmma: wmma_coalesce::WmmaDecl,
 }
 
 /// Declare the lane builtin the family's operations read (and in the `Emulated` tier the thread
@@ -676,6 +680,7 @@ pub struct Declared {
 pub fn declare(
     mb: &mut ModuleBuilder,
     plan: &Plan,
+    dispatch_decl: &crate::lower::dispatch::Declared,
     modes: &mut Vec<ExecMode>,
 ) -> BResult<Declared> {
     let simd = &plan.families.simd;
@@ -707,6 +712,7 @@ pub fn declare(
             size: None,
             emu: Some(workgroup::declare(mb, plan.stage, simd.exchange_words)?),
             vote: None,
+            wmma: wmma_coalesce::WmmaDecl::default(),
         });
     }
     // Outside the emulated tier a predicated kernel votes in a word of its own, and only a
@@ -731,11 +737,13 @@ pub fn declare(
     } else {
         None
     };
+    let wmma = wmma_coalesce::declare(mb, plan, dispatch_decl)?;
     Ok(Declared {
         lane: Some(lane),
         size,
         emu: None,
         vote,
+        wmma,
     })
 }
 

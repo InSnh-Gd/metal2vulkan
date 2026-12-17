@@ -399,8 +399,9 @@ fn plan(
     for c in inits.chain(m.vars().iter().filter_map(|v| v.init)) {
         count(&mut uses, m.const_value(c)?);
     }
-    // An array type's length is read only where the type stays, which is known last: a length
-    // nothing else reads leaves here, and comes back where its type stays (`unread_types`).
+    // An array type's length (and a cooperative matrix type's shape constants) is read only where
+    // the type stays, which is known last: a constant nothing else reads leaves here, and comes
+    // back where its type stays (`unread_types`).
     charge::<bool>(meter, ledger, n)?;
     let live = defs.iter().map(|d| *d != Def::None).collect();
     let mut sim = Sim {
@@ -559,6 +560,14 @@ fn unread_types(
                 charge::<Value>(meter, ledger, 1)?;
                 lengths.push(m.const_value(*len)?);
             }
+            Type::CoopMatrix(cm) => {
+                mark(cm.elem, &mut stack);
+                for c in [cm.scope.id, cm.rows, cm.cols, cm.use_id] {
+                    mark(m.consts().get(c)?.ty, &mut stack);
+                    charge::<Value>(meter, ledger, 1)?;
+                    lengths.push(m.const_value(c)?);
+                }
+            }
             Type::Vector { elem, .. } | Type::RuntimeArray { elem, .. } => mark(*elem, &mut stack),
             Type::Matrix { col, .. } => mark(*col, &mut stack),
             Type::Struct { members, .. } => {
@@ -575,6 +584,7 @@ fn unread_types(
             }
             Type::Image(img) => mark(img.sampled_type, &mut stack),
             Type::SampledImage { image } => mark(*image, &mut stack),
+            Type::CoopMatrix(cm) => mark(cm.elem, &mut stack),
             _ => {}
         }
     }

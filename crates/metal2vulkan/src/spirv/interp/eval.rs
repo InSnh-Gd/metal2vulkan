@@ -466,6 +466,7 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
         Inst::ColorAttachmentRead { .. } => {
             return unmodelled(crate::spv::Op::ColorAttachmentReadEXT)
         }
+        Inst::CoopMatrix(op) => return unmodelled(op.to_spirv()),
     };
     let r = node
         .result
