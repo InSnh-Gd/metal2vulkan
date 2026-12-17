@@ -851,6 +851,7 @@ impl Sampling {
             + word
             + match (self.pixel, self.position) {
                 (Pixel::None, _) => 0,
+                (Pixel::Heap(_), _) => 48 + 64,
                 _ => 48,
             }
     }

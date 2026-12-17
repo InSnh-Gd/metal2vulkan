@@ -796,12 +796,13 @@ pub(super) fn sampled_value(
     grads: Option<(SValue, SValue)>,
 ) -> BResult<SValue> {
     let (parts, image, live) = sampled_parts(cx, fb, s.source)?;
-    let si = fb.sampled_image(parts.img, parts.sampler)?;
     if let SampleOp::QueryLevel { min } = &s.op {
+        let si = fb.sampled_image(parts.img, parts.sampler)?;
         let x = query_level(cx, fb, si, *min)?;
         return live_or_zero(fb, live, x);
     }
     if let SampleOp::PixelFetch { offset } = &s.op {
+        let si = fb.sampled_image(parts.img, parts.sampler)?;
         let (x, at) = pixel_fetch(cx, fb, s, si, image, offset.as_ref())?;
         // A 4:2:2 texture's decoded texel where the stage decodes one (`super::chroma`).
         let x = super::chroma::sampled(cx, fb, s, image, x)?;
@@ -811,6 +812,7 @@ pub(super) fn sampled_value(
         return texel_value(cx, fb, s, image, x);
     }
     if let SampleOp::Bicubic(b) = &s.op {
+        let si = fb.sampled_image(parts.img, parts.sampler)?;
         // The routines return the held texel, a `half` result already rounded; the word is 0.
         let x = super::bicubic::emit(cx, fb, s, si, image, b)?;
         let x = super::chroma::sampled(cx, fb, s, image, x)?;
@@ -820,25 +822,71 @@ pub(super) fn sampled_value(
     let (mut coord, mut grad) = plane_and_gradients(cx, fb, s, grads)?;
     // Pixel coordinates: the plane coordinate (or its texel's centre) and any gradient over the
     // level-0 size, always or behind the runtime sampler's word. A texture slot's through a
-    // runtime sampler slot, times the pair's factor, made once.
+    // runtime sampler slot, times the pair's factor, made once. For dynamic runtime samplers
+    // (`Pixel::Heap`), guard the size query and division behind a structured branch so normalized
+    // samplers skip both while keeping `OpSampledImage` + `OpImageSample*` in the merge block.
     if let (Pixel::Spec(n), Source::Combined(key)) = (s.pixel, s.source) {
         (coord, grad) = pair_scaled(cx, fb, s, (key, n), image, (coord, grad))?;
     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
-        let img = fb.image(si)?;
-        let zero = fb.u32_const(0)?;
-        let zero = fb.module().const_value(zero)?;
-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
         let size_lanes = image.plane + u8::from(image.arrayed);
-        let position = centre(cx, fb, s, image)?;
-        (coord, grad) = scaled(
-            fb,
-            s.lanes,
-            (size, size_lanes),
-            spec,
-            position,
-            (coord, grad),
-        )?;
+        if let Some(cond) = spec {
+            let img = parts.img;
+            let orig_coord = coord;
+            let orig_grad = grad;
+            let then_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
+                let zero = fb.u32_const(0)?;
+                let zero = fb.module().const_value(zero)?;
+                let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+                let position = centre(cx, fb, s, image)?;
+                let (c, g) = scaled(
+                    fb,
+                    s.lanes,
+                    (size, size_lanes),
+                    None,
+                    position,
+                    (orig_coord, orig_grad),
+                )?;
+                let mut out = vec![c];
+                if let Some((dx, dy)) = g {
+                    out.push(dx);
+                    out.push(dy);
+                }
+                Ok(ArmEnd::FallThrough(out))
+            });
+            let else_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| {
+                let mut out = vec![orig_coord];
+                if let Some((dx, dy)) = orig_grad {
+                    out.push(dx);
+                    out.push(dy);
+                }
+                Ok(ArmEnd::FallThrough(out))
+            });
+            let Merged(merged) = fb.if_(cx, cond, then_arm, Some(else_arm))?;
+            match (orig_grad.is_some(), merged.as_slice()) {
+                (false, [c]) => coord = *c,
+                (true, [c, dx, dy]) => {
+                    coord = *c;
+                    grad = Some((*dx, *dy));
+                }
+                _ => return Err(cx.fail("pixel-coordinate branch without merged coordinates")),
+            }
+        } else {
+            let zero = fb.u32_const(0)?;
+            let zero = fb.module().const_value(zero)?;
+            let size = fb.query(ImageQuery::SizeLod(zero), parts.img)?;
+            let position = centre(cx, fb, s, image)?;
+            (coord, grad) = scaled(
+                fb,
+                s.lanes,
+                (size, size_lanes),
+                None,
+                position,
+                (coord, grad),
+            )?;
+        }
     }
+    // A sampled image must be consumed in the block that makes it.
+    let si = fb.sampled_image(parts.img, parts.sampler)?;
     // The plane coordinate as the sample reads it (pixel coordinates scaled), whose derivatives a
     // bias past the device's limit scales.
     let plane = coord;
