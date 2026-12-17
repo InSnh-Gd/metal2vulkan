@@ -30,6 +30,8 @@ pub(super) enum Key {
     MeshGridProperties,
     /// `air.mesh` (mesh functions).
     Mesh,
+    /// `air.tensor`: Metal 4 global tensor descriptor (`rdna4_tensor_gpu_descriptor`, 272 bytes).
+    Tensor,
     // ---- Roles: stage inputs ----
     StageIn,
     VertexInput,
@@ -163,6 +165,7 @@ const KEYS: &[(&str, Key)] = &[
     ("air.payload", Key::Payload),
     ("air.mesh_grid_properties", Key::MeshGridProperties),
     ("air.mesh", Key::Mesh),
+    ("air.tensor", Key::Tensor),
     ("air.mesh_type_info", Key::MeshTypeInfo),
     ("air.mesh_vertex_data", Key::MeshVertexData),
     ("air.mesh_primitive_data", Key::MeshPrimitiveData),
@@ -334,6 +337,7 @@ impl Key {
             b"air.payload" => Key::Payload,
             b"air.mesh_grid_properties" => Key::MeshGridProperties,
             b"air.mesh" => Key::Mesh,
+            b"air.tensor" => Key::Tensor,
             b"air.mesh_type_info" => Key::MeshTypeInfo,
             b"air.mesh_vertex_data" => Key::MeshVertexData,
             b"air.mesh_primitive_data" => Key::MeshPrimitiveData,
@@ -479,6 +483,7 @@ impl Key {
             Key::Payload => "air.payload",
             Key::MeshGridProperties => "air.mesh_grid_properties",
             Key::Mesh => "air.mesh",
+            Key::Tensor => "air.tensor",
             Key::StageIn => "air.stage_in",
             Key::VertexInput => "air.vertex_input",
             Key::FragmentInput => "air.fragment_input",

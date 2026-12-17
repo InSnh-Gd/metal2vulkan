@@ -977,7 +977,12 @@ fn tensor_op(
         Tensor::Extent { .. } => tensor::extent(out, args, m).map(Some),
         Tensor::InitStrided { .. } => tensor::init(out, args, rank, m).map(|()| None),
         Tensor::Slice => tensor::copy(out, args, rank, m).map(|()| None),
-        Tensor::DescriptorSize => Err(invariant("a tensor size lowered as a body")),
+        Tensor::DescriptorSize
+        | Tensor::GlobalDataPtr { .. }
+        | Tensor::GlobalExtent { .. }
+        | Tensor::GlobalStride { .. }
+        | Tensor::GlobalRead { .. }
+        | Tensor::GlobalWrite { .. } => Err(invariant("a tensor op lowered outside matmul2d")),
     }
 }
 
