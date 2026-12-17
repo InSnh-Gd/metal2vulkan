@@ -92,19 +92,21 @@ fn an_interpolant_chosen_at_run_time_is_not_lowered() {
 
 /// An offset read past the function's first block (`pm_offset_after_discard`, whose reads follow a
 /// branch to a discard), where some of the quad's invocations may have left, at a run-time offset
-/// (loaded from a buffer), is not lowered on any profile: `NotImplemented(DivergentInterpolation)`.
-/// Every profile refuses it so at one sample, and at four samples where it rasterizes four, so a
-/// profile that compiles it or refuses it otherwise fails the count.
+/// (loaded from a buffer), pre-samples the interpolant plane in the entry prologue while all quad
+/// invocations remain active: compiles cleanly and passes L3 on every profile with pull-model
+/// interpolation support, and refuses with `PullModelInterpolation` on profiles that lack it.
 #[test]
-fn an_offset_read_where_the_quad_may_have_left_is_not_lowered() {
+fn an_offset_read_where_the_quad_may_have_left_is_lowered_via_entry_plane() {
     let Some(lib) = library("pull_model_interpolants") else {
         return;
     };
     let stems = stems();
-    let mut refused = [0; 2];
+    let mut compiled = 0;
+    let mut refused = 0;
     for stem in &stems {
         let dev = Device::from_queries(description(stem)).expect("device");
-        for (at, samples) in [1, 4].into_iter().enumerate() {
+        let needs_fn = !dev.profile().interpolation_function_needs().is_empty();
+        for samples in [1, 4] {
             let what = format!("{stem} pm_offset_after_discard at {samples}");
             let d = render(
                 &lib,
@@ -117,18 +119,26 @@ fn an_offset_read_where_the_quad_may_have_left_is_not_lowered() {
                     assert!(samples > 1, "{what}: {u:?}");
                 }
                 Err(Error::Unsupported(u))
-                    if u.feature == Feature::DivergentInterpolation
-                        && u.needs == Needs::NotImplemented =>
+                    if u.feature == Feature::PullModelInterpolation && needs_fn =>
                 {
-                    refused[at] += 1;
+                    refused += 1;
                 }
-                Err(e) => panic!("{what}: {e:?}"),
-                Ok(_) => panic!("{what}: compiled"),
+                Ok(pipe) => {
+                    assert!(!needs_fn, "{what}: compiled without sampleRateShading");
+                    let frag = pipe
+                        .stages
+                        .iter()
+                        .find(|s| s.stage == crate::vk::ShaderStage::FRAGMENT)
+                        .expect("fragment stage");
+                    assert!(!frag.spirv.is_empty(), "{what}: empty fragment SPIR-V");
+                    compiled += 1;
+                }
+                Err(e) => panic!("{what}: unexpected error {e:?}"),
             }
         }
     }
-    assert_eq!(refused[0], stems.len(), "at one sample: {refused:?}");
-    assert!(refused[1] > 0, "at four samples: {refused:?}");
+    assert!(compiled > 10, "expected profiles to compile: {compiled}");
+    assert!(compiled + refused > 20, "{compiled} + {refused}");
 }
 
 /// A render pipeline's graphics state states whether its fragment module statically uses

@@ -120,6 +120,7 @@ mod serde_round_trips {
             depth_range_fold: true,
             input_attachments: true,
             tile_image_attachments: true,
+            psb_slots: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 0)]),
         });
         round_trip(&SpecializationKey {
             data: vec![1, 0, 0, 0],

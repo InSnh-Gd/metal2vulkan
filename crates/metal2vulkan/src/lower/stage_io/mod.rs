@@ -468,6 +468,12 @@ pub struct StageIoPlan {
     /// ([`read_interpolants_at_every_sample`]), and each such read takes its element
     /// ([`interpolate_at_every_sample`]).
     pub every_sample: BTreeMap<usize, u32>,
+    /// Constant-offset `interpolate_at_offset` reads in divergent control flow of a coverage-looped
+    /// fragment function: pre-evaluated before the loop into `Private` globals.
+    pub hoisted_offsets: Vec<HoistedOffset>,
+    /// Pull-model interpolant objects read via `interpolate_at_offset` with a dynamic offset where
+    /// some of the quad may have left: pre-sampled as a `[v0, dvdx, dvdy]` plane at entry.
+    pub divergent_offset_planes: BTreeSet<usize>,
     /// A vertex function compiled in the de-indexed or private list form reads its vertex from
     /// the draw's indices ([`CapturedIndex`]): planned where the function reads it
     /// (`[[vertex_id]]`, a per-vertex attribute, `[[base_vertex]]` or the primitive ID).
@@ -475,6 +481,17 @@ pub struct StageIoPlan {
     /// A vertex function compiled under `LoweringInputs::primitive_id_varying` writes the
     /// primitive ID of each vertex's primitive to its varying ([`PrimitiveIdStore`]).
     pub primitive_id: Option<PrimitiveIdStore>,
+}
+
+/// A constant-offset `interpolate_at_offset` pre-evaluated before a fragment coverage loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HoistedOffset {
+    pub object: usize,
+    pub ox: u32,
+    pub oy: u32,
+    pub origin: u32,
+    pub min: u32,
+    pub max: u32,
 }
 
 /// How a vertex function compiled under `LoweringInputs::primitive_id_varying` writes the
@@ -603,6 +620,11 @@ pub struct Declared {
     /// run-time sample index where some of the quad may have left is read into at the entry
     /// ([`read_interpolants_at_every_sample`]).
     pub at_samples: BTreeMap<usize, GlobalId>,
+    /// Per [`HoistedOffset`] entry, the `Private` variable holding its pre-read value.
+    pub hoisted_offsets: Vec<GlobalId>,
+    /// By object, the `Private` `[T; 3]` array holding `[v0, dvdx, dvdy]` for dynamic-offset
+    /// divergent `interpolate_at_offset` reads.
+    pub offset_planes: BTreeMap<usize, GlobalId>,
 }
 
 /// Plan the entry's stage interface: its outputs and execution modes. A kernel has none (and a
@@ -1482,6 +1504,17 @@ pub enum InterpolantAt {
         min: u32,
         max: u32,
     },
+    /// Constant-offset `interpolate_at_offset` pre-evaluated before a coverage loop into
+    /// `Declared::hoisted_offsets[slot]`.
+    HoistedOffset(usize),
+    /// Dynamic-offset `interpolate_at_offset` where some of the quad may have left: evaluated
+    /// from the entry-prologue `[v0, dvdx, dvdy]` plane in `Declared::offset_planes[object]`.
+    PlaneOffset {
+        offset: ValueId,
+        origin: u32,
+        min: u32,
+        max: u32,
+    },
 }
 
 /// One interpolation function's read of the interpolant parameter `param`.
@@ -1570,6 +1603,60 @@ pub fn interpolate(
             let p = pointer(cx, fb, &link)?;
             fb.glsl(GlslOp::InterpolateAtOffset, &[p, v])?
         }
+        InterpolantAt::HoistedOffset(slot) => {
+            let Some(&g) = cx.decl.families.stage_io.hoisted_offsets.get(slot) else {
+                return Err(cx.fail(format!("hoisted offset slot {slot} is out of range")));
+            };
+            let p = fb.module().global_value(g)?;
+            fb.load(p, MemAccess::default())?
+        }
+        InterpolantAt::PlaneOffset {
+            offset,
+            origin,
+            min,
+            max,
+        } => {
+            let Some(&plane) = cx.decl.families.stage_io.offset_planes.get(&link.object) else {
+                return Err(cx.fail(format!(
+                    "offset plane for object {} is not declared",
+                    link.object
+                )));
+            };
+            let o = cx.operand(fb, offset)?;
+            let origin = ops::splat(fb, f32x2, u64::from(origin))?;
+            let moved = fb.binary(BinOp::FSub, o, origin)?;
+            let min = ops::splat(fb, f32x2, u64::from(min))?;
+            let max = ops::splat(fb, f32x2, u64::from(max))?;
+            let d = fb.glsl(GlslOp::NClamp, &[moved, min, max])?;
+            let dx = fb.composite_extract(d, &[0])?;
+            let dy = fb.composite_extract(d, &[1])?;
+            let base = fb.module().global_value(plane)?;
+            let c0 = crate::memory::leaf::k32(fb, 0)?;
+            let c1 = crate::memory::leaf::k32(fb, 1)?;
+            let c2 = crate::memory::leaf::k32(fb, 2)?;
+            let p0 = fb.access_chain(base, &[c0])?;
+            let px = fb.access_chain(base, &[c1])?;
+            let py = fb.access_chain(base, &[c2])?;
+            let v0 = fb.load(p0, MemAccess::default())?;
+            let dvdx = fb.load(px, MemAccess::default())?;
+            let dvdy = fb.load(py, MemAccess::default())?;
+            let lanes = link.form.lanes;
+            let (dx, dy) = if lanes == 1 {
+                (dx, dy)
+            } else {
+                let vty = fb.value_ty(v0)?;
+                let dxs = vec![dx; usize::from(lanes)];
+                let dys = vec![dy; usize::from(lanes)];
+                (
+                    fb.composite_construct(vty, &dxs)?,
+                    fb.composite_construct(vty, &dys)?,
+                )
+            };
+            let tx = fb.binary(BinOp::FMul, dx, dvdx)?;
+            let ty_ = fb.binary(BinOp::FMul, dy, dvdy)?;
+            let sum = fb.binary(BinOp::FAdd, v0, tx)?;
+            fb.binary(BinOp::FAdd, sum, ty_)?
+        }
     };
     to_lowered(cx, fb, &link, x)
 }
@@ -1631,56 +1718,156 @@ pub fn read_at_every_sample(
     decls: &crate::lower::emit::FamilyDecls,
 ) -> Result<(), Error> {
     use crate::spirv::ir::GlslOp;
-    let Some(n) = plan
+    let sp = &plan.families.stage_io;
+    let declared = &decls.stage_io;
+    let before_loop = plan
         .families
         .fragment
         .coverage
-        .and_then(|c| c.samples_before_loop)
-    else {
-        return Ok(());
+        .and_then(|c| c.samples_before_loop);
+    let sample_limit = match (before_loop, sp.every_sample.values().copied().max()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     };
+    if let (Some(n), false) = (sample_limit, declared.at_samples.is_empty()) {
+        let u32_ = fb.module().ty(SType::Int {
+            width: 32,
+            signed: false,
+        })?;
+        let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
+        let count = fb.module().const_value(count)?;
+        for (&object, &array) in &declared.at_samples {
+            let Some(var) = declared.globals.get(object).copied() else {
+                return Err(Error::Internal(crate::error::InternalError::new(
+                    crate::error::InternalKind::Invariant,
+                    "a varying read at every sample without its variable",
+                )));
+            };
+            let var = fb.module().global_value(var)?;
+            let array = fb.module().global_value(array)?;
+            for k in 0..n {
+                let at = fb.u32_const(k)?;
+                let at = fb.module().const_value(at)?;
+                let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
+                    let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
+                    let element = fb.access_chain(array, &[at])?;
+                    fb.store(element, x, MemAccess::default())
+                };
+                if k == 0 {
+                    read(fb)?;
+                    continue;
+                }
+                let has = fb.binary(BinOp::UGreaterThan, count, at)?;
+                fb.if_(
+                    &mut (),
+                    has,
+                    Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                        read(fb)?;
+                        Ok(ArmEnd::FallThrough(Vec::new()))
+                    }),
+                    None,
+                )?;
+            }
+        }
+    }
+    emit_hoisted_offsets_and_planes(fb, plan, decls)
+}
+
+/// Pre-evaluate hoisted constant offsets (`hoisted_offsets`) and dynamic-offset planes
+/// (`offset_planes`, `[v0, dvdx, dvdy]`) while all quad lanes remain active.
+fn emit_hoisted_offsets_and_planes(
+    fb: &mut FunctionBuilder<'_>,
+    plan: &Plan,
+    decls: &crate::lower::emit::FamilyDecls,
+) -> Result<(), Error> {
+    use crate::lower::arith::FloatFmt;
+    use crate::spirv::ir::GlslOp;
+    let sp = &plan.families.stage_io;
     let declared = &decls.stage_io;
-    if declared.at_samples.is_empty() {
+    if declared.hoisted_offsets.is_empty() && declared.offset_planes.is_empty() {
         return Ok(());
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-    let count = fb.module().const_value(count)?;
-    for (&object, &array) in &declared.at_samples {
-        let Some(var) = declared.globals.get(object).copied() else {
+    let f32_const_vec2 = |fb: &mut FunctionBuilder<'_>, ax: u32, ay: u32| -> BResult<SValue> {
+        let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+        let f32x2_ = fb.module().ty(SType::Vector { elem: f32_, len: 2 })?;
+        let cx = fb.module().constant(Constant::Scalar {
+            ty: f32_,
+            bits: ConstBits(u64::from(ax)),
+        })?;
+        let cy = fb.module().constant(Constant::Scalar {
+            ty: f32_,
+            bits: ConstBits(u64::from(ay)),
+        })?;
+        let cv = fb.module().constant(Constant::Composite {
+            ty: f32x2_,
+            parts: Box::new([cx, cy]),
+        })?;
+        fb.module().const_value(cv)
+    };
+    let f32x2 = Form {
+        held: Held::Float(FloatFmt::F32),
+        lanes: 2,
+    };
+    for (ho, &dst) in sp.hoisted_offsets.iter().zip(&declared.hoisted_offsets) {
+        let Some(var) = declared.globals.get(ho.object).copied() else {
             return Err(Error::Internal(crate::error::InternalError::new(
                 crate::error::InternalKind::Invariant,
-                "a varying read at every sample without its variable",
+                "a hoisted interpolant offset without its variable",
             )));
         };
         let var = fb.module().global_value(var)?;
-        let array = fb.module().global_value(array)?;
-        for k in 0..n {
-            let at = fb.u32_const(k)?;
-            let at = fb.module().const_value(at)?;
-            let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
-                let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
-                let element = fb.access_chain(array, &[at])?;
-                fb.store(element, x, MemAccess::default())
-            };
-            if k == 0 {
-                read(fb)?;
-                continue;
+        let off = f32_const_vec2(fb, ho.ox, ho.oy)?;
+        let origin = ops::splat(fb, f32x2, u64::from(ho.origin))?;
+        let moved = fb.binary(BinOp::FSub, off, origin)?;
+        let min = ops::splat(fb, f32x2, u64::from(ho.min))?;
+        let max = ops::splat(fb, f32x2, u64::from(ho.max))?;
+        let v = fb.glsl(GlslOp::NClamp, &[moved, min, max])?;
+        let x = fb.glsl(GlslOp::InterpolateAtOffset, &[var, v])?;
+        let dst = fb.module().global_value(dst)?;
+        fb.store(dst, x, MemAccess::default())?;
+    }
+    for (&object, &plane) in &declared.offset_planes {
+        let Some(var) = declared.globals.get(object).copied() else {
+            return Err(Error::Internal(crate::error::InternalError::new(
+                crate::error::InternalKind::Invariant,
+                "an offset plane without its variable",
+            )));
+        };
+        let components = match sp.objects.get(object) {
+            Some(IoObject::User { components, .. }) => *components,
+            _ => {
+                return Err(Error::Internal(crate::error::InternalError::new(
+                    crate::error::InternalKind::Invariant,
+                    "an offset plane for a non-user object",
+                )));
             }
-            let has = fb.binary(BinOp::UGreaterThan, count, at)?;
-            fb.if_(
-                &mut (),
-                has,
-                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                    read(fb)?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
-        }
+        };
+        let var = fb.module().global_value(var)?;
+        let plane = fb.module().global_value(plane)?;
+        let c00 = f32_const_vec2(fb, 0.0f32.to_bits(), 0.0f32.to_bits())?;
+        let c25_0 = f32_const_vec2(fb, 0.25f32.to_bits(), 0.0f32.to_bits())?;
+        let c0_25 = f32_const_vec2(fb, 0.0f32.to_bits(), 0.25f32.to_bits())?;
+        let v0 = fb.glsl(GlslOp::InterpolateAtOffset, &[var, c00])?;
+        let vx = fb.glsl(GlslOp::InterpolateAtOffset, &[var, c25_0])?;
+        let vy = fb.glsl(GlslOp::InterpolateAtOffset, &[var, c0_25])?;
+        let io_form = Form {
+            held: Held::Float(FloatFmt::F32),
+            lanes: components,
+        };
+        let four = ops::splat(fb, io_form, u64::from(4.0f32.to_bits()))?;
+        let dx_diff = fb.binary(BinOp::FSub, vx, v0)?;
+        let dvdx = fb.binary(BinOp::FMul, dx_diff, four)?;
+        let dy_diff = fb.binary(BinOp::FSub, vy, v0)?;
+        let dvdy = fb.binary(BinOp::FMul, dy_diff, four)?;
+        let i0 = crate::memory::leaf::k32(fb, 0)?;
+        let i1 = crate::memory::leaf::k32(fb, 1)?;
+        let i2 = crate::memory::leaf::k32(fb, 2)?;
+        let p0 = fb.access_chain(plane, &[i0])?;
+        let px = fb.access_chain(plane, &[i1])?;
+        let py = fb.access_chain(plane, &[i2])?;
+        fb.store(p0, v0, MemAccess::default())?;
+        fb.store(px, dvdx, MemAccess::default())?;
+        fb.store(py, dvdy, MemAccess::default())?;
     }
     Ok(())
 }
@@ -1699,51 +1886,62 @@ pub fn read_interpolants_at_every_sample(
     fb: &mut FunctionBuilder<'_>,
 ) -> BResult<()> {
     use crate::spirv::ir::GlslOp;
+    if cx
+        .plan
+        .families
+        .fragment
+        .coverage
+        .is_some_and(|c| c.looped)
+    {
+        return Ok(());
+    }
     let every: Vec<(usize, u32)> = (cx.plan.families.stage_io.every_sample.iter())
         .map(|(&object, &n)| (object, n))
         .collect();
-    if every.is_empty() {
-        return Ok(());
-    }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-    let count = fb.module().const_value(count)?;
-    for (object, n) in every {
-        let Some(array) = cx.decl.families.stage_io.at_samples.get(&object).copied() else {
-            return Err(cx.fail(format!("interpolant {object} has no array of its samples")));
-        };
-        let var = global(cx, object)?;
-        let var = fb.module().global_value(var)?;
-        let array = fb.module().global_value(array)?;
-        for k in 0..n {
-            let at = fb.u32_const(k)?;
-            let at = fb.module().const_value(at)?;
-            let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
-                let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
-                let element = fb.access_chain(array, &[at])?;
-                fb.store(element, x, MemAccess::default())
+    if !every.is_empty() {
+        let u32_ = fb.module().ty(SType::Int {
+            width: 32,
+            signed: false,
+        })?;
+        let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
+        let count = fb.module().const_value(count)?;
+        for (object, n) in every {
+            let Some(array) = cx.decl.families.stage_io.at_samples.get(&object).copied() else {
+                return Err(cx.fail(format!("interpolant {object} has no array of its samples")));
             };
-            if k == 0 {
-                read(fb)?;
-                if n > 1 {
-                    fb.branch_to_new_block()?;
-                }
-                continue;
-            }
-            let has = fb.binary(BinOp::UGreaterThan, count, at)?;
-            fb.if_(
-                &mut (),
-                has,
-                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            let var = global(cx, object)?;
+            let var = fb.module().global_value(var)?;
+            let array = fb.module().global_value(array)?;
+            for k in 0..n {
+                let at = fb.u32_const(k)?;
+                let at = fb.module().const_value(at)?;
+                let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
+                    let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
+                    let element = fb.access_chain(array, &[at])?;
+                    fb.store(element, x, MemAccess::default())
+                };
+                if k == 0 {
                     read(fb)?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
+                    if n > 1 {
+                        fb.branch_to_new_block()?;
+                    }
+                    continue;
+                }
+                let has = fb.binary(BinOp::UGreaterThan, count, at)?;
+                fb.if_(
+                    &mut (),
+                    has,
+                    Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                        read(fb)?;
+                        Ok(ArmEnd::FallThrough(Vec::new()))
+                    }),
+                    None,
+                )?;
+            }
         }
+    }
+    if let Err(err) = emit_hoisted_offsets_and_planes(fb, cx.plan, &cx.decl.families) {
+        return Err(cx.fail(err.to_string()));
     }
     Ok(())
 }
@@ -2789,6 +2987,7 @@ pub fn declare(
             _ => None,
         })
         .collect();
+    let mut user_types: BTreeMap<usize, TypeId> = BTreeMap::new();
     for (i, o) in sp.objects.iter().enumerate() {
         let g = match o {
             IoObject::User {
@@ -2807,6 +3006,7 @@ pub fn declare(
                         len: *components,
                     })?
                 };
+                user_types.insert(i, ty);
                 let at_every_sample = match (before_loop, read_before_loop.contains(&i)) {
                     (Some(n), true) => Some(n),
                     _ => sp.every_sample.get(&i).copied(),
@@ -2826,6 +3026,23 @@ pub fn declare(
                         stride: None,
                     })?;
                     d.at_samples
+                        .insert(i, mb.plain_global(StorageClass::Private, array, None)?);
+                }
+                if sp.divergent_offset_planes.contains(&i) {
+                    let u32_ = mb.ty(SType::Int {
+                        width: 32,
+                        signed: false,
+                    })?;
+                    let len = mb.constant(Constant::Scalar {
+                        ty: u32_,
+                        bits: ConstBits(3),
+                    })?;
+                    let array = mb.ty(SType::Array {
+                        elem: ty,
+                        len,
+                        stride: None,
+                    })?;
+                    d.offset_planes
                         .insert(i, mb.plain_global(StorageClass::Private, array, None)?);
                 }
                 let g = mb.io(key.clone(), *dir, ty, *deco)?;
@@ -2851,6 +3068,12 @@ pub fn declare(
             }
         };
         d.globals.push(g);
+    }
+    for ho in &sp.hoisted_offsets {
+        if let Some(&ty) = user_types.get(&ho.object) {
+            d.hoisted_offsets
+                .push(mb.plain_global(StorageClass::Private, ty, None)?);
+        }
     }
     if let Some(g) = sp.invariant.and_then(|i| d.globals.get(i)) {
         mb.invariant(*g)?;

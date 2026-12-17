@@ -136,7 +136,11 @@ impl FamilyStrategy for FragmentStrategy {
             FragmentStrategy::IsHelperThread => 32,
             // An offset's move and clamp, and their constants, or a sample's mask; the read is
             // the parameter's use (`stage_io`).
-            FragmentStrategy::Interpolate(_) => 32,
+            FragmentStrategy::Interpolate(read) => match read.at {
+                crate::lower::stage_io::InterpolantAt::HoistedOffset(_) => 48,
+                crate::lower::stage_io::InterpolantAt::PlaneOffset { .. } => 128,
+                _ => 32,
+            },
             // The read at entry: an offset's move and clamp, or the read itself.
             FragmentStrategy::Hoisted => 32,
             // The index's mask, the element's chain and load; the entry's reads at every sample,
@@ -501,7 +505,8 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
 /// pass order, not by a rule of the spec, which lets these reads stand anywhere.
 pub fn end_entry(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     let reads = !cx.plan.families.fragment.hoisted.is_empty()
-        || !cx.plan.families.stage_io.every_sample.is_empty();
+        || !cx.plan.families.stage_io.every_sample.is_empty()
+        || !cx.plan.families.stage_io.divergent_offset_planes.is_empty();
     if reads {
         fb.branch_to_new_block()
     } else {

@@ -282,6 +282,10 @@ pub struct VariantKey {
     /// no set 3.
     #[cfg_attr(feature = "serde", serde(default))]
     pub tile_image_attachments: bool,
+    /// Buffer slots forced onto 64-bit PhysicalStorageBuffer addressing (`LoweringInputs::psb_slots`)
+    /// so >2 GiB buffers avoid signed 32-bit descriptor-offset truncation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub psb_slots: BTreeSet<SlotRef>,
 }
 
 impl VariantKey {
@@ -314,6 +318,7 @@ impl VariantKey {
             && !self.depth_range_fold
             && !self.input_attachments
             && !self.tile_image_attachments
+            && self.psb_slots.is_empty()
     }
 
     /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
@@ -376,6 +381,12 @@ impl VariantKey {
             .kept_imageblock_bytes
             .filter(|_| stage == crate::pipeline::sym::Stage::Kernel);
         out.addressed_function_tables = self.addressed_function_tables;
+        out.psb_slots = self
+            .psb_slots
+            .iter()
+            .filter(|s| s.stage == stage)
+            .copied()
+            .collect();
         out
     }
 }

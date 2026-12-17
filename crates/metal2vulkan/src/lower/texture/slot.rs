@@ -1439,11 +1439,8 @@ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
     let srgb = storage
         && decl.class == StorageImageClass::SrgbEncode
         && decl.format == crate::spv::ImageFormat::Unknown;
-    let plain = !(decl.cube_as_array && !storage)
-        && (run
-            || (decl.extended.is_none()
-                && !decl.x_channel
-                && (decl.class == StorageImageClass::Identity || srgb)));
+    let plain = run
+        || (!decl.x_channel && (decl.class == StorageImageClass::Identity || srgb));
     let dim = match decl.dim {
         Dim::D1 => SymDim::D1,
         Dim::D2 => SymDim::D2,
@@ -1460,7 +1457,7 @@ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
         (true, crate::spv::ImageFormat::Rg32ui) => {
             StorageFormatClass::Format(vk::Format::R32G32_UINT)
         }
-        (true, format) if run => {
+        (true, format) if run || decl.extended.is_some() => {
             StorageFormatClass::Format(crate::metal::format::image_format_vk(format)?)
         }
         (true, _) => return None,

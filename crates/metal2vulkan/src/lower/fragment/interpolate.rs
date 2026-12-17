@@ -48,11 +48,11 @@
 //!   center varying's, never an offset.
 
 use crate::air::intrinsics::{AirIntrinsic, Fragment as AirFragment, Interpolate, InterpolateAt};
-use crate::air::ir::{Callee, InstId, InstKind, Value};
+use crate::air::ir::{Callee, Const, InstId, InstKind, Value};
 use crate::device::requirements::VkProperty;
 use crate::error::{Capability, Error, Feature, Unsupported};
 use crate::lower::select::SelectCx;
-use crate::lower::stage_io::{InterpolantAt, InterpolantRead, Place, Source};
+use crate::lower::stage_io::{HoistedOffset, InterpolantAt, InterpolantRead, Place, Source};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::Stage;
@@ -65,6 +65,26 @@ const CENTER_ORIGIN: f32 = 0.5;
 /// The same on a device that hands the offset to Metal plus 7/16
 /// (`VkProperty::InterpolateAtOffsetFromSevenSixteenths`).
 const SEVEN_SIXTEENTHS_ORIGIN: f32 = 0.4375;
+
+/// Extract a compile-time constant `float2` offset's raw IEEE-754 `f32` bit patterns, if `v` is one.
+fn const_f32x2(cx: &SelectCx<'_>, v: Value) -> Option<(u32, u32)> {
+    let Value::Const(c) = v else {
+        return None;
+    };
+    let consts = cx.entry.module.consts();
+    match &consts.get(c)?.value {
+        Const::Null => Some((0, 0)),
+        Const::Aggregate(parts) if parts.len() == 2 => {
+            let elem = |id| match &consts.get(id)?.value {
+                Const::Float(bits) => u32::try_from(*bits).ok(),
+                Const::Null => Some(0),
+                _ => None,
+            };
+            Some((elem(parts[0])?, elem(parts[1])?))
+        }
+        _ => None,
+    }
+}
 
 /// Select interpolation function `i`, a call with operands `args`: its interpolant must be an
 /// interpolant parameter itself, which `lower::stage_io` planned, and its result is of the
@@ -96,16 +116,16 @@ pub(super) fn select(
         Some(Source::Absent(_)) => None,
         _ => return Err(cx.invariant("an interpolation function of no interpolant")),
     };
-    // A read at a sample or an offset where some of the quad may have left: its operand decides
-    // its form, or its refusal (module docs).
+    // A read at a sample or an offset where some of the quad may have left (or inside a coverage
+    // loop, where per-sample execution runs after the entry prologue).
+    let looped = cx.families.fragment.coverage.is_some_and(|c| c.looped);
     let divergent = matches!(i.at, InterpolateAt::Sample | InterpolateAt::Offset)
         && object.is_some()
-        && quad_may_have_left(cx, at_inst);
+        && (looped || quad_may_have_left(cx, at_inst));
     let constant = matches!(args.get(1), Some(Value::Const(_)));
     if divergent {
-        let looped = cx.families.fragment.coverage.is_some_and(|c| c.looped);
         let whole = object.is_some_and(|(_, whole)| whole);
-        if looped || (!constant && (i.at == InterpolateAt::Offset || !whole)) {
+        if !whole && (looped || !constant) {
             return Err(Unsupported::not_implemented(Feature::DivergentInterpolation).into());
         }
     }
@@ -129,7 +149,6 @@ pub(super) fn select(
             InterpolantAt::Sample(operand(cx)?)
         }
         InterpolateAt::Offset => {
-            let offset = operand(cx)?;
             let properties = &cx.profile.fields().enabled.properties;
             let origin = if properties.contains(&VkProperty::InterpolateAtOffsetCentered) {
                 CENTER_ORIGIN
@@ -157,6 +176,57 @@ pub(super) fn select(
             );
             cx.precision
                 .insert(PrecisionNote::DeviceInterpolationOffset);
+            if divergent {
+                if let Some((obj, true)) = object {
+                    let raw_offset = *args.get(1).ok_or_else(|| {
+                        cx.invariant("an interpolation function without its operand")
+                    })?;
+                    if looped {
+                        if let Some((ox, oy)) = const_f32x2(cx, raw_offset) {
+                            let key = HoistedOffset {
+                                object: obj,
+                                ox,
+                                oy,
+                                origin: origin.to_bits(),
+                                min,
+                                max,
+                            };
+                            let slot = match cx
+                                .families
+                                .stage_io
+                                .hoisted_offsets
+                                .iter()
+                                .position(|h| *h == key)
+                            {
+                                Some(pos) => pos,
+                                None => {
+                                    let pos = cx.families.stage_io.hoisted_offsets.len();
+                                    cx.families.stage_io.hoisted_offsets.push(key);
+                                    pos
+                                }
+                            };
+                            return Ok(FragmentStrategy::Interpolate(InterpolantRead {
+                                param,
+                                at: InterpolantAt::HoistedOffset(slot),
+                            }));
+                        }
+                    }
+                    if !constant {
+                        let offset = operand(cx)?;
+                        cx.families.stage_io.divergent_offset_planes.insert(obj);
+                        return Ok(FragmentStrategy::Interpolate(InterpolantRead {
+                            param,
+                            at: InterpolantAt::PlaneOffset {
+                                offset,
+                                origin: origin.to_bits(),
+                                min,
+                                max,
+                            },
+                        }));
+                    }
+                }
+            }
+            let offset = operand(cx)?;
             InterpolantAt::Offset {
                 offset,
                 origin: origin.to_bits(),
@@ -166,12 +236,12 @@ pub(super) fn select(
         }
     };
     let read = InterpolantRead { param, at };
-    match (divergent, constant, object) {
-        (true, true, _) => {
+    match (divergent, constant, looped, object) {
+        (true, true, false, _) => {
             cx.families.fragment.hoisted.insert(at_inst, read);
             Ok(FragmentStrategy::Hoisted)
         }
-        (true, false, Some((object, _))) => {
+        (true, _, _, Some((object, _))) if i.at == InterpolateAt::Sample => {
             let n = super::coverage::most_samples(&cx.profile.fields().limits);
             cx.families.stage_io.every_sample.insert(object, n);
             Ok(FragmentStrategy::AtEverySample(read))
