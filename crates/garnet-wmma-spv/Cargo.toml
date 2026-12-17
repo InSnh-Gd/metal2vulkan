@@ -1,0 +1,25 @@
+[package]
+name = "garnet-wmma-spv"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+publish = false
+description = "GFX12 cooperative-matrix WMMA SPIR-V emitter and Metal 4 matmul2d matcher"
+
+[lib]
+name = "garnet_wmma_spv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "garnet-wmma-gen"
+path = "src/bin/garnet-wmma-gen.rs"
+
+[features]
+default = []
+air = ["dep:metal2vulkan-air"]
+
+[dependencies]
+metal2vulkan-air = { path = "../metal2vulkan-air", optional = true }
+serde.workspace = true
+serde_json.workspace = true
