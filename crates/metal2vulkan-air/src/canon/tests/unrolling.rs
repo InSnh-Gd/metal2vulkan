@@ -365,3 +365,227 @@ fn normalize_bool_loops_rewrites_two_iteration_bool_phi_exits() {
         }
     }
 }
+
+/// A small constant-trip loop that dynamically indexes a struct/`i8` `alloca` (matching MPS
+/// `reduce_stitched`'s 4-trip `i16` loops over `[4 x { [8 x i8] }]`) is unrolled so subsequent
+/// forwarding eliminates the private stack array completely.
+#[test]
+fn alloca_struct_loop_unrolls_and_eliminates_private_temporaries() {
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let i1 = m.int(1);
+    let i8t = m.int(8);
+    let i16t = m.int(16);
+    let i32t = m.int(32);
+    let i64t = m.int(64);
+    let f32t = m.float();
+    let dev = m.ptr(AddrSpace::Device);
+    let thread = m.ptr(AddrSpace::Thread);
+    let raw8 = m.array(i8t, 8);
+    let slot = m.struct_ty(&[raw8]);
+    let arr = m.array(slot, 4);
+    let fty = m.fn_ty(void, &[dev, dev]);
+    let c1_32 = m.const_int(i32t, 1);
+    let c0_16 = m.const_int(i16t, 0);
+    let c1_16 = m.const_int(i16t, 1);
+    let c4_16 = m.const_int(i16t, 4);
+    let c0_64 = m.const_int(i64t, 0);
+
+    let mut f = m.define("k", fty);
+    let entry = BlockId::new(0);
+    let header = f.block();
+    let exit = f.block();
+
+    let buf = f.push(
+        thread,
+        InstKind::Alloca {
+            ty: arr,
+            count: c1_32,
+            align: None,
+        },
+    );
+    f.br(header);
+
+    f.switch_to(header);
+    let i = f.push(
+        i16t,
+        InstKind::Phi {
+            incoming: Box::new([(c0_16, entry)]),
+            fmf: FastMath::NONE,
+        },
+    );
+    let iz = f.push(i64t, InstKind::Cast { op: CastOp::ZExt, v: i });
+    let src_p = f.push(
+        dev,
+        InstKind::Gep {
+            src_ty: f32t,
+            base: arg(1),
+            indices: [iz].into(),
+            inbounds: true,
+        },
+    );
+    let val = load(&mut f, f32t, src_p);
+    let dst_p = f.push(
+        thread,
+        InstKind::Gep {
+            src_ty: arr,
+            base: buf,
+            indices: [c0_64, iz].into(),
+            inbounds: true,
+        },
+    );
+    store(&mut f, val, dst_p);
+    let next_i = f.bin(BinOp::Add, i, c1_16);
+    let done = f.push(
+        i1,
+        InstKind::ICmp {
+            pred: IntPredicate::Eq,
+            a: next_i,
+            b: c4_16,
+        },
+    );
+    f.cond_br(done, exit, header);
+
+    f.switch_to(exit);
+    let mut sum = None;
+    for k in 0..4u64 {
+        let ck = f.module().const_int(i64t, k);
+        let p = f.push(
+            thread,
+            InstKind::Gep {
+                src_ty: arr,
+                base: buf,
+                indices: [c0_64, ck].into(),
+                inbounds: true,
+            },
+        );
+        let v = load(&mut f, f32t, p);
+        sum = Some(match sum {
+            None => v,
+            Some(acc) => f.bin(BinOp::FAdd, acc, v),
+        });
+    }
+    store(&mut f, sum.unwrap(), arg(0));
+    f.ret(None);
+
+    let k = f.finish();
+    let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
+    let Value::Inst(phi) = i else { unreachable!() };
+    let InstKind::Phi { incoming, .. } = &mut body.insts.get_mut(phi).unwrap().kind else {
+        unreachable!()
+    };
+    *incoming = Box::new([(c0_16, entry), (next_i, header)]);
+
+    let module = m.finish().unwrap();
+    let abi = abi(vec![kernel(k, vec![buffer(0, 0), buffer(1, 1)])], vec![]);
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
+    let text = body_text(&e);
+    assert!(!text.contains("phi i16"), "4-trip alloca loop should unroll:\n{text}");
+    assert!(!text.contains("alloca"), "unrolled alloca should forward away:\n{text}");
+}
+
+/// Small barrier-free constant-trip floating-point loops get `Unroll::Full` so downstream
+/// SPIR-V lowering emits `OpLoopMerge ... Unroll`, while `Unroll::Disable` is respected.
+#[test]
+fn small_counted_fp_loop_gets_unroll_full_hint() {
+    for (initial_hints, expected) in [
+        (None, Unroll::Full),
+        (
+            Some(LoopHints {
+                unroll: Unroll::Disable,
+                must_progress: true,
+            }),
+            Unroll::Disable,
+        ),
+    ] {
+        let mut m = ModuleBuilder::new();
+        let void = m.void();
+        let i1 = m.int(1);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let dev = m.ptr(AddrSpace::Device);
+        let fty = m.fn_ty(void, &[dev, dev]);
+        let c0 = m.const_int(i32t, 0);
+        let c1 = m.const_int(i32t, 1);
+        let c16 = m.const_int(i32t, 16);
+        let fzero = Value::Const(m.constant(f32t, Const::Float(0)));
+
+        let mut f = m.define("k", fty);
+        let entry = BlockId::new(0);
+        let header = f.block();
+        let exit = f.block();
+        f.br(header);
+
+        f.switch_to(header);
+        let i = f.push(
+            i32t,
+            InstKind::Phi {
+                incoming: Box::new([(c0, entry)]),
+                fmf: FastMath::NONE,
+            },
+        );
+        let acc = f.push(
+            f32t,
+            InstKind::Phi {
+                incoming: Box::new([(fzero, entry)]),
+                fmf: FastMath::NONE,
+            },
+        );
+        let p = f.push(
+            dev,
+            InstKind::Gep {
+                src_ty: f32t,
+                base: arg(1),
+                indices: [i].into(),
+                inbounds: true,
+            },
+        );
+        let x = load(&mut f, f32t, p);
+        let next_acc = f.bin(BinOp::FAdd, acc, x);
+        let next_i = f.bin(BinOp::Add, i, c1);
+        let more = f.push(
+            i1,
+            InstKind::ICmp {
+                pred: IntPredicate::Ult,
+                a: next_i,
+                b: c16,
+            },
+        );
+        f.push_void(InstKind::CondBr {
+            c: more,
+            t: header,
+            f: exit,
+            hints: initial_hints,
+        });
+
+        f.switch_to(exit);
+        store(&mut f, next_acc, arg(0));
+        f.ret(None);
+
+        let k = f.finish();
+        let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
+        for (phi, back) in [(i, next_i), (acc, next_acc)] {
+            let Value::Inst(phi) = phi else { unreachable!() };
+            let InstKind::Phi { incoming, .. } = &mut body.insts.get_mut(phi).unwrap().kind else {
+                unreachable!()
+            };
+            let mut entries = incoming.to_vec();
+            entries.push((back, header));
+            *incoming = entries.into_boxed_slice();
+        }
+
+        let module = m.finish().unwrap();
+        let abi = abi(vec![kernel(k, vec![buffer(0, 0), buffer(1, 1)])], vec![]);
+        let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
+        let func = e.module.func(e.func).unwrap().body.as_ref().unwrap();
+        let latch_unroll = func
+            .insts
+            .iter()
+            .filter_map(|(_, inst)| match &inst.kind {
+                InstKind::CondBr { hints, .. } => hints.map(|h| h.unroll),
+                _ => None,
+            })
+            .next();
+        assert_eq!(latch_unroll, Some(expected), "initial={initial_hints:?}");
+    }
+}

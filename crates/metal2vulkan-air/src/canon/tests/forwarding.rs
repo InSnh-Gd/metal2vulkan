@@ -292,3 +292,113 @@ fn a_load_one_dominating_store_does_not_decide_stays() {
         assert!(text.contains("load i32"), "{shape:?}: {text}");
     }
 }
+
+/// Intra-block byte-level forwarding eliminates private stack temporaries used for type punning
+/// (`store i64 -> load float` at offsets 0/4), partial overwrites (`store i64`, `store float` at
+/// +4, `load i64`), and byte-wise packing (`4x store i8 -> load float`), leaving zero `alloca`s.
+#[test]
+fn intra_block_byte_forwarding_eliminates_type_puns_and_multi_stores() {
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let i64t = m.int(64);
+    let f32t = m.float();
+    let dev = m.ptr(AddrSpace::Device);
+    let thread = m.ptr(AddrSpace::Thread);
+    let bytes8 = m.array(i8t, 8);
+    let fty = m.fn_ty(void, &[i64t, f32t, dev]);
+    let one = m.const_int(i32t, 1);
+    let c0 = m.const_int(i64t, 0);
+    let c1 = m.const_int(i64t, 1);
+    let c2 = m.const_int(i64t, 2);
+    let c3 = m.const_int(i64t, 3);
+    let c4 = m.const_int(i64t, 4);
+    let c8 = m.const_int(i64t, 8);
+    let b0 = m.const_int(i8t, 0x00);
+    let b1 = m.const_int(i8t, 0x00);
+    let b2 = m.const_int(i8t, 0x80);
+    let b3 = m.const_int(i8t, 0x3f);
+
+    let mut f = m.define("k", fty);
+    // 1. store i64 -> load float at +0 and +4, overwrite +4 with float -> load i64.
+    let tmp1 = f.push(
+        thread,
+        InstKind::Alloca {
+            ty: bytes8,
+            count: one,
+            align: None,
+        },
+    );
+    store(&mut f, arg(0), tmp1);
+    let p_hi = f.push(
+        thread,
+        InstKind::Gep {
+            src_ty: i8t,
+            base: tmp1,
+            indices: [c4].into(),
+            inbounds: true,
+        },
+    );
+    let f_lo = load(&mut f, f32t, tmp1);
+    let f_hi = load(&mut f, f32t, p_hi);
+    let f_sum = f.bin(BinOp::FAdd, f_lo, f_hi);
+    store(&mut f, f_sum, p_hi);
+    let updated_i64 = load(&mut f, i64t, tmp1);
+
+    // 2. 4x store i8 -> load float.
+    let tmp2 = f.push(
+        thread,
+        InstKind::Alloca {
+            ty: bytes8,
+            count: one,
+            align: None,
+        },
+    );
+    for (idx, byte) in [(c0, b0), (c1, b1), (c2, b2), (c3, b3)] {
+        let p = f.push(
+            thread,
+            InstKind::Gep {
+                src_ty: i8t,
+                base: tmp2,
+                indices: [idx].into(),
+                inbounds: true,
+            },
+        );
+        store(&mut f, byte, p);
+    }
+    let packed_f = load(&mut f, f32t, tmp2);
+    let combined_f = f.bin(BinOp::FAdd, packed_f, arg(1));
+
+    store(&mut f, updated_i64, arg(2));
+    let out_f = f.push(
+        dev,
+        InstKind::Gep {
+            src_ty: i8t,
+            base: arg(2),
+            indices: [c8].into(),
+            inbounds: true,
+        },
+    );
+    store(&mut f, combined_f, out_f);
+    f.ret(None);
+
+    let k = f.finish();
+    let module = m.finish().unwrap();
+    let builtin = |param: u32, name: &str| ParamBinding {
+        param,
+        role: ParamRole::Builtin(crate::abi::Builtin::ThreadPositionInGrid),
+        unused: false,
+        predicate: None,
+        ty: ArgTypeInfo::default(),
+        name: Some(DiagName::new(name)),
+    };
+    let abi = abi(
+        vec![kernel(k, vec![builtin(0, "a"), builtin(1, "b"), buffer(2, 0)])],
+        Vec::new(),
+    );
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
+    let text = body_text(&e);
+    assert!(!text.contains("alloca"), "expected all allocas eliminated:\n{text}");
+    assert!(!text.contains("load "), "expected all private loads forwarded:\n{text}");
+}

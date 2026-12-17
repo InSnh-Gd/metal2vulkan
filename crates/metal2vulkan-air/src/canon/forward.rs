@@ -54,11 +54,13 @@
 //! plan holds typed, at the offsets the accesses name. At most [`ROUNDS`] rounds run, each over
 //! the body the last rebuilt.
 
+use std::collections::BTreeMap;
+
 use crate::budget::Meter;
 use crate::error::{Error, InternalError, InternalKind};
 use crate::graph::{Cfg, DomTree};
 use crate::intrinsics::LlvmIntrinsic;
-use crate::ir::{AddrSpace, Const, Type, TypeId, TypeLayouts, Value};
+use crate::ir::{AddrSpace, BinOp, Block, Const, Constant, FastMath, IntFlags, Type, TypeId, TypeLayouts, Value};
 use crate::ir::{BlockId, Body, Callee, CastOp, Idx, Inst, InstId, InstKind, Layout, ModuleParts};
 
 use super::pieces::{gep_offset, int};
@@ -69,6 +71,9 @@ pub(super) const ROUNDS: usize = 4;
 
 /// The largest object whose bytes are followed.
 pub(super) const MAX_BYTES: u64 = 1 << 16;
+
+/// The largest single-block object tracked by intra-block byte-level forwarding.
+const MAX_BYTE_FORWARD_BYTES: u64 = 128;
 
 /// No write covers the byte.
 const NONE: u32 = u32::MAX;
@@ -115,18 +120,27 @@ struct Object {
 /// whether anything changed; returns `body` itself when nothing did.
 pub(super) fn forward(
     body: Body,
-    parts: &ModuleParts,
+    parts: &mut ModuleParts,
     params: &[TypeId],
     m: &mut Meter,
 ) -> Result<(Body, bool), Error> {
     let mut body = body;
     let mut changed = false;
     for _ in 0..ROUNDS {
-        let Some(next) = round(&body, parts, params, m)? else {
+        let mut step = false;
+        if let Some(next) = round(&body, parts, params, m)? {
+            body.release(m);
+            body = next;
+            step = true;
+        }
+        if let Some(next) = byte_forward_round(&body, parts, params, m)? {
+            body.release(m);
+            body = next;
+            step = true;
+        }
+        if !step {
             break;
-        };
-        body.release(m);
-        body = next;
+        }
         changed = true;
     }
     Ok((body, changed))
@@ -634,4 +648,704 @@ fn past_index() -> Error {
         InternalKind::Invariant,
         "thread-memory forwarding: an index past its type",
     ))
+}
+
+/// Byte width and float-ness of a scalar AIR type supported by intra-block byte forwarding.
+fn scalar_info(types: &crate::ir::TypeTable, ty: TypeId) -> Option<(u8, bool)> {
+    match types.get(ty)? {
+        Type::Int(8) => Some((1, false)),
+        Type::Int(16) => Some((2, false)),
+        Type::Int(32) => Some((4, false)),
+        Type::Int(64) => Some((8, false)),
+        Type::Half | Type::BFloat => Some((2, true)),
+        Type::Float => Some((4, true)),
+        Type::Double => Some((8, true)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ByteOrigin {
+    store_id: InstId,
+    val: Value,
+    src_ty: TypeId,
+    src_bytes: u8,
+    src_float: bool,
+    byte_idx: u8,
+}
+
+#[derive(Clone, Copy)]
+struct ByteRun {
+    val: Value,
+    src_ty: TypeId,
+    src_bytes: u8,
+    src_float: bool,
+    src_start: u8,
+    dst_start: u8,
+    len: u8,
+}
+
+struct ByteForwardPlan {
+    load_ty: TypeId,
+    load_bytes: u8,
+    load_float: bool,
+    runs: Vec<ByteRun>,
+}
+
+#[derive(Clone, Copy)]
+enum Mapped {
+    New(Value),
+    OldAlias(InstId),
+}
+
+#[derive(Clone, Copy)]
+enum SynthOp {
+    Old(Value),
+    New(Value),
+}
+
+/// Intra-block byte-level store-to-load forwarding for non-escaping constant-offset stack
+/// allocations (`alloca` <= `MAX_BYTE_FORWARD_BYTES` whose reads and writes all reside in one
+/// basic block).
+///
+/// Eliminates type-punning and multi-store local temporaries (e.g., `store i64 -> load float`,
+/// `store i64 + store float -> load i64`, `8x store i8 -> load float`, `2x store float -> load
+/// i64`) in exact little-endian bit order, deleting the temporary `alloca` and its stores once
+/// all reads are forwarded.
+fn byte_forward_round(
+    body: &Body,
+    parts: &mut ModuleParts,
+    params: &[TypeId],
+    m: &mut Meter,
+) -> Result<Option<Body>, Error> {
+    if !body
+        .insts
+        .iter()
+        .any(|(_, i)| matches!(i.kind, InstKind::Alloca { .. }))
+    {
+        return Ok(None);
+    }
+    let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
+    let layout_bytes = parts.types.len() * std::mem::size_of::<Option<Layout>>();
+
+    // Analyze non-escaping allocas and build forwarding plans (immutable borrow of `parts`).
+    let analysis = {
+        let cx = Cx {
+            body,
+            parts,
+            layouts: &layouts,
+            params,
+        };
+        scoped(m, |m, held| plan_byte_forward(cx, m, held))
+    };
+    m.release(layout_bytes);
+    let Some((plans, dead)) = analysis? else {
+        return Ok(None);
+    };
+
+    // Rebuild the body, interning any integer types/constants needed for bit extraction/packing.
+    rebuild_byte_forward(body, parts, &plans, &dead, m).map(Some)
+}
+
+fn plan_byte_forward(
+    cx: Cx<'_>,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<Option<(BTreeMap<InstId, ByteForwardPlan>, Vec<bool>)>, Error> {
+    let Cx {
+        body,
+        parts,
+        layouts,
+        ..
+    } = cx;
+    let n = body.insts.len();
+    let mut objects: Vec<Object> = Vec::new();
+    let mut places: Vec<Option<Place>> = filled(m, held, n, None)?;
+    let mut done: Vec<bool> = filled(m, held, n, false)?;
+    for (i, inst) in body.insts.iter() {
+        m.tick(1)?;
+        if let InstKind::Alloca { ty, count, .. } = inst.kind {
+            let bytes = int(parts, count)
+                .and_then(|c| layouts.alloc_size(ty)?.checked_mul(c))
+                .filter(|&b| b > 0 && b <= MAX_BYTE_FORWARD_BYTES);
+            let object = u32::try_from(objects.len()).map_err(|_| past_index())?;
+            push(
+                &mut objects,
+                Object {
+                    inst: i,
+                    bytes,
+                    out: bytes.is_none(),
+                    copied: false,
+                    writes: Vec::new(),
+                    loads: Vec::new(),
+                    owned: Vec::new(),
+                },
+                m,
+                held,
+            )?;
+            if let Some(slot) = places.get_mut(i.index()) {
+                *slot = Some(Place {
+                    object,
+                    at: Some(0),
+                });
+            }
+            if let Some(d) = done.get_mut(i.index()) {
+                *d = true;
+            }
+        }
+    }
+    if objects.is_empty() {
+        return Ok(None);
+    }
+    let mut chain: Vec<InstId> = Vec::new();
+    for (i, _) in body.insts.iter() {
+        m.tick(1)?;
+        place_of(cx, i, (&mut places, &mut done), (&mut chain, held), m)?;
+    }
+    for (i, inst) in body.insts.iter() {
+        m.tick(1)?;
+        uses(cx, (i, inst), &places, &mut objects, m, held)?;
+    }
+
+    let starts: Vec<InstId> = body.blocks.iter().map(|(_, b)| b.start).collect();
+    let block_of = |i: InstId| -> BlockId {
+        let k = starts.partition_point(|s| s.raw() <= i.raw());
+        BlockId::new(u32::try_from(k.saturating_sub(1)).unwrap_or(0))
+    };
+
+    // Select non-escaping objects whose every write and load lives in a single basic block.
+    let mut by_block: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
+    let mut eligible = vec![false; objects.len()];
+    for (idx, o) in objects.iter().enumerate() {
+        m.tick(1)?;
+        if o.out || o.copied || o.bytes.is_none() || o.loads.is_empty() || o.writes.is_empty() {
+            continue;
+        }
+        if o.writes.iter().any(|w| w.store.is_none()) {
+            continue;
+        }
+        let first_blk = block_of(o.loads[0].0);
+        let same_loads = o.loads.iter().all(|&(l, _, _)| block_of(l) == first_blk);
+        let same_writes = o
+            .writes
+            .iter()
+            .all(|w| w.store.is_some_and(|(s, _)| block_of(s) == first_blk));
+        if same_loads && same_writes {
+            eligible[idx] = true;
+            by_block.entry(first_blk).or_default().push(idx);
+        }
+    }
+    if by_block.is_empty() {
+        return Ok(None);
+    }
+
+    let mut plans: BTreeMap<InstId, ByteForwardPlan> = BTreeMap::new();
+    let mut unforwarded = vec![0usize; objects.len()];
+
+    for (blk, objs) in by_block {
+        let mut states: BTreeMap<usize, Vec<Option<ByteOrigin>>> = BTreeMap::new();
+        for &idx in &objs {
+            let sz = objects[idx].bytes.unwrap_or(0) as usize;
+            states.insert(idx, vec![None; sz]);
+        }
+        for (i, inst) in body.block_insts(blk) {
+            m.tick(1)?;
+            match &inst.kind {
+                InstKind::Store {
+                    val,
+                    ptr,
+                    volatile: false,
+                    atomic: None,
+                    ..
+                } => {
+                    let Value::Inst(p_id) = *ptr else { continue };
+                    let Some(Place {
+                        object,
+                        at: Some(at),
+                    }) = places.get(p_id.index()).copied().flatten()
+                    else {
+                        continue;
+                    };
+                    let idx = object as usize;
+                    let Some(state) = states.get_mut(&idx) else {
+                        continue;
+                    };
+                    let Some(src_ty) = cx.ty_of(*val) else {
+                        state.fill(None);
+                        continue;
+                    };
+                    let at_u = at as usize;
+                    if let Some((n_bytes, src_float)) = scalar_info(&parts.types, src_ty) {
+                        let nb = n_bytes as usize;
+                        if at_u.checked_add(nb).is_some_and(|e| e <= state.len()) {
+                            for j in 0..nb {
+                                state[at_u + j] = Some(ByteOrigin {
+                                    store_id: i,
+                                    val: *val,
+                                    src_ty,
+                                    src_bytes: n_bytes,
+                                    src_float,
+                                    byte_idx: j as u8,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    // Non-scalar or out-of-range store invalidates covered bytes.
+                    let len = layouts
+                        .store_size(src_ty)
+                        .map_or(state.len(), |s| s as usize);
+                    let end = at_u.saturating_add(len).min(state.len());
+                    if at_u < end {
+                        state[at_u..end].fill(None);
+                    }
+                }
+                InstKind::Load {
+                    ptr,
+                    volatile: false,
+                    atomic: None,
+                    ..
+                } => {
+                    let Value::Inst(p_id) = *ptr else { continue };
+                    let Some(Place {
+                        object,
+                        at: Some(at),
+                    }) = places.get(p_id.index()).copied().flatten()
+                    else {
+                        continue;
+                    };
+                    let idx = object as usize;
+                    let Some(state) = states.get(&idx) else {
+                        continue;
+                    };
+                    let at_u = at as usize;
+                    let Some((load_bytes, load_float)) = scalar_info(&parts.types, inst.ty) else {
+                        unforwarded[idx] += 1;
+                        continue;
+                    };
+                    let nb = load_bytes as usize;
+                    let Some(slice) = at_u
+                        .checked_add(nb)
+                        .and_then(|end| state.get(at_u..end))
+                    else {
+                        unforwarded[idx] += 1;
+                        continue;
+                    };
+                    if slice.iter().any(Option::is_none) {
+                        unforwarded[idx] += 1;
+                        continue;
+                    }
+                    // Group contiguous byte runs coming from the same store.
+                    let mut runs: Vec<ByteRun> = Vec::with_capacity(nb);
+                    let mut prev_store: Option<(InstId, u8)> = None;
+                    for (dst_off, b_opt) in slice.iter().enumerate() {
+                        let b = b_opt.unwrap();
+                        if let Some((ps, pbi)) = prev_store {
+                            if ps == b.store_id && b.byte_idx == pbi + 1 {
+                                if let Some(last) = runs.last_mut() {
+                                    last.len += 1;
+                                }
+                                prev_store = Some((ps, b.byte_idx));
+                                continue;
+                            }
+                        }
+                        runs.push(ByteRun {
+                            val: b.val,
+                            src_ty: b.src_ty,
+                            src_bytes: b.src_bytes,
+                            src_float: b.src_float,
+                            src_start: b.byte_idx,
+                            dst_start: dst_off as u8,
+                            len: 1,
+                        });
+                        prev_store = Some((b.store_id, b.byte_idx));
+                    }
+                    // Forward byte-level type-puns (`i64 <-> float`, `i8 <-> scalar`, etc.) and
+                    // multi-store byte assemblies while leaving plain same-type exact-offset
+                    // reloads (already handled for single-store slots by `round`, and intentionally
+                    // preserved for multi-store/cell/volatile slots) and single-store integer
+                    // sub-slices (`Shape::Part`) untouched.
+                    let same_type_exact = runs.len() == 1
+                        && runs[0].src_ty == inst.ty
+                        && runs[0].src_bytes == load_bytes
+                        && runs[0].src_start == 0;
+                    let is_type_pun = runs.len() == 1
+                        && runs[0].src_ty != inst.ty
+                        && (load_float || runs[0].src_float || runs[0].src_bytes == 1);
+                    let multi_store = runs.len() > 1;
+                    if !same_type_exact && (is_type_pun || multi_store) {
+                        plans.insert(
+                            i,
+                            ByteForwardPlan {
+                                load_ty: inst.ty,
+                                load_bytes,
+                                load_float,
+                                runs,
+                            },
+                        );
+                    } else {
+                        unforwarded[idx] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if plans.is_empty() {
+        return Ok(None);
+    }
+
+    let mut dead = vec![false; n];
+    for (idx, o) in objects.iter().enumerate() {
+        if eligible[idx] && unforwarded[idx] == 0 {
+            dead[o.inst.index()] = true;
+            for &owned in &o.owned {
+                dead[owned.index()] = true;
+            }
+        }
+    }
+    Ok(Some((plans, dead)))
+}
+
+fn rebuild_byte_forward(
+    body: &Body,
+    parts: &mut ModuleParts,
+    plans: &BTreeMap<InstId, ByteForwardPlan>,
+    dead: &[bool],
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    let i8_ty = parts.types.intern(Type::Int(8), m)?;
+    let i16_ty = parts.types.intern(Type::Int(16), m)?;
+    let i32_ty = parts.types.intern(Type::Int(32), m)?;
+    let i64_ty = parts.types.intern(Type::Int(64), m)?;
+    let int_ty_of = |bytes: u8| -> Result<TypeId, Error> {
+        match bytes {
+            1 => Ok(i8_ty),
+            2 => Ok(i16_ty),
+            4 => Ok(i32_ty),
+            8 => Ok(i64_ty),
+            _ => Err(past_index()),
+        }
+    };
+
+    let mut out = Body::with_capacity(body.insts.len() + plans.len() * 8, body.blocks.len(), m)?;
+    let mut map: Vec<Option<Mapped>> = vec![None; body.insts.len()];
+    let mut orig_in_out: Vec<InstId> = Vec::with_capacity(body.insts.len());
+    // (new_inst_id, is_second_operand, old_inst_id)
+    let mut synth_fixups: Vec<(InstId, bool, InstId)> = Vec::new();
+
+    let emit_cast = |out: &mut Body,
+                     op: CastOp,
+                     src: SynthOp,
+                     ty: TypeId,
+                     fixups: &mut Vec<(InstId, bool, InstId)>,
+                     m: &mut Meter|
+     -> Result<SynthOp, Error> {
+        let v = match src {
+            SynthOp::Old(v) | SynthOp::New(v) => v,
+        };
+        let id = out.push_inst(Inst { ty, kind: InstKind::Cast { op, v } }, m)?;
+        if let SynthOp::Old(Value::Inst(old)) = src {
+            fixups.push((id, false, old));
+        }
+        Ok(SynthOp::New(Value::Inst(id)))
+    };
+
+    let emit_bin = |out: &mut Body,
+                    op: BinOp,
+                    a: SynthOp,
+                    b: SynthOp,
+                    ty: TypeId,
+                    fixups: &mut Vec<(InstId, bool, InstId)>,
+                    m: &mut Meter|
+     -> Result<SynthOp, Error> {
+        let av = match a {
+            SynthOp::Old(v) | SynthOp::New(v) => v,
+        };
+        let bv = match b {
+            SynthOp::Old(v) | SynthOp::New(v) => v,
+        };
+        let id = out.push_inst(
+            Inst {
+                ty,
+                kind: InstKind::BinOp {
+                    op,
+                    flags: IntFlags::NONE,
+                    fmf: FastMath::NONE,
+                    a: av,
+                    b: bv,
+                },
+            },
+            m,
+        )?;
+        if let SynthOp::Old(Value::Inst(old)) = a {
+            fixups.push((id, false, old));
+        }
+        if let SynthOp::Old(Value::Inst(old)) = b {
+            fixups.push((id, true, old));
+        }
+        Ok(SynthOp::New(Value::Inst(id)))
+    };
+
+    for b in body.blocks.ids() {
+        m.tick(1)?;
+        let block = *body
+            .blocks
+            .get(b)
+            .ok_or_else(|| past_index())?;
+        let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| past_index())?);
+        for (i, inst) in body.block_insts(b) {
+            if dead[i.index()] {
+                continue;
+            }
+            if let Some(plan) = plans.get(&i) {
+                let dst_int_ty = int_ty_of(plan.load_bytes)?;
+                let produced: SynthOp = if plan.runs.len() == 1
+                    && plan.runs[0].src_bytes == plan.load_bytes
+                    && plan.runs[0].src_start == 0
+                    && plan.runs[0].len == plan.load_bytes
+                {
+                    let r = plan.runs[0];
+                    if r.src_ty == plan.load_ty {
+                        SynthOp::Old(r.val)
+                    } else {
+                        emit_cast(
+                            &mut out,
+                            CastOp::Bitcast,
+                            SynthOp::Old(r.val),
+                            plan.load_ty,
+                            &mut synth_fixups,
+                            m,
+                        )?
+                    }
+                } else {
+                    let mut acc: Option<SynthOp> = None;
+                    for &r in &plan.runs {
+                        let src_int_ty = int_ty_of(r.src_bytes)?;
+                        let mut cur = SynthOp::Old(r.val);
+                        if r.src_float {
+                            cur = emit_cast(
+                                &mut out,
+                                CastOp::Bitcast,
+                                cur,
+                                src_int_ty,
+                                &mut synth_fixups,
+                                m,
+                            )?;
+                        }
+                        if r.src_start > 0 {
+                            let shift = Value::Const(parts.consts.intern(
+                                Constant {
+                                    ty: src_int_ty,
+                                    value: Const::Int(u64::from(r.src_start) * 8),
+                                },
+                                m,
+                            )?);
+                            cur = emit_bin(
+                                &mut out,
+                                BinOp::LShr,
+                                cur,
+                                SynthOp::New(shift),
+                                src_int_ty,
+                                &mut synth_fixups,
+                                m,
+                            )?;
+                        }
+                        let mask_bits = |len: u8| -> u64 {
+                            if len >= 8 {
+                                u64::MAX
+                            } else {
+                                (1u64 << (u64::from(len) * 8)) - 1
+                            }
+                        };
+                        if r.src_bytes > plan.load_bytes {
+                            cur = emit_cast(
+                                &mut out,
+                                CastOp::Trunc,
+                                cur,
+                                dst_int_ty,
+                                &mut synth_fixups,
+                                m,
+                            )?;
+                            if r.len < plan.load_bytes {
+                                let mask = Value::Const(parts.consts.intern(
+                                    Constant {
+                                        ty: dst_int_ty,
+                                        value: Const::Int(mask_bits(r.len)),
+                                    },
+                                    m,
+                                )?);
+                                cur = emit_bin(
+                                    &mut out,
+                                    BinOp::And,
+                                    cur,
+                                    SynthOp::New(mask),
+                                    dst_int_ty,
+                                    &mut synth_fixups,
+                                    m,
+                                )?;
+                            }
+                        } else if r.src_bytes == plan.load_bytes {
+                            if r.len < plan.load_bytes {
+                                let mask = Value::Const(parts.consts.intern(
+                                    Constant {
+                                        ty: dst_int_ty,
+                                        value: Const::Int(mask_bits(r.len)),
+                                    },
+                                    m,
+                                )?);
+                                cur = emit_bin(
+                                    &mut out,
+                                    BinOp::And,
+                                    cur,
+                                    SynthOp::New(mask),
+                                    dst_int_ty,
+                                    &mut synth_fixups,
+                                    m,
+                                )?;
+                            }
+                        } else {
+                            // r.src_bytes < plan.load_bytes
+                            if r.src_start + r.len < r.src_bytes {
+                                let mask = Value::Const(parts.consts.intern(
+                                    Constant {
+                                        ty: src_int_ty,
+                                        value: Const::Int(mask_bits(r.len)),
+                                    },
+                                    m,
+                                )?);
+                                cur = emit_bin(
+                                    &mut out,
+                                    BinOp::And,
+                                    cur,
+                                    SynthOp::New(mask),
+                                    src_int_ty,
+                                    &mut synth_fixups,
+                                    m,
+                                )?;
+                            }
+                            cur = emit_cast(
+                                &mut out,
+                                CastOp::ZExt,
+                                cur,
+                                dst_int_ty,
+                                &mut synth_fixups,
+                                m,
+                            )?;
+                        }
+                        if r.dst_start > 0 {
+                            let shift = Value::Const(parts.consts.intern(
+                                Constant {
+                                    ty: dst_int_ty,
+                                    value: Const::Int(u64::from(r.dst_start) * 8),
+                                },
+                                m,
+                            )?);
+                            cur = emit_bin(
+                                &mut out,
+                                BinOp::Shl,
+                                cur,
+                                SynthOp::New(shift),
+                                dst_int_ty,
+                                &mut synth_fixups,
+                                m,
+                            )?;
+                        }
+                        acc = Some(match acc {
+                            None => cur,
+                            Some(prev) => emit_bin(
+                                &mut out,
+                                BinOp::Or,
+                                prev,
+                                cur,
+                                dst_int_ty,
+                                &mut synth_fixups,
+                                m,
+                            )?,
+                        });
+                    }
+                    let combined = acc.ok_or_else(past_index)?;
+                    if plan.load_float {
+                        emit_cast(
+                            &mut out,
+                            CastOp::Bitcast,
+                            combined,
+                            plan.load_ty,
+                            &mut synth_fixups,
+                            m,
+                        )?
+                    } else {
+                        combined
+                    }
+                };
+
+                map[i.index()] = Some(match produced {
+                    SynthOp::New(v) => Mapped::New(v),
+                    SynthOp::Old(Value::Inst(old)) => Mapped::OldAlias(old),
+                    SynthOp::Old(other) => Mapped::New(other),
+                });
+                continue;
+            }
+            let new_id = out.push_inst(inst.clone(), m)?;
+            map[i.index()] = Some(Mapped::New(Value::Inst(new_id)));
+            orig_in_out.push(new_id);
+        }
+        let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| past_index())?);
+        out.blocks.push(
+            Block {
+                start,
+                end,
+                name: block.name,
+            },
+            m,
+        )?;
+    }
+
+    let resolve = |mut old: InstId| -> Result<Value, Error> {
+        for _ in 0..=body.insts.len() {
+            match map.get(old.index()).copied().flatten() {
+                Some(Mapped::New(v)) => return Ok(v),
+                Some(Mapped::OldAlias(next)) => old = next,
+                None => return Err(past_index()),
+            }
+        }
+        Err(past_index())
+    };
+
+    for new_id in orig_in_out {
+        let inst = out.insts.get_mut(new_id).ok_or_else(past_index)?;
+        let mut err = None;
+        inst.kind.for_each_value_mut(|v| {
+            if err.is_none() {
+                if let Value::Inst(old) = *v {
+                    match resolve(old) {
+                        Ok(mapped) => *v = mapped,
+                        Err(e) => err = Some(e),
+                    }
+                }
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+
+    for (new_id, is_b, old) in synth_fixups {
+        let resolved = resolve(old)?;
+        let inst = out.insts.get_mut(new_id).ok_or_else(past_index)?;
+        match &mut inst.kind {
+            InstKind::Cast { v, .. } => *v = resolved,
+            InstKind::BinOp { a, b, .. } => {
+                if is_b {
+                    *b = resolved;
+                } else {
+                    *a = resolved;
+                }
+            }
+            _ => return Err(past_index()),
+        }
+    }
+
+    Ok(out)
 }
