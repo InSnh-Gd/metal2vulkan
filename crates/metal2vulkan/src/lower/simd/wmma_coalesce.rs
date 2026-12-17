@@ -368,6 +368,8 @@ struct KPair {
     a: [ValueId; 2],
     b: [ValueId; 2],
     c_in: ValueId,
+    /// Same-block `fpext <64 x f16|bf16> to <64 x f32>` wrappers stripped from `m0`/`m1` A/B.
+    stripped_fpexts: [Option<(ValueId, InstId)>; 4],
 }
 
 /// Canonical pointer decomposition: `(root, dynamic_terms, const_byte_offset)`.
@@ -1499,6 +1501,453 @@ struct RawQuad {
     emit_pos: usize,
     a_direct: Option<([InstId; 4], InstId, DirectMem)>,
     b_direct: Option<([InstId; 4], InstId, DirectMem)>,
+    stripped_fpexts: Vec<(ValueId, InstId)>,
+}
+
+/// Bit-exact check: is IEEE-754 binary32 bit pattern `u` representable losslessly in binary16?
+fn f32_bits_exact_in_f16(u: u32) -> bool {
+    let exp = (u >> 23) & 0xFF;
+    let mant = u & 0x7F_FFFF;
+    if exp == 0 {
+        return mant == 0;
+    }
+    if exp == 0xFF {
+        return mant == 0;
+    }
+    if (113..=142).contains(&exp) {
+        return (mant & 0x1FFF) == 0;
+    }
+    if (103..=112).contains(&exp) {
+        let shift = 113 - exp + 13;
+        return (mant & ((1u32 << shift) - 1)) == 0;
+    }
+    false
+}
+
+/// Bit-exact check: is IEEE-754 binary32 bit pattern `u` representable losslessly in bfloat16?
+fn f32_bits_exact_in_bf16(u: u32) -> bool {
+    let exp = (u >> 23) & 0xFF;
+    let mant = u & 0x7F_FFFF;
+    if exp == 0xFF && mant != 0 {
+        return false;
+    }
+    (u & 0xFFFF) == 0
+}
+
+/// Provenance tag for `fpext`-widened `f32` operands feeding a `simdgroup_matrix` MAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrecisionTag {
+    /// Non-constant provenance: exact `half` (e.g., `fpext half -> float`).
+    Half,
+    /// Non-constant provenance: exact `bfloat` (e.g., `fpext bfloat -> float` or `u16 << 16`).
+    BFloat,
+    /// Constant exact in both `half` and `bfloat` (e.g., `0.0`, `1.0`).
+    ConstBoth,
+    /// Constant exact in `half` only.
+    ConstHalf,
+    /// Constant exact in `bfloat` only.
+    ConstBFloat,
+}
+
+fn classify_f32_const_bits(u: u32) -> Option<PrecisionTag> {
+    match (f32_bits_exact_in_f16(u), f32_bits_exact_in_bf16(u)) {
+        (true, true) => Some(PrecisionTag::ConstBoth),
+        (true, false) => Some(PrecisionTag::ConstHalf),
+        (false, true) => Some(PrecisionTag::ConstBFloat),
+        (false, false) => None,
+    }
+}
+
+fn merge_precision_tag(a: PrecisionTag, b: PrecisionTag) -> Option<PrecisionTag> {
+    use PrecisionTag as P;
+    match (a, b) {
+        (P::Half, P::Half | P::ConstBoth | P::ConstHalf)
+        | (P::ConstBoth | P::ConstHalf, P::Half) => Some(P::Half),
+        (P::BFloat, P::BFloat | P::ConstBoth | P::ConstBFloat)
+        | (P::ConstBoth | P::ConstBFloat, P::BFloat) => Some(P::BFloat),
+        (P::ConstBoth, x) | (x, P::ConstBoth) => Some(x),
+        (P::ConstHalf, P::ConstHalf) => Some(P::ConstHalf),
+        (P::ConstBFloat, P::ConstBFloat) => Some(P::ConstBFloat),
+        _ => None,
+    }
+}
+
+/// Return `Some(Half | BFloat)` if `src` has scalar or vector type `half` / `bfloat`.
+fn fpext_src_16bit_fmt(cx: &SelectCx<'_>, src: Value) -> Option<FloatFmt> {
+    use crate::air::ir::Type as AirType;
+    let ty = cx.value_ty(src)?;
+    let types = cx.entry.module.types();
+    let elem = match types.get(ty)? {
+        AirType::Vector { elem, .. } => types.get(*elem)?,
+        other => other,
+    };
+    match elem {
+        AirType::Half => Some(FloatFmt::Half),
+        AirType::BFloat => Some(FloatFmt::BFloat),
+        _ => None,
+    }
+}
+
+/// Check if an integer value `src` is a left shift by 16 bits (`x << 16`), which guarantees zero
+/// low 16 bits when bitcast to `float` (emulated `bfloat16 -> float` widening).
+fn is_emulated_bf16_shl16(cx: &SelectCx<'_>, src: Value) -> bool {
+    let Value::Inst(id) = src else {
+        return false;
+    };
+    let Some(inst) = cx.body.insts.get(id) else {
+        return false;
+    };
+    matches!(
+        &inst.kind,
+        InstKind::BinOp {
+            op: crate::air::ir::BinOp::Shl,
+            b,
+            ..
+        } if matches!(cx.constant(*b), Some(LoweredConst::Scalar { bits: 16, .. }))
+    )
+}
+
+/// Extract the scalar `Value` at constant vector lane `target_lane` by walking `insertelement`
+/// and `shufflevector` chains (bounded depth).
+fn extract_vec_lane(
+    cx: &SelectCx<'_>,
+    mut v: Value,
+    mut target_lane: u32,
+    depth: u32,
+) -> Option<Value> {
+    use crate::air::ir::Type as AirType;
+    for _ in 0..depth {
+        match v {
+            Value::Inst(id) => {
+                let inst = cx.body.insts.get(id)?;
+                match &inst.kind {
+                    InstKind::InsertElement { vec, elt, idx } => {
+                        let Some(LoweredConst::Scalar { bits, .. }) = cx.constant(*idx) else {
+                            return None;
+                        };
+                        if u32::try_from(bits).ok() == Some(target_lane) {
+                            return Some(*elt);
+                        }
+                        v = *vec;
+                    }
+                    InstKind::ShuffleVector { a, b, mask } => {
+                        let src_lane = (*mask.get(target_lane as usize)?)?;
+                        let a_len = match cx
+                            .value_ty(*a)
+                            .and_then(|t| cx.entry.module.types().get(t))?
+                        {
+                            AirType::Vector { len, .. } => *len,
+                            _ => return None,
+                        };
+                        if src_lane < a_len {
+                            v = *a;
+                            target_lane = src_lane;
+                        } else {
+                            v = *b;
+                            target_lane = src_lane - a_len;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Value::Const(_) => return Some(v),
+            Value::Arg(_) => return None,
+        }
+    }
+    None
+}
+
+/// Prove whether a scalar `float` value `v` (or a constant vector whose `lane_hint` is read) is
+/// losslessly representable in `half` or `bfloat` (e.g. `fpext half|bfloat -> float`, vectorized
+/// `extractelement(fpext)`, `fneg`, `select`, `phi`, or emulated `bfloat` `(u16 << 16)` bitcast).
+fn classify_scalar_f32(
+    cx: &SelectCx<'_>,
+    v: Value,
+    lane_hint: Option<u32>,
+    depth: u32,
+    visited: &mut BTreeSet<InstId>,
+) -> Option<PrecisionTag> {
+    if depth == 0 {
+        return None;
+    }
+    match v {
+        Value::Const(_) => match cx.constant(v)? {
+            LoweredConst::Scalar { bits, .. } => classify_f32_const_bits(bits as u32),
+            LoweredConst::Vector { lanes, .. } => {
+                let idx = lane_hint.unwrap_or(0) as usize;
+                let &bits = lanes.get(idx)?;
+                classify_f32_const_bits(bits as u32)
+            }
+            LoweredConst::Undef(_) => Some(PrecisionTag::ConstBoth),
+            LoweredConst::Composite { .. } => None,
+        },
+        Value::Arg(_) => None,
+        Value::Inst(id) => {
+            if !visited.insert(id) {
+                return Some(PrecisionTag::ConstBoth);
+            }
+            let res = (|| -> Option<PrecisionTag> {
+                let inst = cx.body.insts.get(id)?;
+                match &inst.kind {
+                    InstKind::Cast {
+                        op: crate::air::ir::CastOp::FPExt,
+                        v: src,
+                    } => match fpext_src_16bit_fmt(cx, *src)? {
+                        FloatFmt::Half => Some(PrecisionTag::Half),
+                        FloatFmt::BFloat => Some(PrecisionTag::BFloat),
+                        _ => None,
+                    },
+                    InstKind::Cast {
+                        op: crate::air::ir::CastOp::Bitcast,
+                        v: src,
+                    } if is_emulated_bf16_shl16(cx, *src) => Some(PrecisionTag::BFloat),
+                    InstKind::FNeg { v: src, .. } => {
+                        classify_scalar_f32(cx, *src, lane_hint, depth - 1, visited)
+                    }
+                    InstKind::Select { t, f, .. } => {
+                        let a = classify_scalar_f32(cx, *t, lane_hint, depth - 1, visited)?;
+                        let b = classify_scalar_f32(cx, *f, lane_hint, depth - 1, visited)?;
+                        merge_precision_tag(a, b)
+                    }
+                    InstKind::ExtractElement { vec, idx } => {
+                        if let Value::Inst(vid) = *vec {
+                            if let Some(vinst) = cx.body.insts.get(vid) {
+                                match &vinst.kind {
+                                    InstKind::Cast {
+                                        op: crate::air::ir::CastOp::FPExt,
+                                        v: src,
+                                    } => {
+                                        return match fpext_src_16bit_fmt(cx, *src)? {
+                                            FloatFmt::Half => Some(PrecisionTag::Half),
+                                            FloatFmt::BFloat => Some(PrecisionTag::BFloat),
+                                            _ => None,
+                                        };
+                                    }
+                                    InstKind::FNeg {
+                                        v: Value::Inst(iid),
+                                        ..
+                                    } => {
+                                        if let Some(InstKind::Cast {
+                                            op: crate::air::ir::CastOp::FPExt,
+                                            v: src,
+                                        }) = cx.body.insts.get(*iid).map(|i| &i.kind)
+                                        {
+                                            return match fpext_src_16bit_fmt(cx, *src)? {
+                                                FloatFmt::Half => Some(PrecisionTag::Half),
+                                                FloatFmt::BFloat => Some(PrecisionTag::BFloat),
+                                                _ => None,
+                                            };
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let Some(LoweredConst::Scalar { bits, .. }) = cx.constant(*idx) else {
+                            return None;
+                        };
+                        let lane = u32::try_from(bits).ok()?;
+                        let extracted = extract_vec_lane(cx, *vec, lane, depth - 1)?;
+                        classify_scalar_f32(cx, extracted, Some(lane), depth - 1, visited)
+                    }
+                    InstKind::Phi { incoming, .. } => {
+                        if incoming.is_empty() {
+                            return None;
+                        }
+                        let mut acc = PrecisionTag::ConstBoth;
+                        for &(inc, _) in incoming.iter() {
+                            let t = classify_scalar_f32(cx, inc, lane_hint, depth - 1, visited)?;
+                            acc = merge_precision_tag(acc, t)?;
+                        }
+                        Some(acc)
+                    }
+                    _ => None,
+                }
+            })();
+            visited.remove(&id);
+            res
+        }
+    }
+}
+
+/// Classify an `f32` `<64 x float>` matrix operand `v`, returning `(tag, effective_val,
+/// optional_same_block_fpext_to_strip)`.
+fn classify_f32_mat_operand(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    inst_pos: &BTreeMap<InstId, usize>,
+    v: ValueId,
+    depth: u32,
+    visited: &mut BTreeSet<ValueId>,
+) -> Option<(PrecisionTag, ValueId, Option<(ValueId, InstId)>)> {
+    if depth == 0 {
+        return None;
+    }
+    if !visited.insert(v) {
+        return Some((PrecisionTag::ConstBoth, v, None));
+    }
+    let res = (|| -> Option<(PrecisionTag, ValueId, Option<(ValueId, InstId)>)> {
+        if let Some(val) = const_value_of_id(cx, v) {
+            if let Some(LoweredConst::Vector { lanes, .. }) = cx.constant(val) {
+                let l0 = classify_f32_const_bits(*lanes.first()? as u32)?;
+                let l1 = classify_f32_const_bits(*lanes.get(1)? as u32)?;
+                return Some((merge_precision_tag(l0, l1)?, v, None));
+            }
+            return None;
+        }
+        if let Some(MatrixStrategy::Fill(Fill {
+            diag: false, value, ..
+        })) = matrix_strategy(strategy, v)
+        {
+            let sv = value_of_id(cx, *value)?;
+            let mut svis = BTreeSet::new();
+            let tag = classify_scalar_f32(cx, sv, None, 12, &mut svis)?;
+            return Some((tag, v, None));
+        }
+        let Value::Inst(id) = value_of_id(cx, v)? else {
+            return None;
+        };
+        let inst = cx.body.insts.get(id)?;
+        match &inst.kind {
+            // Pattern A: vector `fpext <64 x half|bfloat> %src to <64 x float>`.
+            InstKind::Cast {
+                op: crate::air::ir::CastOp::FPExt,
+                v: src,
+            } => {
+                let tag = match fpext_src_16bit_fmt(cx, *src)? {
+                    FloatFmt::Half => PrecisionTag::Half,
+                    FloatFmt::BFloat => PrecisionTag::BFloat,
+                    _ => return None,
+                };
+                // Only unwrap to `%src` when the `fpext` lives in the same block so we never
+                // reference an unimported dominating SSA value across block boundaries.
+                if inst_pos.contains_key(&id) {
+                    if let Some(src_id) = cx.values.id(*src) {
+                        return Some((tag, src_id, Some((v, id))));
+                    }
+                }
+                Some((tag, v, None))
+            }
+            InstKind::FNeg { v: src, .. } => {
+                let src_id = cx.values.id(*src)?;
+                let (tag, _, _) =
+                    classify_f32_mat_operand(cx, strategy, inst_pos, src_id, depth - 1, visited)?;
+                Some((tag, v, None))
+            }
+            InstKind::Select { t, f, .. } => {
+                let tid = cx.values.id(*t)?;
+                let fid = cx.values.id(*f)?;
+                let (ta, _, _) =
+                    classify_f32_mat_operand(cx, strategy, inst_pos, tid, depth - 1, visited)?;
+                let (tb, _, _) =
+                    classify_f32_mat_operand(cx, strategy, inst_pos, fid, depth - 1, visited)?;
+                Some((merge_precision_tag(ta, tb)?, v, None))
+            }
+            InstKind::Phi { incoming, .. } => {
+                if incoming.is_empty() {
+                    return None;
+                }
+                let mut acc = PrecisionTag::ConstBoth;
+                for &(inc, _) in incoming.iter() {
+                    let inc_id = cx.values.id(inc)?;
+                    let (t, _, _) = classify_f32_mat_operand(
+                        cx,
+                        strategy,
+                        inst_pos,
+                        inc_id,
+                        depth - 1,
+                        visited,
+                    )?;
+                    acc = merge_precision_tag(acc, t)?;
+                }
+                Some((acc, v, None))
+            }
+            // Pattern B: lane-built `<64 x float>` (`insertelement` / `shufflevector`) whose
+            // active `agx2` cells (lanes 0 and 1) are provably `fpext`ed from `half` or `bfloat`.
+            InstKind::InsertElement { .. } | InstKind::ShuffleVector { .. } => {
+                let l0 = extract_vec_lane(cx, Value::Inst(id), 0, 12)?;
+                let l1 = extract_vec_lane(cx, Value::Inst(id), 1, 12)?;
+                let mut svis0 = BTreeSet::new();
+                let t0 = classify_scalar_f32(cx, l0, Some(0), 12, &mut svis0)?;
+                let mut svis1 = BTreeSet::new();
+                let t1 = classify_scalar_f32(cx, l1, Some(1), 12, &mut svis1)?;
+                Some((merge_precision_tag(t0, t1)?, v, None))
+            }
+            _ => None,
+        }
+    })();
+    visited.remove(&v);
+    res
+}
+
+/// Effective WMMA classification for one `MatrixStrategy::Mac` (native 16-bit OR `fpext`-widened
+/// `half`/`bfloat` -> `float` operands, preserving strict scalar fallback for true `f32` MACs).
+#[derive(Clone, Copy, Debug)]
+struct ResolvedMac {
+    fmt: WmmaFormat,
+    eff_a: ValueId,
+    eff_b: ValueId,
+    stripped_fpexts: [Option<(ValueId, InstId)>; 2],
+}
+
+fn resolve_wmma_mac(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    inst_pos: &BTreeMap<InstId, usize>,
+    m: &Mac,
+    features: &BTreeSet<VkFeature>,
+) -> Option<ResolvedMac> {
+    if let Some(fmt) = WmmaFormat::of_mac(m) {
+        return fmt.supported_by(features).then_some(ResolvedMac {
+            fmt,
+            eff_a: m.operands[0],
+            eff_b: m.operands[1],
+            stripped_fpexts: [None, None],
+        });
+    }
+    let [Cell::Float(ac), Cell::Float(bc), Cell::Float(cc)] = m.cells else {
+        return None;
+    };
+    if cc != m.result {
+        return None;
+    }
+    let resolve_side = |cell: FloatFmt,
+                        op: ValueId|
+     -> Option<(PrecisionTag, ValueId, Option<(ValueId, InstId)>)> {
+        match cell {
+            FloatFmt::Half => Some((PrecisionTag::Half, op, None)),
+            FloatFmt::BFloat => Some((PrecisionTag::BFloat, op, None)),
+            FloatFmt::F32 => {
+                let mut vis = BTreeSet::new();
+                classify_f32_mat_operand(cx, strategy, inst_pos, op, 8, &mut vis)
+            }
+            FloatFmt::F64 => None,
+        }
+    };
+    let (ta, eff_a, strip_a) = resolve_side(ac, m.operands[0])?;
+    let (tb, eff_b, strip_b) = resolve_side(bc, m.operands[1])?;
+    let unified = merge_precision_tag(ta, tb)?;
+    let ab_fmt = match unified {
+        PrecisionTag::Half => FloatFmt::Half,
+        PrecisionTag::BFloat => FloatFmt::BFloat,
+        // Require at least one real 16-bit / `fpext` provenance (never guess on pure constants).
+        PrecisionTag::ConstBoth | PrecisionTag::ConstHalf | PrecisionTag::ConstBFloat => {
+            return None;
+        }
+    };
+    let fmt = match (ab_fmt, m.result) {
+        (FloatFmt::Half, FloatFmt::F32) => WmmaFormat::F16ToF32,
+        (FloatFmt::Half, FloatFmt::Half) => WmmaFormat::F16ToF16,
+        (FloatFmt::BFloat, FloatFmt::F32) => WmmaFormat::BF16ToF32,
+        (FloatFmt::BFloat, FloatFmt::BFloat) => WmmaFormat::BF16ToBF16,
+        _ => return None,
+    };
+    fmt.supported_by(features).then_some(ResolvedMac {
+        fmt,
+        eff_a,
+        eff_b,
+        stripped_fpexts: [strip_a, strip_b],
+    })
 }
 
 /// Match `2×2` grids of `KPair`s inside one basic block `block`, preferring geometrically
@@ -1521,7 +1970,7 @@ fn extract_block_quads(
     }
 
     // Step 1: Collect all uniform, WMMA-eligible `MatrixStrategy::Mac` instructions in `block`.
-    let mut mac_map: BTreeMap<ValueId, (InstId, usize, WmmaFormat, Mac)> = BTreeMap::new();
+    let mut mac_map: BTreeMap<ValueId, (InstId, usize, ResolvedMac, Mac)> = BTreeMap::new();
     let mut mac_order: Vec<ValueId> = Vec::new();
     for (pos, &id) in b_insts.iter().enumerate() {
         let Some(v) = cx.values.inst(id) else {
@@ -1533,13 +1982,10 @@ fn extract_block_quads(
         let Some(MatrixStrategy::Mac(m)) = matrix_strategy(strategy, v) else {
             continue;
         };
-        let Some(fmt) = WmmaFormat::of_mac(m) else {
+        let Some(resolved) = resolve_wmma_mac(cx, strategy, &inst_pos, m, features) else {
             continue;
         };
-        if !fmt.supported_by(features) {
-            continue;
-        }
-        mac_map.insert(v, (id, pos, fmt, *m));
+        mac_map.insert(v, (id, pos, resolved, *m));
         mac_order.push(v);
     }
     if mac_order.len() < 8 {
@@ -1553,17 +1999,17 @@ fn extract_block_quads(
         if paired.contains(&v1) {
             continue;
         }
-        let Some(&(id1, pos1, fmt1, m1)) = mac_map.get(&v1) else {
+        let Some(&(id1, pos1, res1, m1)) = mac_map.get(&v1) else {
             continue;
         };
         let v0 = m1.operands[2];
         if paired.contains(&v0) {
             continue;
         }
-        let Some(&(id0, _pos0, fmt0, m0)) = mac_map.get(&v0) else {
+        let Some(&(id0, _pos0, res0, m0)) = mac_map.get(&v0) else {
             continue;
         };
-        if fmt0 != fmt1 {
+        if res0.fmt != res1.fmt {
             continue;
         }
         // `m0`'s intermediate result must ONLY feed `m1`.
@@ -1580,10 +2026,16 @@ fn extract_block_quads(
             m1_inst: id1,
             m1_val: v1,
             m1_pos: pos1,
-            fmt: fmt1,
-            a: [m0.operands[0], m1.operands[0]],
-            b: [m0.operands[1], m1.operands[1]],
+            fmt: res1.fmt,
+            a: [res0.eff_a, res1.eff_a],
+            b: [res0.eff_b, res1.eff_b],
             c_in: m0.operands[2],
+            stripped_fpexts: [
+                res0.stripped_fpexts[0],
+                res0.stripped_fpexts[1],
+                res1.stripped_fpexts[0],
+                res1.stripped_fpexts[1],
+            ],
         });
     }
     if k_pairs.len() < 4 {
@@ -1759,6 +2211,14 @@ fn extract_block_quads(
                 let a_vals = [ar0[0], ar0[1], ar1[0], ar1[1]];
                 let b_vals = [bc0[0], bc1[0], bc0[1], bc1[1]];
                 let c_vals = q_kps.map(|kp| kp.c_in);
+                let mut stripped_fpexts = Vec::new();
+                for kp in &q_kps {
+                    for item in kp.stripped_fpexts.into_iter().flatten() {
+                        if !stripped_fpexts.contains(&item) {
+                            stripped_fpexts.push(item);
+                        }
+                    }
+                }
                 quads.push(RawQuad {
                     block,
                     fmt,
@@ -1771,6 +2231,7 @@ fn extract_block_quads(
                     emit_pos,
                     a_direct: *a_dl,
                     b_direct: *b_dl,
+                    stripped_fpexts,
                 });
             }
         }
@@ -1987,10 +2448,11 @@ pub(crate) fn plan(
             idx
         };
 
-    // Keep track of which instructions are used by planned direct loads/fills so we only suppress
-    // those with zero remaining scalar users.
+    // Keep track of which instructions are used by planned direct loads/fills/fpexts so we only
+    // suppress those with zero remaining scalar users.
     let mut planned_direct_load_vals: BTreeSet<ValueId> = BTreeSet::new();
     let mut planned_fill_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut planned_stripped_fpexts: BTreeSet<(ValueId, InstId)> = BTreeSet::new();
 
     for ch in chains {
         let (Some(&head_i), Some(&tail_i)) = (ch.first(), ch.last()) else {
@@ -2274,6 +2736,7 @@ pub(crate) fn plan(
             let Some(q) = raw_quads.get(qi) else {
                 continue;
             };
+            planned_stripped_fpexts.extend(q.stripped_fpexts.iter().copied());
             let a_src = match q.a_direct {
                 Some(dl) => {
                     for &v in &q.a_vals {
@@ -2391,6 +2854,7 @@ pub(crate) fn plan(
         &uses,
         &planned_direct_load_vals,
         &planned_fill_vals,
+        &planned_stripped_fpexts,
     );
 
     // 8. Activate Vulkan Memory Model (`CooperativeMatrixKHR` mandates `VulkanMemoryModel`!).
@@ -2649,6 +3113,7 @@ fn finalize_plan_indices(
     uses: &BTreeMap<ValueId, Vec<(BlockId, InstId)>>,
     planned_direct_load_vals: &BTreeSet<ValueId>,
     planned_fill_vals: &BTreeSet<ValueId>,
+    planned_stripped_fpexts: &BTreeSet<(ValueId, InstId)>,
 ) {
     // 1. Triggers and guaranteed-suppressed instructions (`m0`, `m1`, `DirectStore`, `LoopAcc` phis).
     for (qi, q) in plan.quads.iter().enumerate() {
@@ -2717,8 +3182,36 @@ fn finalize_plan_indices(
         }
     }
 
-    // 3. Suppress `Load8x8` and `Fill` instructions ONLY when all of their uses are WMMA-consumed
-    //    and none of them are needed as `<64 x T>` `StagedLds` operands.
+    // 3a. Suppress stripped `fpext <64 x f16|bf16> to <64 x f32>` instructions first when all of
+    //     their uses are WMMA-consumed so their underlying `Load8x8` instructions can also be
+    //     suppressed cleanly in step 3b.
+    let mut fpexts_to_suppress = Vec::new();
+    for &(fv, fid) in planned_stripped_fpexts {
+        if staged_vals.contains(&fv) {
+            continue;
+        }
+        let all_consumed = uses
+            .get(&fv)
+            .is_some_and(|u| u.iter().all(|&(_, uid)| is_wmma_consumed(uid)));
+        if all_consumed {
+            fpexts_to_suppress.push(fid);
+        }
+    }
+    plan.suppressed_insts.extend(fpexts_to_suppress);
+
+    // 3b. Suppress `Load8x8` and `Fill` instructions ONLY when all of their uses are WMMA-consumed
+    //     and none of them are needed as `<64 x T>` `StagedLds` operands.
+    let is_wmma_consumed_after_fpext = |uid: InstId| -> bool {
+        if plan.suppressed_insts.contains(&uid)
+            || plan.quad_at.contains_key(&uid)
+            || plan.store_at.contains_key(&uid)
+        {
+            return true;
+        }
+        cx.values
+            .inst(uid)
+            .is_some_and(|v| plan.suppressed_phis.contains(&v))
+    };
     let mut to_suppress = Vec::new();
     for &v in planned_direct_load_vals
         .iter()
@@ -2732,7 +3225,7 @@ fn finalize_plan_indices(
         };
         let all_consumed = uses
             .get(&v)
-            .is_some_and(|u| u.iter().all(|&(_, uid)| is_wmma_consumed(uid)));
+            .is_some_and(|u| u.iter().all(|&(_, uid)| is_wmma_consumed_after_fpext(uid)));
         if all_consumed {
             to_suppress.push(id);
         }
