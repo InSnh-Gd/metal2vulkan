@@ -218,7 +218,9 @@ pub(crate) fn unbound(e: &air::Entry, memory: &MemoryPlan) -> Unbound {
                             out.add(true, true);
                             out.handles = true;
                         }
-                        AirIntrinsic::Intersect(_) => out = Unbound::ALL,
+                        AirIntrinsic::Intersect(_) | AirIntrinsic::RayQuery(_) => {
+                            out = Unbound::ALL
+                        }
                         // An asynchronous copy writes one side and reads the other; any other
                         // intrinsic given such a pointer may only read through it.
                         AirIntrinsic::AsyncCopy(_) => out.add(buffers, buffers),

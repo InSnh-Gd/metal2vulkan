@@ -203,6 +203,8 @@ pub enum ConvOp {
     FConvert,
     /// Integer to `PhysicalStorageBuffer` pointer.
     ConvertUToPtr,
+    /// 64-bit integer or `uvec2` device address to `OpTypeAccelerationStructureKHR`.
+    ConvertUToAccelerationStructure,
     Bitcast,
 }
 
@@ -219,6 +221,7 @@ impl ConvOp {
             ConvOp::SConvert => Op::SConvert,
             ConvOp::FConvert => Op::FConvert,
             ConvOp::ConvertUToPtr => Op::ConvertUToPtr,
+            ConvOp::ConvertUToAccelerationStructure => Op::ConvertUToAccelerationStructureKHR,
             ConvOp::Bitcast => Op::Bitcast,
         }
     }

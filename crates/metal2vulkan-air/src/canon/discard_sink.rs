@@ -157,7 +157,7 @@ fn has_side_effect(kind: &InstKind) -> bool {
                         | crate::intrinsics::TexOp::Write
                         | crate::intrinsics::TexOp::WriteImageblockSlice
                 ),
-                AirIntrinsic::Sync(_) => true,
+                AirIntrinsic::Sync(_) | AirIntrinsic::RayQuery(_) => true,
                 _ => false,
             },
             Callee::Llvm { op, .. } => matches!(

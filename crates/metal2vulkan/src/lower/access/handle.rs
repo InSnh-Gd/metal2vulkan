@@ -124,11 +124,14 @@ pub enum HandleOperand {
     /// The null handle of an argument buffer's sampler under the identity domains: the nil
     /// resource ID, a `uvec2` of zeros ([`emit_identity_sampler`]).
     NullId,
+    /// The null handle of a ray-tracing acceleration structure or intersection table under the
+    /// identity domains: a 64-bit zero device address.
+    NullAddress,
 }
 
 impl HandleOperand {
-    /// The handle in the open block: a `u32` handle index, or for [`HandleOperand::NullId`] the
-    /// `uvec2` nil resource ID.
+    /// The handle in the open block: a `u32` handle index, `uvec2` for [`HandleOperand::NullId`],
+    /// or `u64` zero for [`HandleOperand::NullAddress`].
     pub fn emit(self, cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
         match self {
             HandleOperand::Value(v) => cx.operand(fb, v),
@@ -140,6 +143,7 @@ impl HandleOperand {
                     .constant(crate::spirv::ir::Constant::Null { ty })?;
                 fb.module().const_value(zero)
             }
+            HandleOperand::NullAddress => super::psb::k64(fb, 0),
         }
     }
 }
@@ -168,10 +172,12 @@ fn identity_sampler(cx: &SelectCx<'_>, v: Value) -> bool {
 }
 
 /// The representation of handle word `v` ([`is_word`]): an argument buffer's sampler's resource
-/// ID ([`IDENTITY_SAMPLER_ID`]), every other word's handle index.
+/// ID ([`IDENTITY_SAMPLER_ID`]), a device-address handle ([`DemoteTy::Address`]), every other
+/// word's handle index.
 pub fn word_repr(cx: &SelectCx<'_>, v: Value) -> DemoteTy {
     match member_word(&cx.families.access, v) {
         Some(HandleClass::Sampler) => IDENTITY_SAMPLER_ID,
+        Some(c) if address_class(c) => DemoteTy::Address,
         _ => DemoteTy::HandleIndex,
     }
 }
@@ -224,6 +230,9 @@ pub enum HandleStrategy {
     /// integer so loaded: the null handle, as the zero a load there reads; no memory is read.
     /// Where it meets an argument buffer's sampler, held as its resource ID, it is the nil ID.
     NullLoad,
+    /// An acceleration structure or intersection function table handle loaded from an argument
+    /// buffer or device memory: its 64-bit device address.
+    AddressLoad(Box<IdLoad>),
     /// Storing a texture or sampler handle's 8-byte `gpuResourceID` (`uvec2`) into a device
     /// buffer (e.g. writing a runtime sampler/texture into an argument buffer).
     Store {
@@ -316,6 +325,7 @@ impl HandleStrategy {
                 a.reach(slots).qualify("access.handle.sampler_lookup")
             }
             HandleStrategy::NullLoad => "access.handle.null_load".into(),
+            HandleStrategy::AddressLoad(a) => a.reach(slots).qualify("access.handle.address_load"),
             HandleStrategy::Store { to, .. } => to.reach(slots).qualify("access.handle.store"),
         }
     }
@@ -335,6 +345,7 @@ impl HandleStrategy {
                 LOOKUP_CALL_WORDS.saturating_add(a.words())
             }
             HandleStrategy::NullLoad => 2,
+            HandleStrategy::AddressLoad(a) => a.words(),
             HandleStrategy::Store { to, val } => {
                 let extra = match val {
                     StoreId::Switch { slots, .. } => 16u32.saturating_mul(slots.len() as u32),
@@ -346,16 +357,29 @@ impl HandleStrategy {
     }
 }
 
-/// Whether this module lowers handles of `class` (textures and samplers; the other classes are
-/// refused by their families' routes).
-fn lowered_class(class: HandleClass) -> bool {
+/// Whether `class` is a texture or sampler handle (held as a handle index or resource ID).
+fn is_table_class(class: HandleClass) -> bool {
     matches!(class, HandleClass::Texture | HandleClass::Sampler)
 }
 
-/// The class of handle value `v`, if it is a texture or sampler handle.
+/// Whether `class` is a ray-tracing handle represented as a 64-bit device address under the
+/// identity domains.
+pub(crate) fn address_class(class: HandleClass) -> bool {
+    matches!(
+        class,
+        HandleClass::AccelerationStructure | HandleClass::IntersectionTable
+    )
+}
+
+/// Whether this module lowers handles of `class` under `cx`.
+fn lowered_class(cx: &SelectCx<'_>, class: HandleClass) -> bool {
+    is_table_class(class) || (super::identity(cx.profile) && address_class(class))
+}
+
+/// The class of handle value `v`, if this module lowers it.
 fn handle_class(cx: &SelectCx<'_>, v: Value) -> Option<HandleClass> {
     match cx.memory.repr(v)? {
-        Repr::Handle { class, .. } if lowered_class(class) => Some(class),
+        Repr::Handle { class, .. } if lowered_class(cx, class) => Some(class),
         _ => None,
     }
 }
@@ -363,7 +387,7 @@ fn handle_class(cx: &SelectCx<'_>, v: Value) -> Option<HandleClass> {
 /// The class of texture- or sampler-array pointer `v`.
 fn array_class(cx: &SelectCx<'_>, v: Value) -> Option<HandleClass> {
     match cx.memory.repr(v)? {
-        Repr::HandleArray { class } if lowered_class(class) => Some(class),
+        Repr::HandleArray { class } if is_table_class(class) => Some(class),
         _ => None,
     }
 }
@@ -378,10 +402,23 @@ fn null_constant(cx: &SelectCx<'_>, v: Value) -> bool {
     )
 }
 
-/// The domain of handle value `v` of class `class` (texture or sampler only): whether its
-/// static candidates are one, or a heap handle ([`domain_kind`]).
+/// Whether `v` is a handle instruction whose only root is `Root::Null` (such as
+/// `air.get_null_intersection_function_table`).
+fn is_null_roots(cx: &SelectCx<'_>, v: Value) -> bool {
+    matches!(
+        cx.memory.repr(v),
+        Some(Repr::Handle { cands, .. })
+            if cx
+                .memory
+                .roots(cands)
+                .iter()
+                .all(|r| *r == crate::memory::provenance::Root::Null)
+    )
+}
+
+/// The domain of handle value `v` of lowered class `class`.
 fn handle_domain(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<DomainKind, Error> {
-    if !lowered_class(class) {
+    if !lowered_class(cx, class) {
         return Err(refuse(AccessCause::HandleClass));
     }
     domain_kind(cx, v, class)
@@ -420,7 +457,7 @@ fn static_candidates(
     class: HandleClass,
     m: &mut Meter,
 ) -> Result<Vec<Candidate>, Error> {
-    if !lowered_class(class) {
+    if !is_table_class(class) {
         return Err(refuse(AccessCause::HandleClass));
     }
     handles::candidates(cx.entry, cx.memory, v, class, m)
@@ -428,12 +465,27 @@ fn static_candidates(
 
 /// Handle operand `v` of a handle-valued instruction of class `class`.
 fn handle_operand(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<HandleOperand, Error> {
+    if address_class(class) {
+        if !super::identity(cx.profile) {
+            return Err(refuse());
+        }
+        if null_constant(cx, v) || is_null_roots(cx, v) {
+            return Ok(HandleOperand::NullAddress);
+        }
+        if cx.param(v).is_some() || handle_class(cx, v) != Some(class) {
+            return Err(refuse());
+        }
+        if handle_domain(cx, v, class)? != DomainKind::Heap {
+            return Err(refuse());
+        }
+        return Ok(HandleOperand::Value(operand(cx, v)?));
+    }
     if null_constant(cx, v) {
         return Ok(HandleOperand::Const(NULL_HANDLE));
     }
     if matches!(v, Value::Const(_)) {
         // A constexpr sampler's address.
-        if !lowered_class(class) {
+        if !is_table_class(class) {
             return Err(refuse(AccessCause::HandleClass));
         }
         let cands = handles::value_candidates(cx.entry, &cx.memory.abi, v, class)
@@ -450,8 +502,8 @@ fn handle_operand(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<Han
     Ok(HandleOperand::Value(operand(cx, v)?))
 }
 
-/// The lowered representation of a handle (a `u32` handle index) or a handle-array offset (a
-/// `u32` byte offset), `None` for any other value.
+/// The lowered representation of a handle (a `u32` handle index, `uvec2` sampler ID, or `u64`
+/// device address) or a handle-array offset (a `u32` byte offset), `None` for any other value.
 pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
     if array_class(cx, v).is_some() {
         return Ok(Some(DemoteTy::ArenaOffset));
@@ -460,6 +512,12 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, 
         return Ok(None);
     };
     handle_domain(cx, v, class)?;
+    if address_class(class) {
+        if super::phis::incoming(cx, v)?.is_some_and(|i| i.not_null) {
+            return Err(refuse(AccessCause::ConstantOperand));
+        }
+        return Ok(Some(DemoteTy::Address));
+    }
     // A phi's incoming constant is a handle only with exactly one candidate of the phi's class
     // ([`plan_phi_constants`]).
     let planned = matches!(v, Value::Inst(p) if cx.families.access.constant_phis.contains(&p));
@@ -1071,6 +1129,9 @@ pub fn select(
                     Table::Samplers,
                     m,
                 )?)),
+                Some(c) if address_class(c) => {
+                    HandleStrategy::AddressLoad(Box::new(lookup_address(cx, *ptr, *align, m)?))
+                }
                 _ => return Err(refuse(AccessCause::HandleUse)),
             }
         }
@@ -1087,21 +1148,23 @@ pub fn select(
             volatile: false,
             atomic: None,
             ..
-        } if result == Some(HandleClass::Texture)
-            && handle_domain(cx, here, HandleClass::Texture)? == DomainKind::Heap =>
-        {
-            HandleStrategy::Lookup(Box::new(lookup(cx, *ptr, *align, Table::Handles, m)?))
-        }
-        InstKind::Load {
-            ptr,
-            align,
-            volatile: false,
-            atomic: None,
-            ..
-        } if result == Some(HandleClass::Sampler)
-            && handle_domain(cx, here, HandleClass::Sampler)? == DomainKind::Heap =>
-        {
-            HandleStrategy::SamplerLookup(Box::new(lookup(cx, *ptr, *align, Table::Samplers, m)?))
+        } if matches!(result, Some(c) if handle_domain(cx, here, c)? == DomainKind::Heap) => {
+            match result {
+                Some(HandleClass::Texture) => {
+                    HandleStrategy::Lookup(Box::new(lookup(cx, *ptr, *align, Table::Handles, m)?))
+                }
+                Some(HandleClass::Sampler) => HandleStrategy::SamplerLookup(Box::new(lookup(
+                    cx,
+                    *ptr,
+                    *align,
+                    Table::Samplers,
+                    m,
+                )?)),
+                Some(c) if address_class(c) => {
+                    HandleStrategy::AddressLoad(Box::new(lookup_address(cx, *ptr, *align, m)?))
+                }
+                _ => return Err(refuse()),
+            }
         }
         // A handle loaded through a buffer pointer that can only be null, or the integer round
         // trip of such a load: provenance makes it the null handle alone.
@@ -1140,7 +1203,7 @@ pub fn select(
             volatile: false,
             atomic: None,
         } if matches!(cx.memory.repr(*ptr), Some(Repr::BufPtr { .. }))
-            && handle_class(cx, *val).is_some() =>
+            && handle_class(cx, *val).is_some_and(is_table_class) =>
         {
             let class = handle_class(cx, *val).ok_or_else(|| refuse(AccessCause::HandleUse))?;
             store_identity_handle(cx, *val, *ptr, *align, class, m)?
@@ -1200,7 +1263,12 @@ fn lookup(
             Path::Bytes
         },
     };
-    let access = match cx.memory.repr(ptr) {
+    id_load(cx, ptr, leaf, m)
+}
+
+/// Build a static-slot or wide-BDA [`IdLoad`] of 8-byte `leaf` through `ptr`.
+fn id_load(cx: &mut SelectCx<'_>, ptr: Value, leaf: Leaf, m: &mut Meter) -> Result<IdLoad, Error> {
+    Ok(match cx.memory.repr(ptr) {
         // A nested argument buffer's member: its address was loaded from memory.
         Some(Repr::BufPtr { wide: true, .. }) => IdLoad::Wide(WideAccess {
             ptr: super::dynamic::plan_deref(cx, ptr)?,
@@ -1222,8 +1290,42 @@ fn lookup(
                 (null, false, false),
             )?)
         }
+    })
+}
+
+/// A 64-bit device-address load of an acceleration structure or intersection function table
+/// handle through argument-buffer or device-buffer pointer `ptr`.
+fn lookup_address(
+    cx: &mut SelectCx<'_>,
+    ptr: Value,
+    align: Option<crate::air::ir::Align>,
+    m: &mut Meter,
+) -> Result<IdLoad, Error> {
+    if !cx.profile.fields().leaf.int64 {
+        return Err(Unsupported::needs(
+            Feature::RayTracing,
+            crate::error::Capability::Feature(crate::device::VkFeature::ShaderInt64),
+        )
+        .into());
+    }
+    let bytes = align.map_or(1, |a| a.bytes());
+    handles::member_access(cx.entry, cx.memory, cx.body, ptr, bytes, m)?;
+    let leaf = Leaf {
+        form: Form {
+            held: Held::Int {
+                bits: 64,
+                container: 64,
+            },
+            lanes: 1,
+        },
+        bytes: 8,
+        path: if bytes >= 4 {
+            Path::Aligned
+        } else {
+            Path::Bytes
+        },
     };
-    Ok(access)
+    id_load(cx, ptr, leaf, m)
 }
 
 /// The words of a heap handle load besides its id's access: the id's two words and their
@@ -1285,22 +1387,13 @@ pub fn emit(
             fb.binary(BinOp::IAdd, base, delta)?
         }
         HandleStrategy::Lookup(a) | HandleStrategy::SamplerLookup(a) => {
-            let id = match a.as_ref() {
-                IdLoad::Static(a) => {
-                    let p = cx.operand(fb, a.ptr)?;
-                    let m = fb.composite_extract(p, &[1])?;
-                    super::emit::access_at(cx, fb, a, p, m, None)?
-                }
-                IdLoad::Wide(a) => super::dynamic::wide_access(cx, fb, a, None)?,
-            };
-            let Some(id) = id else {
-                return Err(cx.fail("a resource-id load without a value"));
-            };
+            let id = emit_id_load(cx, fb, a)?;
             return match s {
                 HandleStrategy::SamplerLookup(_) => emit_identity_sampler(cx, fb, vid, id),
                 _ => emit_identity_handle(cx, fb, vid, id),
             };
         }
+        HandleStrategy::AddressLoad(a) => emit_id_load(cx, fb, a)?,
         HandleStrategy::Store { to, val } => {
             let id = emit_store_id(cx, fb, val)?;
             match to.as_ref() {
@@ -1318,6 +1411,19 @@ pub fn emit(
     };
     cx.define(vid, r);
     Ok(())
+}
+
+/// Emit an [`IdLoad`] read and return its loaded value.
+fn emit_id_load(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &IdLoad) -> BResult<SValue> {
+    let id = match a {
+        IdLoad::Static(a) => {
+            let p = cx.operand(fb, a.ptr)?;
+            let m = fb.composite_extract(p, &[1])?;
+            super::emit::access_at(cx, fb, a, p, m, None)?
+        }
+        IdLoad::Wide(a) => super::dynamic::wide_access(cx, fb, a, None)?,
+    };
+    id.ok_or_else(|| cx.fail("a resource-id load without a value"))
 }
 
 /// Emit the `uvec2` `gpuResourceID` value stored by [`HandleStrategy::Store`].
@@ -1624,7 +1730,7 @@ fn target(
     m: &mut Meter,
 ) -> Result<HandleTarget, Error> {
     if null_constant(cx, v) {
-        if !lowered_class(class) {
+        if !is_table_class(class) {
             return Err(refuse(AccessCause::HandleClass));
         }
         return Ok(HandleTarget::Null);

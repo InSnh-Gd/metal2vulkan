@@ -46,6 +46,7 @@ mod math;
 mod matrix;
 mod mesh;
 mod objects;
+mod ray_query;
 mod sig;
 mod simd;
 mod stage;
@@ -75,6 +76,7 @@ pub use objects::{
     AccelerationStructure, AsyncCopy, CommandStage, FunctionTable, IndirectCommand, RenderState,
     Tensor, TensorElem,
 };
+pub use ray_query::{RqBuiltin, RqOp};
 #[cfg(test)]
 pub use sig::ImmKind;
 pub use sig::{HandleKind, ImageDim, ImageShape, Immediates, Operand, Signature};
@@ -162,6 +164,8 @@ pub enum AirIntrinsic {
     /// `air.is_{device,thread,threadgroup}_pointer`: which address space a generic pointer points
     /// into (MSL 4.1).
     PointerSpace(PointerSpace),
+    /// Internal ray-query step produced by `canon::intersect_link`.
+    RayQuery(RqOp),
 }
 
 impl AirIntrinsic {
@@ -273,6 +277,7 @@ impl AirIntrinsic {
             AirIntrinsic::Mesh(m) => m.signature(),
             AirIntrinsic::VectorData(v) => v.signature(),
             AirIntrinsic::PointerSpace(p) => p.signature(),
+            AirIntrinsic::RayQuery(rq) => rq.signature(),
         }
     }
 

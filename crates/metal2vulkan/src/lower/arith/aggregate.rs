@@ -181,8 +181,12 @@ fn static_handle(cx: &SelectCx<'_>, at: InstId) -> Result<Option<u32>, Error> {
         {
             class
         }
-        // A handle of another class (an acceleration structure, a function table, a command
-        // buffer, a pipeline state, ...) is not followed out of an aggregate.
+        Some(Repr::Handle {
+            class: HandleClass::AccelerationStructure | HandleClass::IntersectionTable,
+            ..
+        }) => return Ok(None),
+        // A handle of another class (a function table, a command buffer, a pipeline state, ...)
+        // is not followed out of an aggregate.
         Some(Repr::Handle { .. }) => {
             return Err(Unsupported::access(AccessCause::HandleClass).into())
         }

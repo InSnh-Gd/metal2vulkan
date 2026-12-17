@@ -151,6 +151,10 @@ enum EntrySource {
     /// Visible function `index` the module exports (`!air.visible`, `AirAbi::visible_functions`
     /// order): linked into pipelines, never compiled as a stage.
     Visible { index: u32 },
+    /// Intersection function `index` the module exports (`!air.intersection`,
+    /// `AirAbi::intersection_functions` order): linked into ray-tracing pipelines, never compiled
+    /// as a standalone stage.
+    Intersection { index: u32 },
 }
 
 /// The container tags of a metallib function that its compile cross-checks, and those Metal
@@ -604,7 +608,9 @@ fn from_decoded_inner(
             raw_flag: c.flag.map(u8::from),
         })
         .collect();
-    let mut functions = Vec::with_capacity(abi.entries.len() + abi.visible_functions.len());
+    let mut functions = Vec::with_capacity(
+        abi.entries.len() + abi.visible_functions.len() + abi.intersection_functions.len(),
+    );
     for (index, e) in (0u32..).zip(&abi.entries) {
         let entry = FunctionEntry {
             name: e.name.to_string(),
@@ -625,22 +631,43 @@ fn from_decoded_inner(
         };
         functions.push((entry, 0..bytes.len()));
     }
-    // The visible functions, by their symbol: the name a visible-function reference links.
-    for (index, v) in (0u32..).zip(&abi.visible_functions) {
+    // Visible and intersection functions, by symbol: the names linked pipelines resolve.
+    for (index, func, stage, source) in abi
+        .visible_functions
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            (
+                i,
+                v.func,
+                FunctionStage::Visible,
+                EntrySource::Visible { index: i as u32 },
+            )
+        })
+        .chain(abi.intersection_functions.iter().enumerate().map(|(i, v)| {
+            (
+                i,
+                v.func,
+                FunctionStage::Intersection,
+                EntrySource::Intersection { index: i as u32 },
+            )
+        }))
+    {
+        let _ = index;
         let symbol = decoded
             .module
-            .func(v.func)
+            .func(func)
             .and_then(|f| decoded.module.symbols().get(f.name))
-            .ok_or_else(|| invariant("a visible function outside its module"))?;
+            .ok_or_else(|| invariant("a visible or intersection function outside its module"))?;
         let entry = FunctionEntry {
             name: String::from_utf8_lossy(symbol).into_owned(),
-            stage: FunctionStage::Visible,
+            stage,
             air_hash: hash,
             constants: constants.clone(),
             // Placed by `Library::split`.
             module: 0,
             bitcode: 0..0,
-            source: EntrySource::Visible { index },
+            source,
             post_tessellation: false,
         };
         functions.push((entry, 0..bytes.len()));
@@ -818,7 +845,9 @@ impl Function {
                 &tags.vertex_attribute_types,
                 tags.tessellation.as_deref(),
             ),
-            EntrySource::Visible { .. } => Ok(crate::reflection::visible_properties()),
+            EntrySource::Visible { .. } | EntrySource::Intersection { .. } => {
+                Ok(crate::reflection::visible_properties())
+            }
             EntrySource::Module { index } => {
                 let bitcode = self.bitcode();
                 let mut m = Meter::new(budget);
@@ -889,7 +918,9 @@ impl Function {
                 return crate::reflection::metallib_constants(&tags.constants);
             }
             _ if e.constants.is_empty() => return Ok(BTreeMap::new()),
-            EntrySource::Module { index } | EntrySource::Visible { index } => *index,
+            EntrySource::Module { index }
+            | EntrySource::Visible { index }
+            | EntrySource::Intersection { index } => *index,
         };
         let bitcode = self.bitcode();
         crate::pipeline::compile::guarded(|| {
@@ -900,6 +931,9 @@ impl Function {
                 EntrySource::Visible { .. } => {
                     i.and_then(|i| abi.visible_functions.get(i)).map(|v| v.func)
                 }
+                EntrySource::Intersection { .. } => i
+                    .and_then(|i| abi.intersection_functions.get(i))
+                    .map(|v| v.func),
                 _ => i.and_then(|i| abi.entries.get(i)).map(|ep| ep.func),
             }
             .ok_or_else(|| invariant("a library function outside its module"))?;
@@ -927,12 +961,15 @@ impl Function {
         let bitcode = (self.module.bytes.get(e.bitcode.clone()))
             .ok_or_else(|| invariant("a function's bitcode outside its module"))?;
         Ok(match &e.source {
-            // A metallib's visible function is no stage, as a module's is not; nor is a function
-            // a dynamic library exports, or a Core Image kernel library's extern function.
+            // A metallib's visible or intersection function is no standalone stage, nor is a
+            // function a dynamic library exports or a Core Image kernel library's extern function.
             EntrySource::Metallib(_)
                 if matches!(
                     e.stage,
-                    FunctionStage::Visible | FunctionStage::Exported | FunctionStage::Extern
+                    FunctionStage::Visible
+                        | FunctionStage::Exported
+                        | FunctionStage::Extern
+                        | FunctionStage::Intersection
                 ) =>
             {
                 FunctionSource::Visible
@@ -964,7 +1001,9 @@ impl Function {
                 bitcode,
                 index: *index,
             },
-            EntrySource::Visible { .. } => FunctionSource::Visible,
+            EntrySource::Visible { .. } | EntrySource::Intersection { .. } => {
+                FunctionSource::Visible
+            }
         })
     }
 }

@@ -50,6 +50,7 @@
 mod args;
 mod check;
 mod core_image;
+mod intersection;
 mod keys;
 mod md;
 mod module;
@@ -60,6 +61,10 @@ mod tests;
 mod visible;
 
 pub use check::data_type_is;
+pub use intersection::{
+    IntersectionFunction, IntersectionGeometry, IntersectionInputAttr, IntersectionOutput,
+    IntersectionOutputRole, IntersectionParam, IntersectionParamKind,
+};
 pub use sampler::Half;
 pub use sampler::{
     AddressMode, BorderColor, CompareFunction, Coordinates, Filter, MipFilter, Reduction,
@@ -123,6 +128,8 @@ pub struct AirAbi {
     pub visible_function_refs: Vec<VisibleFunctionRef>,
     /// `!air.visible`: the functions this module exports to the Metal linker, in list order.
     pub visible_functions: Vec<VisibleFunction>,
+    /// `!air.intersection`: ray-tracing intersection functions, in list order.
+    pub intersection_functions: Vec<IntersectionFunction>,
     /// `!air.ci`: the Core Image kernels this module exports, in list order.
     pub core_image_kernels: Vec<CoreImageKernel>,
     /// `!air.signature`: stitching or linked-constant signatures (how the module was produced;

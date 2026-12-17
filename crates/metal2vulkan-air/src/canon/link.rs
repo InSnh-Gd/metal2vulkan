@@ -736,7 +736,7 @@ fn unimported_samplers(
                     src_imports.insert(items)
                 }
             };
-            let (source, plan) = match plan(code, f, src_imports, layout, m, held)? {
+            let (source, plan) = match plan(code, f, src_imports, layout, true, m, held)? {
                 Ok(planned) => planned,
                 Err(_) => {
                     unknown = true;
@@ -809,7 +809,15 @@ fn import_linked(
     };
     let src_imports = imports(code.module.parts(), m)?;
     *held += src_imports.len() * std::mem::size_of::<Item>();
-    let (source, plan) = match plan(code, f, &src_imports, brought.layout, m, held)? {
+    let (source, plan) = match plan(
+        code,
+        f,
+        &src_imports,
+        brought.layout,
+        brought.table,
+        m,
+        held,
+    )? {
         Err(refusal) => return Ok((Err(refusal), tables)),
         Ok(planned) => planned,
     };
@@ -885,6 +893,7 @@ fn plan<'c>(
     f: &LinkedName,
     imports: &[Item],
     layout: &DataLayout,
+    allow_intersection: bool,
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<Result<(Source<'c>, Plan), Error>, Error> {
@@ -902,13 +911,25 @@ fn plan<'c>(
     if l.module.data_layout() != layout {
         return Ok(Err(link_problem(name, LinkProblem::DataLayout)));
     }
-    let visible = l.abi.visible_functions.iter().find(|v| {
+    let matches_name = |fid| {
         l.module
-            .func(v.func)
-            .and_then(|f| l.module.symbols().get(f.name))
+            .func(fid)
+            .and_then(|func| l.module.symbols().get(func.name))
             == Some(&*f.function)
-    });
-    let Some(func) = visible.map(|v| v.func) else {
+    };
+    let func = l
+        .abi
+        .visible_functions
+        .iter()
+        .map(|v| v.func)
+        .chain(
+            allow_intersection
+                .then(|| l.abi.intersection_functions.iter().map(|i| i.func))
+                .into_iter()
+                .flatten(),
+        )
+        .find(|&fid| matches_name(fid));
+    let Some(func) = func else {
         return Ok(Err(link_problem(name, LinkProblem::NotVisible)));
     };
     if l.module.func(func).is_none_or(|f| f.body.is_none()) {

@@ -760,8 +760,8 @@ fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
         )),
         // A kernel's explicit imageblock, and a tile function's implicit one.
         A::Imageblock(_) => Route::Family(LowerFamily::Access),
-        // The null intersection table only feeds intersect calls.
-        A::FunctionTable(FunctionTable::NullIntersection) | A::Intersect(_) => {
+        // The null intersection table and ray-query operations belong to ray tracing.
+        A::FunctionTable(FunctionTable::NullIntersection) | A::Intersect(_) | A::RayQuery(_) => {
             Route::Family(LowerFamily::RayTracing)
         }
         // Filling an intersection function table's buffer slot.
@@ -1778,11 +1778,12 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::DepthRangeFold
         | PushField::IndirectRange
         | PushField::IndirectSequence
-        | PushField::IndirectBase => true,
-        PushField::CaptureIndexAddress
+        | PushField::IndirectBase
         | PushField::AmplificationId
         | PushField::AmplificationLayerOffset
         | PushField::AmplificationViewportOffset
+        | PushField::DepthClampRange => true,
+        PushField::CaptureIndexAddress
         | PushField::ReplayRegionAddress
         | PushField::BaseVertexInstance
         | PushField::VerticesPerPrimitive
@@ -1792,7 +1793,6 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::PatchIndexOffset
         | PushField::PatchIndexBound
         | PushField::LineBand
-        | PushField::DepthClampRange
         | PushField::CaptureLayout
         | PushField::TessellationFactorAddress
         | PushField::PatchIndexAddress
@@ -1875,8 +1875,9 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
             format!("state of a bound texture or sampler beyond its resource ID ({f:?})"),
         ));
     }
-    // A bound kernel's views and ray-query acceleration structures are set 0's descriptors:
-    // storage buffers, uniform views (`AccessPlan::uniform`), and acceleration structures.
+    // A bound kernel's views, ray-query acceleration structures, and tile-function staging
+    // attachments/imageblocks are set 0's descriptors.
+    let tile_fn = plan.facts.contains(&RuntimeFact::TileFunction);
     let bound = match views {
         true => (plan.slots.iter().flatten())
             .filter(|c| c.form == BufferForm::Descriptor)
@@ -1885,9 +1886,10 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
     };
     let accel = u64::from(plan.descriptors.acceleration_structures);
     let uniform = plan.families.access.uniform.len() as u64;
-    if plan.descriptors.descriptors() != bound + accel
-        || u64::from(plan.descriptors.storage_buffers) != bound - uniform
-        || u64::from(plan.descriptors.uniform_buffers) != uniform
+    if !tile_fn
+        && (plan.descriptors.descriptors() != bound + accel
+            || u64::from(plan.descriptors.storage_buffers) != bound - uniform
+            || u64::from(plan.descriptors.uniform_buffers) != uniform)
     {
         return Some((
             IdentityCause::Descriptor,
