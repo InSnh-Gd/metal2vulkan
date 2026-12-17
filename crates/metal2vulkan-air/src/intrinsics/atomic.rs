@@ -231,7 +231,7 @@ impl Atomic {
                         | AtomicOp::Xchg
                         | AtomicOp::Load
                         | AtomicOp::Store => true,
-                        AtomicOp::Min | AtomicOp::Max => !private,
+                        AtomicOp::Min | AtomicOp::Max | AtomicOp::CmpXchgWeak => !private,
                         _ => false,
                     }
             }
