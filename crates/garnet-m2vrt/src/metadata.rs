@@ -347,6 +347,8 @@ fn encode_push_field(
         PushField::DepthClampRange => (29, 0, 0, 0),
         PushField::TailWord => (31, 0, 0, 0),
         PushField::RtSidecarAddress(s) => (32, stage_id(s.stage), slot_class_id(s.class), s.index),
+        // 33 is GarnetMetal's log buffer address.
+        PushField::ReplayRegionAddress => (34, 0, 0, 0),
         _ => (0, 0, 0, 0),
     }
 }

@@ -667,6 +667,18 @@ fn v5_dispatch_and_render_variant_keys_and_runtime_facts_validate() {
         0
     );
 
+    // 1c) folded_groups: the region comes from the record at push field kind 34 (8 bytes), and the
+    // DispatchRegion field (kind 1) is gone.
+    let (folded_c, folded_meta) =
+        compile_compute_helper(&cdesc, &profile, Some(r#"{"folded_groups":true}"#));
+    run_spirv_val(&folded_c);
+    let folded_push = folded_meta["bind_plan"]["stages"][0]["push"].as_array().unwrap();
+    let kinds: Vec<_> = (folded_push.iter())
+        .map(|f| (f["kind"].as_u64().unwrap(), f["size"].as_u64().unwrap()))
+        .collect();
+    assert!(kinds.contains(&(34, 8)), "{kinds:?}");
+    assert!(kinds.iter().all(|k| k.0 != 1), "{kinds:?}");
+
     // Fail-closed check: RESIDENT_TABLES-only flat_grid on simd kernel returns GARNETX_RC_REFUSED cleanly.
     let mut spv_ptr = ptr::null_mut();
     let mut spv_len = 0usize;

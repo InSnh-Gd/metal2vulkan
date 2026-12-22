@@ -1706,7 +1706,7 @@ fn finish(
         precision,
         private_bytes: cx.memory.private_bytes,
     };
-    identity_admits(&plan)?;
+    identity_admits(&plan, cx.inputs.folded_groups)?;
     Ok(plan)
 }
 
@@ -1756,8 +1756,8 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// `PushField::IndirectBase`). Its
 /// fields past the push window are a parameter block, whose address the window holds. Its refusal
 /// names the first form the plan holds that they do not lower ([`identity_refusal`]).
-fn identity_admits(plan: &Plan) -> Result<(), Error> {
-    match identity_refusal(plan) {
+fn identity_admits(plan: &Plan, folded: bool) -> Result<(), Error> {
+    match identity_refusal(plan, folded) {
         None => Ok(()),
         Some((cause, form)) => Err(Unsupported::identity(cause)
             .naming(DiagName::new(form))
@@ -1769,13 +1769,15 @@ fn identity_admits(plan: &Plan) -> Result<(), Error> {
 /// buffer arguments are reached through their storage views where `views`
 /// (`AccessPlan::robust_views`): the encoder values [`identity_admits`] reads, a buffer slot's
 /// bounds and the zero address its checked loads read, a bicubic sample's texel treatment, the
-/// parameter block's address in the push window, and a slot's bind offset where the views are
-/// reached. The match names every field, with no wildcard: a field added to [`PushField`] does not
+/// parameter block's address in the push window, a slot's bind offset where the views are
+/// reached, and a `folded` kernel's region record, a device address as `GroupCountsAddress` is (a
+/// flat variant's stays refused). The match names every field, with no wildcard: a field added to [`PushField`] does not
 /// compile until it is placed on one side of it.
-fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
+fn identity_pushes(field: PushField, loc: PushLoc, views: bool, folded: bool) -> bool {
     match field {
         PushField::ArgumentTableAddress => matches!(loc, PushLoc::Push { .. }),
         PushField::SlotBindOffset(_) => views,
+        PushField::ReplayRegionAddress => folded,
         PushField::SlotGuestBase(_)
         | PushField::SlotBounds(_)
         | PushField::ZeroAddress
@@ -1809,7 +1811,6 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::AmplificationViewportOffset
         | PushField::DepthClampRange => true,
         PushField::CaptureIndexAddress
-        | PushField::ReplayRegionAddress
         | PushField::BaseVertexInstance
         | PushField::VerticesPerPrimitive
         | PushField::TessellationFactorOffset
@@ -1829,12 +1830,12 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
 /// The first form plan `plan` holds that the identity domains do not lower yet, as a Metal
 /// program reaches it, which [`identity_admits`]'s refusal names (diagnostics only); `None` where
 /// it holds none.
-fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
+fn identity_refusal(plan: &Plan, folded: bool) -> Option<(IdentityCause, String)> {
     // A kernel on a device that binds its buffer arguments reaches each storage view at its
     // pushed bind offset (`AccessPlan::robust_views`).
     let views = plan.families.access.robust_views;
     let field = (plan.push.fields.iter()).find(|f| {
-        !identity_pushes(f.field, f.loc, views)
+        !identity_pushes(f.field, f.loc, views, folded)
             && !matches!(
                 f.field,
                 PushField::SlotBindOffset(s) if plan.families.raytracing.tables.contains(&s.index)
