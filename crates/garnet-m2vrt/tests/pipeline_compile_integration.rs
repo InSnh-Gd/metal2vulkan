@@ -378,6 +378,38 @@ fn v5_compute_module_handle_and_descriptor_options_validate() {
     gm2vrt_air_module_destroy(module_handle);
 }
 
+/// A kernel that observes `sparse_color::resident()` states spec key kind 12 for each such texture,
+/// which the driver specializes from `MTLTexture.isSparse`; a device without
+/// `shaderResourceResidency`, and a kernel that observes none, state no such key.
+#[test]
+fn v5_sparse_residency_kernels_state_the_sparse_texture_key() {
+    let sparse_keys = |stem: &str, entry: &[u8], features: u64| -> Vec<(u64, u64)> {
+        let bc = assemble_fixture(stem);
+        let mut desc = GarnetxV5ComputePipelineDesc::default();
+        desc.kernel = stage_raw(&bc, entry);
+        let mut profile = GarnetxV5DeviceProfile::default_radv();
+        profile.feature_flags_lo &= !FEAT_SHADER_RESOURCE_RESIDENCY;
+        profile.feature_flags_lo |= features;
+        let (spv, meta) = compile_compute_helper(&desc, &profile, None);
+        run_spirv_val(&spv);
+        let spec = meta["bind_plan"]["stages"][0]["spec"].as_array().unwrap();
+        spec.iter()
+            .filter(|s| s["kind"] == 12)
+            .map(|s| {
+                (
+                    s["index"].as_u64().unwrap(),
+                    s["default_val"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let residency = FEAT_SHADER_RESOURCE_RESIDENCY;
+    let sparse = ("a2_sparse_status", b"a2_sparse_status".as_slice());
+    assert_eq!(sparse_keys(sparse.0, sparse.1, residency), [(0, 0), (1, 0)]);
+    assert_eq!(sparse_keys(sparse.0, sparse.1, 0), []);
+    assert_eq!(sparse_keys("sampling", b"sample_level", residency), []);
+}
+
 #[test]
 fn v5_tile_pipeline_and_kept_imageblock_variant_validate() {
     let bc = assemble_fixture("rdw_tile_kept");

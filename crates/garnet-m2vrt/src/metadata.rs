@@ -253,6 +253,7 @@ fn encode_spec_key(key: SpecKey, default_val: u64) -> (u32, u32, u32) {
         SpecKey::TgLength(i) => (9, i, def),
         SpecKey::SampleCount => (10, 0, def),
         SpecKey::AmplificationCount => (11, 0, def),
+        SpecKey::SparseTexture(s) => (12, s.index, def),
         SpecKey::SamplerMinLevel(s) => (15, s.index, def),
         _ => (16, 0, def),
     }
