@@ -2274,6 +2274,8 @@ pub(crate) fn interface(
             SpecKey::TextureRows {
                 stage: Stage::Kernel,
             } => Constant::TextureRows,
+            // The runtime makes no sparse texture: the constant keeps its default, false.
+            SpecKey::SparseTexture(_) => continue,
             _ => return Err(KernelInputKind::Specialization),
         };
         constants.push((constant.id, set));

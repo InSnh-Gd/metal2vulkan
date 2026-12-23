@@ -79,6 +79,9 @@ pub struct Uses {
     pub int_channels: bool,
     /// Read through a sampler (Metal 4.1 `read(sampler s, ...)`, `super::Through`).
     pub through: bool,
+    /// An access takes its sparse form under the slot's `SpecKey::SparseTexture`
+    /// (`super::residency`).
+    pub residency: bool,
 }
 
 /// The `OpTypeImage` a slot is declared as, and the conversion a storage image's class needs.

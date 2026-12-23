@@ -441,7 +441,10 @@ fn coordinates_pass_through(words: &[u32]) -> (bool, bool) {
             | O::ImageSampleDrefImplicitLod
             | O::ImageSampleDrefExplicitLod
             | O::ImageGather
-            | O::ImageDrefGather => ids(i).get(1).copied(),
+            | O::ImageDrefGather
+            | O::ImageSparseSampleImplicitLod
+            | O::ImageSparseSampleExplicitLod
+            | O::ImageSparseGather => ids(i).get(1).copied(),
             _ => continue,
         };
         sampled = true;

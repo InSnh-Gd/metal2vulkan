@@ -421,6 +421,12 @@ pub enum SpecKey {
     /// of a `sample` or `read` slot) or storage one (a `write` or `read_write` slot, or a storage
     /// handle) at the texture's index, at texel `y * pitch + x`.
     TextureRows { stage: Stage },
+    /// Boolean: the texture bound to the slot is sparse (`MTLTexture.isSparse`, default false).
+    /// Declared where the function observes the residency of its accesses of the slot
+    /// (`sparse_color::resident()`) and the profile enables `shaderResourceResidency`: where it is
+    /// true those accesses take their sparse form (`OpImageSparse*`), whose residency code is the
+    /// status word; where it is false they are the plain ones, resident.
+    SparseTexture(SlotRef),
 }
 
 impl SpecKey {

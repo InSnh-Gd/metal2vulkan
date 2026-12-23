@@ -1,7 +1,9 @@
 //! Emission of the sampling strategies.
 
 use crate::lower::emit::EmitCx;
-use crate::lower::texture::{heap_element, held_texel, live_or_zero, with_word};
+use crate::lower::texture::{
+    heap_element, held_texel, live_or_zero, resident_access, sparse_spec, with_word,
+};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
 use crate::spirv::builder::ops::image::ArmedOffset;
 use crate::spirv::builder::FunctionBuilder;
@@ -788,6 +790,29 @@ pub fn sampling_value(
     Ok(value)
 }
 
+/// The result of `access` from the sampled image it is handed, in its sparse form where asked: the
+/// plain one of `si`, or under a slot's `SpecKey::SparseTexture` constant `spec` either form, each
+/// of the sampled image of `parts` made in its own block, with the status word.
+fn observed<F>(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    spec: Option<SValue>,
+    (si, parts): (SValue, Parts),
+    access: F,
+) -> BResult<(SValue, Option<SValue>)>
+where
+    F: Fn(&mut FunctionBuilder<'_>, SValue, bool) -> BResult<SValue> + Copy,
+{
+    let Some(spec) = spec else {
+        return Ok((access(fb, si, false)?, None));
+    };
+    let (x, word) = resident_access(cx, fb, spec, move |fb, sparse| {
+        let si = fb.sampled_image(parts.img, parts.sampler)?;
+        access(fb, si, sparse)
+    })?;
+    Ok((x, Some(word)))
+}
+
 /// [`sampling_value`] of a sampling `s`, before a constexpr sampler array's null select.
 pub(super) fn sampled_value(
     cx: &mut EmitCx<'_>,
@@ -801,15 +826,19 @@ pub(super) fn sampled_value(
         let x = query_level(cx, fb, si, *min)?;
         return live_or_zero(fb, live, x);
     }
+    let spec = match s.source {
+        Source::Combined(key) => sparse_spec(cx, key.texture, s.residency)?,
+        _ => None,
+    };
     if let SampleOp::PixelFetch { offset } = &s.op {
         let si = fb.sampled_image(parts.img, parts.sampler)?;
-        let (x, at) = pixel_fetch(cx, fb, s, si, image, offset.as_ref())?;
+        let (x, at, word) = pixel_fetch(cx, fb, s, (si, spec), image, offset.as_ref())?;
         // A 4:2:2 texture's decoded texel where the stage decodes one (`super::chroma`).
         let x = super::chroma::sampled(cx, fb, s, image, x)?;
         // A texture held as its planes: the texel converted from both (`super::planes`).
         let x = super::planes::fetched(cx, fb, s, image, at, x)?;
         let x = live_or_zero(fb, live, x)?;
-        return texel_value(cx, fb, s, image, x);
+        return texel_value(cx, fb, s, image, x, word);
     }
     if let SampleOp::Bicubic(b) = &s.op {
         let si = fb.sampled_image(parts.img, parts.sampler)?;
@@ -894,7 +923,7 @@ pub(super) fn sampled_value(
     // A sample's or gather's coordinate and operands, which a texture held as its planes samples
     // its chroma plane with or gathers its texels at (`super::planes`).
     let mut sampled = None;
-    let texel = match &s.op {
+    let (texel, word) = match &s.op {
         SampleOp::Sample {
             lod,
             dref,
@@ -909,11 +938,17 @@ pub(super) fn sampled_value(
                 (lod, *min_lod, offset, *dref),
             )?;
             sampled = Some((coord, ops));
-            let x = fb.sample(si, coord, dref, false, &ops)?;
+            let access = move |ops: ImageOperands| {
+                move |fb: &mut FunctionBuilder<'_>, si: SValue, sparse: bool| match sparse {
+                    true => fb.sparse_sample(si, coord, dref, &ops),
+                    false => fb.sample(si, coord, dref, false, &ops),
+                }
+            };
+            let (x, word) = observed(cx, fb, spec, (si, parts), access(ops))?;
             // Past the device's limit the sample with the scaled derivatives replaces the
             // implicit one; the implicit sample stays where it was, unconditional.
-            let x = match beyond {
-                None => x,
+            let (x, word) = match beyond {
+                None => (x, word),
                 Some((test, grads)) => {
                     let mut grad_ops = ops;
                     grad_ops.bias = None;
@@ -921,24 +956,31 @@ pub(super) fn sampled_value(
                     let past: ArmFn<'_, EmitCx<'_>> = Box::new(|fb, cx| {
                         // A sampled image is consumed in the block that makes it.
                         let (si, _, _) = sampled_image(cx, fb, s.source)?;
-                        let x = fb.sample(si, coord, dref, false, &grad_ops)?;
-                        Ok(ArmEnd::FallThrough(vec![x]))
+                        let (x, word) = observed(cx, fb, spec, (si, parts), access(grad_ops))?;
+                        Ok(ArmEnd::FallThrough(
+                            std::iter::once(x).chain(word).collect(),
+                        ))
                     });
-                    let within: ArmFn<'_, EmitCx<'_>> =
-                        Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![x])));
+                    let within: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| {
+                        Ok(ArmEnd::FallThrough(
+                            std::iter::once(x).chain(word).collect(),
+                        ))
+                    });
                     let Merged(merged) = fb.if_(cx, test, past, Some(within))?;
                     match merged[..] {
-                        [x] => x,
+                        [x] => (x, None),
+                        [x, word] => (x, Some(word)),
                         _ => return Err(cx.fail("a biased sample without its merged texel")),
                     }
                 }
             };
             // A depth sample without comparison reads the first component.
-            if s.depth && dref.is_none() {
+            let x = if s.depth && dref.is_none() {
                 fb.composite_extract(x, &[0])?
             } else {
                 x
-            }
+            };
+            (x, word)
         }
         SampleOp::Gather {
             component,
@@ -952,13 +994,17 @@ pub(super) fn sampled_value(
                 Some(r) => Some(reference(cx, fb, s, *r)?),
                 None => None,
             };
-            match dref {
-                Some(r) => fb.dref_gather(si, coord, r, &ops)?,
-                None => {
-                    sampled = Some((coord, ops));
-                    fb.gather(si, coord, component, &ops)?
-                }
+            if dref.is_none() {
+                sampled = Some((coord, ops));
             }
+            observed(cx, fb, spec, (si, parts), move |fb, si, sparse| {
+                match (dref, sparse) {
+                    (Some(r), true) => fb.sparse_dref_gather(si, coord, r, &ops),
+                    (Some(r), false) => fb.dref_gather(si, coord, r, &ops),
+                    (None, true) => fb.sparse_gather(si, coord, component, &ops),
+                    (None, false) => fb.gather(si, coord, component, &ops),
+                }
+            })?
         }
         SampleOp::Lod { clamped } => {
             // `x` is the level the sampler would access (clamped), `y` the level relative to the
@@ -981,7 +1027,7 @@ pub(super) fn sampled_value(
         None => texel,
     };
     let texel = live_or_zero(fb, live, texel)?;
-    texel_value(cx, fb, s, image, texel)
+    texel_value(cx, fb, s, image, texel, word)
 }
 
 /// The plane coordinate of `s`, read from the AIR operand as given: the device's sampler, and an
@@ -1849,15 +1895,16 @@ pub(super) fn word_pixel(s: &Sampling) -> Option<Pixel> {
 
 /// The texel a nearest, clamp-to-edge pixel sampler returns, exactly: `OpImageFetch` of the base
 /// level at `clamp(floor(coord) + offset, 0, size - 1)`, the layer clamped into the array as
-/// sampling clamps it. A depth texel is its first component. With the coordinate it fetched at.
+/// sampling clamps it. A depth texel is its first component. With the coordinate it fetched at, and
+/// the status word where the fetch takes a sparse form under `spec`.
 fn pixel_fetch(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
-    si: SValue,
+    (si, spec): (SValue, Option<SValue>),
     image: super::CombinedImage,
     offset: Option<&Offset>,
-) -> BResult<(SValue, SValue)> {
+) -> BResult<(SValue, SValue, Option<SValue>)> {
     let img = fb.image(si)?;
     let zero = fb.u32_const(0)?;
     let zero = fb.module().const_value(zero)?;
@@ -1943,25 +1990,36 @@ fn pixel_fetch(
         lod: Some(zero),
         ..ImageOperands::default()
     };
-    let x = fb.fetch(img, at, &ops)?;
+    let (x, word) = match spec {
+        Some(spec) => {
+            let (x, word) = resident_access(cx, fb, spec, move |fb, sparse| match sparse {
+                true => fb.sparse_fetch(img, at, &ops),
+                false => fb.fetch(img, at, &ops),
+            })?;
+            (x, Some(word))
+        }
+        None => (fb.fetch(img, at, &ops)?, None),
+    };
     let x = match s.depth {
         true => fb.composite_extract(x, &[0])?,
         false => x,
     };
-    Ok((x, at))
+    Ok((x, at, word))
 }
 
 /// The sampling result of image texel `texel`: the held texel ([`held_value`]), as `{T, i8}`
-/// where the result is one, with status word 0, Metal's for a resident access.
+/// where the result is one, with status word `word` (0, Metal's for a resident access, where none
+/// is given).
 pub(super) fn texel_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
     image: super::CombinedImage,
     texel: SValue,
+    word: Option<SValue>,
 ) -> BResult<SValue> {
     let held = held_value(cx, fb, s, image, texel)?;
-    with_word(cx, fb, &s.result, held, None)
+    with_word(cx, fb, &s.result, held, word)
 }
 
 /// The held texel of sampling `s`'s image texel `texel`: an 8-bit sRGB texel's raw code decoded

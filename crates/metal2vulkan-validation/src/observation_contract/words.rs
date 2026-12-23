@@ -273,6 +273,7 @@ pub fn reach(note: PrecisionNote) -> Reach {
         | N::PixelSamplerScaling
         | N::ArgumentPixelSamplerScaling
         | N::BicubicFilterArithmetic
+        | N::SparseResidency
         | N::RestrictedDepthRange
         | N::CubeGradientFootprint
         | N::HalfTexelConversion

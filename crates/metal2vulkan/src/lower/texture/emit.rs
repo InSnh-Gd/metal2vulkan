@@ -6,7 +6,7 @@ use crate::lower::arith::narrow;
 use crate::lower::emit::EmitCx;
 use crate::lower::sync::barrier::{memory_model, BarrierModel};
 use crate::pipeline::lower_inputs::StorageImageClass;
-use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec, Merged};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{ConstId, TypeId, Value as SValue};
@@ -1448,6 +1448,59 @@ fn and_kept(
     })
 }
 
+/// The `SpecKey::SparseTexture` constant of texture slot `index`, where `residency` says the access
+/// takes a sparse form.
+pub(crate) fn sparse_spec(
+    cx: &mut EmitCx<'_>,
+    index: u32,
+    residency: bool,
+) -> BResult<Option<SValue>> {
+    if !residency {
+        return Ok(None);
+    }
+    match cx.decl.families.texture.sparse.get(&index) {
+        Some(spec) => Ok(Some(*spec)),
+        None => Err(cx.fail(format!("texture slot {index} has no sparse constant"))),
+    }
+}
+
+/// The result and status word of an access under its slot's `SpecKey::SparseTexture` constant
+/// `spec`. Where it is true, `access(fb, true)`, the access's sparse form, returns the struct of the
+/// residency code and the result, and the word is Metal's: 0 where `OpImageSparseTexelsResident`
+/// holds, else 1 (bit 0, `!sparse_color::resident()`). Otherwise they are the plain access's,
+/// `access(fb, false)`, and 0. A specialization constant is uniform, so an implicit-level sample in
+/// either arm keeps its derivatives. `access` builds everything it reads that must share its block
+/// (a sampled image).
+pub(crate) fn resident_access<'a, F>(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    spec: SValue,
+    access: F,
+) -> BResult<(SValue, SValue)>
+where
+    F: Fn(&mut FunctionBuilder<'_>, bool) -> BResult<SValue> + Copy + 'a,
+{
+    let sparse: ArmFn<'a, ()> = Box::new(move |fb, _| {
+        let r = access(fb, true)?;
+        let code = fb.composite_extract(r, &[0])?;
+        let value = fb.composite_extract(r, &[1])?;
+        let resident = fb.texels_resident(code)?;
+        let (zero, one) = (u32s(fb, 1, 0)?, u32s(fb, 1, 1)?);
+        let word = fb.select(resident, zero, one)?;
+        Ok(ArmEnd::FallThrough(vec![value, word]))
+    });
+    let plain: ArmFn<'a, ()> = Box::new(move |fb, _| {
+        let value = access(fb, false)?;
+        let word = u32s(fb, 1, 0)?;
+        Ok(ArmEnd::FallThrough(vec![value, word]))
+    });
+    let Merged(merged) = fb.if_(&mut (), spec, sparse, Some(plain))?;
+    match merged[..] {
+        [value, word] => Ok((value, word)),
+        _ => Err(cx.fail("a sparse access without its result and word")),
+    }
+}
+
 /// The `{T, i8}` value of `texel` with status word `word` (0 where none is given), or the texel
 /// itself where `result` is no such struct.
 pub(crate) fn with_word(
@@ -1477,13 +1530,15 @@ pub(crate) fn with_word(
 struct ReadTexel {
     texel: SValue,
     live: Option<SValue>,
+    word: Option<SValue>,
 }
 
 fn read(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
-    let ReadTexel { texel, live } = read_texel(cx, fb, r)?;
+    let ReadTexel { texel, live, word } = read_texel(cx, fb, r)?;
     let texel = live_or_zero(fb, live, texel)?;
-    // `{T, i8}`: the status word is 0, Metal's for a resident access.
-    with_word(cx, fb, &r.result, texel, None)
+    // `{T, i8}`: the status word is the sparse form's where the read has one, else 0, Metal's for a
+    // resident access.
+    with_word(cx, fb, &r.result, texel, word)
 }
 
 /// [`read`]'s texel ([`ReadTexel`]).
@@ -1502,14 +1557,14 @@ fn read(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<
 /// integer, so the centre rounds once. A sample clamps every operand, so the read tests each one:
 /// `x` and `y` below the extent at `l`, `f` below 6, `c` below the cube count and `l` below the
 /// level count. The sample's level is `l` clamped below the count, as its size query's is. With
-/// whether the read is inside the texture.
+/// whether the read is inside the texture, and its status word where it takes a sparse form.
 fn cube_face_texel(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     r: &Read,
     decl: &ImageDecl,
     img: SValue,
-) -> BResult<(SValue, SValue)> {
+) -> BResult<(SValue, SValue, Option<SValue>)> {
     let (Some(face), Some(level)) = (r.at.face, r.level) else {
         return Err(cx.fail("a cube element's read without its face or level"));
     };
@@ -1595,9 +1650,20 @@ fn cube_face_texel(
         lod: Some(lod),
         ..ImageOperands::default()
     };
-    let si = fb.sampled_image(img, sampler)?;
-    let texel = fb.sample(si, coord, None, false, &ops)?;
-    Ok((texel, inb))
+    let access = move |fb: &mut FunctionBuilder<'_>, sparse: bool| -> BResult<SValue> {
+        let si = fb.sampled_image(img, sampler)?;
+        match sparse {
+            true => fb.sparse_sample(si, coord, None, &ops),
+            false => fb.sample(si, coord, None, false, &ops),
+        }
+    };
+    Ok(match read_spec(cx, r)? {
+        Some(spec) => {
+            let (texel, word) = resident_access(cx, fb, spec, access)?;
+            (texel, inb, Some(word))
+        }
+        None => (access(fb, false)?, inb, None),
+    })
 }
 
 /// The device's texel `texel` (a `vec4` of `f32`) of a `float` sampled colour image read at
@@ -1647,7 +1713,7 @@ fn chroma_image(decl: &ImageDecl) -> bool {
         && decl.extended.is_none()
 }
 
-/// Whether a sampled read the device's robustness bounds is inside image `img`: its level below
+/// Whether a read the device's robustness bounds is inside image `img`: its level below
 /// the level count (where it has one), its coordinate `coord` (`n` lanes) below the size at that
 /// level, and its sample below the sample count.
 fn unchecked_in_range(
@@ -1677,6 +1743,31 @@ fn unchecked_in_range(
         ok = fb.binary(BinOp::LogicalAnd, ok, within)?;
     }
     Ok(ok)
+}
+
+/// [`sparse_spec`] of read `r`.
+fn read_spec(cx: &mut EmitCx<'_>, r: &Read) -> BResult<Option<SValue>> {
+    match r.image {
+        ImageRef::Slot(index) => sparse_spec(cx, index, r.residency),
+        ImageRef::Heap { .. } => Ok(None),
+    }
+}
+
+/// The status word of a read whose sparse form's is `word`, and whether it reads its texel: a read
+/// outside the texture (`inside` false) is resident, as Metal answers for every texture, since
+/// Vulkan states no residency code for it; and a texel that is not resident reads as zero memory in
+/// the bound format, Metal's out-of-bounds texel.
+fn read_status(
+    fb: &mut FunctionBuilder<'_>,
+    word: SValue,
+    inside: Option<SValue>,
+) -> BResult<(SValue, SValue)> {
+    let zero = u32s(fb, 1, 0)?;
+    let word = match inside {
+        Some(ok) => fb.select(ok, word, zero)?,
+        None => word,
+    };
+    Ok((word, fb.binary(BinOp::IEqual, word, zero)?))
 }
 
 fn read_texel<'c>(
@@ -1713,12 +1804,17 @@ fn read_texel<'c>(
         if other {
             return Err(cx.fail("a cube element's read of another form"));
         }
-        let (texel, inb) = cube_face_texel(cx, fb, r, &decl, img)?;
+        let (texel, mut inb, mut word) = cube_face_texel(cx, fb, r, &decl, img)?;
+        if let Some(w) = word {
+            let (w, resident) = read_status(fb, w, Some(inb))?;
+            inb = fb.binary(BinOp::LogicalAnd, inb, resident)?;
+            word = Some(w);
+        }
         let texel = extended_texel(cx, fb, (r.image, &decl), texel, None)?;
         let oob = out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?;
         let texel = fb.select(inb, texel, oob)?;
         let texel = from_image(fb, &decl, r.texel, texel)?;
-        return Ok(ReadTexel { texel, live });
+        return Ok(ReadTexel { texel, live, word });
     }
     let plain = match (volume, r.through) {
         (true, _) => Some(u32s(fb, coord_len(&decl), 0)?),
@@ -1793,7 +1889,7 @@ fn read_texel<'c>(
     };
     // Where the shader selects Metal's out-of-bounds texel: under its check, and past a level-view
     // read's level count.
-    let inb = match (r.checked(), within) {
+    let mut inb = match (r.checked(), within) {
         (true, Some(w)) => Some(and(fb, in_range, w)?),
         (true, None) => in_range,
         (false, w) => w,
@@ -1818,7 +1914,37 @@ fn read_texel<'c>(
         }
         _ => None,
     };
+    let mut word = None;
     let texel = match (sampled, in_place) {
+        // An access that observes its residency is never read in place (`requirements::own_pixel`).
+        _ if r.residency => {
+            let Some(spec) = read_spec(cx, r)? else {
+                return Err(cx.fail("a sparse read of no texture slot"));
+            };
+            let access = move |fb: &mut FunctionBuilder<'_>, sparse: bool| -> BResult<SValue> {
+                match (sampled, sparse) {
+                    (true, false) => fb.fetch(img, coord, &ops),
+                    (true, true) => fb.sparse_fetch(img, coord, &ops),
+                    (false, false) => fb.read(img, coord, &ops, mem),
+                    (false, true) => fb.sparse_read(img, coord, &ops, mem),
+                }
+            };
+            let (texel, w) = resident_access(cx, fb, spec, access)?;
+            // Whether the read is inside the texture: the shader's own test, or one for the word
+            // alone where the device's robustness bounds the read.
+            let inside = match r.checked() || volume {
+                true => inb,
+                false => {
+                    let n = coord_len(&decl);
+                    let ok = unchecked_in_range(fb, img, (coord, n), level, sample)?;
+                    Some(and(fb, within, ok)?)
+                }
+            };
+            let (w, resident) = read_status(fb, w, inside)?;
+            inb = Some(and(fb, inb, resident)?);
+            word = Some(w);
+            texel
+        }
         (true, Some((index, colors))) => {
             let word = in_place_word(cx, fb, index)?;
             let fetch = move |fb: &mut FunctionBuilder<'_>| fb.fetch(img, coord, &ops);
@@ -1876,7 +2002,7 @@ fn read_texel<'c>(
         Some((state, a)) => through::finish(cx, fb, r, (state, a), texel, None)?,
         None => texel,
     };
-    Ok(ReadTexel { texel, live })
+    Ok(ReadTexel { texel, live, word })
 }
 
 fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {

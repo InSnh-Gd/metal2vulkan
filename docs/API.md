@@ -209,8 +209,9 @@ the runtime's, the command line's, the compile worker's and every validation too
   index of the `gpuResourceID` its member holds, with no handle table, so a slot and a member of one
   class index one array. No variant is chosen there: a
   texture reads through the plain form whatever texture its ID names, its `float` or `half` reads
-  take the device's sRGB decode with `PrecisionNote::SrgbTexelDecode`, and no texture is sparse
-  (the runtime makes none). A `BGR10_XR` or `BGRA10_XR` texture is held in the
+  take the device's sRGB decode with `PrecisionNote::SrgbTexelDecode`, and a slot's
+  accesses whose residency the function observes take their sparse form only under
+  `SpecKey::SparseTexture` (the runtime makes no sparse texture and leaves it false). A `BGR10_XR` or `BGRA10_XR` texture is held in the
   UNORM format of its bits (`FormatEmulation::ExtendedRangeUnorm`: `A2R10G10B10_UNORM_PACK32`,
   alpha read as one, and `R16G16B16A16_UNORM` viewed with red and blue exchanged), so every
   `float` or `half` sample, gather and read of a sampled colour image, at a slot or through an
@@ -1618,8 +1619,13 @@ runtime on every device; its README states what it binds, pushes and refuses.
 Textures follow Metal's texel rules: a texture's observed residency (`sparse_color::resident()`)
 reads resident, as Metal's does over a texture that is not sparse on the M3 Max and the Radeon Pro
 5300M (the UHD Graphics 630 answers not resident; both are Metal's), through a sampler too (MSL
-4.1's `sparse_read(sampler, coord)`, resident on the M3 Max inside the texture and outside it),
-and no texture the runtime makes is sparse, `Depth32Float` texels are the device's depth image's (a value it clamps or a
+4.1's `sparse_read(sampler, coord)`, resident on the M3 Max inside the texture and outside it).
+Where the profile enables `shaderResourceResidency`, a function that observes a texture slot's
+residency declares the boolean `SpecKey::SparseTexture` (default false): a runtime that binds a
+sparse texture there specializes it true, and the slot's accesses then answer the device's residency
+(`OpImageSparse*`), a read outside the texture resident and a read of an unmapped texel Metal's
+out-of-bounds texel. A texture reached through an argument buffer or a resource ID, and a bicubic
+sample, read resident always. `Depth32Float` texels are the device's depth image's (a value it clamps or a
 denormal it flushes is the device's, `PrecisionNote::DepthDenormals`), a `ulong` texture is an
 `RG32` unsigned image whose two words the function joins and splits (its atomics are refused,
 `ImageAtomics`), and `half` and sRGB reads give Metal's values or record their bound (an sRGB texel
@@ -2271,6 +2277,12 @@ category, and says what makes an operation carry the note and what may differ. E
   differs from Metal's by at most its change over half the pixel's diagonal, and a centroid varying
   by at most its change across the pixel's covered area; exact where the device evaluates a read
   where Metal does.
+- `metal2vulkan-degrade-sparse-residency` (precision). `PrecisionNote::SparseResidency`: a stage
+  samples or gathers a texture slot whose residency it observes (`sparse_color::resident()`), on a
+  profile that enables `shaderResourceResidency`: over a sparse texture (`SpecKey::SparseTexture`)
+  the word is the device's `OpImageSparse*` residency, whose footprint may count a texel of zero
+  weight Metal does not, and an unmapped texel's lanes are the device's non-resident value. A read
+  is not noted.
 - `metal2vulkan-degrade-bicubic-filter-arithmetic` (precision).
   `PrecisionNote::BicubicFilterArithmetic`: a filter emulated by fetches (Metal's bicubic filter on
   every format, an extended-range texture's linear, 3D and linear-mip-filter samples, and a 4:2:2

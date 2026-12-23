@@ -598,6 +598,9 @@ pub struct Sampling {
     pub depth: bool,
     /// The lowered type of the result (`{T, i8}` or the LOD query's `float`).
     pub result: DemoteTy,
+    /// The status word is the sparse form's under the slot's `SpecKey::SparseTexture`
+    /// (`texture::residency`); otherwise it is 0.
+    pub residency: bool,
     pub pixel: Pixel,
     /// What the device is handed of the coordinate where it is in pixels.
     pub position: PixelPosition,
@@ -843,8 +846,13 @@ impl Sampling {
             }
             _ => 0,
         };
+        let residency = match self.residency {
+            true => crate::lower::texture::RESIDENCY_WORDS,
+            false => 0,
+        };
         base + wrap
             + heap
+            + residency
             + coded
             + half
             + centre

@@ -3515,6 +3515,8 @@ fn stage_module(
             (SpecKey::SampleCount, 4) => samples,
             (SpecKey::AmplificationCount, 4) => 1,
             (SpecKey::TexelBufferWords { .. }, 4) => u32::from(words),
+            // The runtime makes no sparse texture.
+            (SpecKey::SparseTexture(_), 4) => 0,
             (SpecKey::ObjectLocalSize(Axis::X) | SpecKey::ObjectFlatLocalSize, 4) if object > 0 => {
                 object
             }

@@ -610,6 +610,15 @@ pub enum PrecisionNote {
     /// The note's class is unbounded: a lane that differs for any of these reasons is reported
     /// as explained, never accepted as a match.
     BicubicFilterArithmetic,
+    /// A stage observes the residency (`sparse_color::resident()`) of a sample or gather of a texture
+    /// slot, on a profile that enables `shaderResourceResidency`. Over a sparse texture
+    /// (`SpecKey::SparseTexture`) the word is the device's `OpImageSparse*` residency, whose
+    /// footprint may count a texel of zero weight Metal does not, or a clamp-to-border access's
+    /// border, and a lane over a texel that is not resident is the device's value: zero under
+    /// `residencyNonResidentStrict`, where Metal reads alpha 1 of a format without one. A texture
+    /// that is not sparse, and a read, whose word and texel are Metal's on every device, are not
+    /// noted.
+    SparseResidency,
     /// A `float` NaN result's bit pattern follows the device: Metal answers the canonical
     /// `0x7fc00000` for the NaN results of its float arithmetic and functions, and Vulkan states no
     /// encoding, so a device may answer another sign or payload (llvmpipe: `0xffc00000`). Recorded
@@ -2262,6 +2271,7 @@ impl PrecisionNote {
             PrecisionNote::BicubicFilterArithmetic => {
                 "metal2vulkan-degrade-bicubic-filter-arithmetic"
             }
+            PrecisionNote::SparseResidency => "metal2vulkan-degrade-sparse-residency",
             PrecisionNote::DeviceNanEncoding => "metal2vulkan-degrade-device-nan-encoding",
             PrecisionNote::RestrictedDepthRange => "metal2vulkan-degrade-restricted-depth-range",
             PrecisionNote::CubeGradientFootprint => "metal2vulkan-degrade-cube-gradient-footprint",

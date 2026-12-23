@@ -39,7 +39,9 @@ use crate::lower::select::{LowerInputs, Plan};
 use crate::metal::PixelFormat;
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::lower_inputs::{StorageImageChoice, StorageImageClass};
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
+use crate::pipeline::sym::{
+    PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
+};
 use crate::pipeline::testing::{
     compile, engine_dir, link_and_validate, llvm_assemble, typed_module, typed_module_with,
     AssembleError,
@@ -2324,4 +2326,75 @@ fn block_reads_read_their_texels_as_reads_do() {
         }
     }
     assert!(validated > 0);
+}
+
+/// `sparse_block_read` over a sparse texture with unmapped texels (`br_sparse`, on the CPU
+/// interpreter): under `SpecKey::SparseTexture` true a mapped texel is resident and holds its
+/// value, an unmapped one is not resident and reads zero whatever the device's texel is, and one
+/// outside the texture is resident and zero, as over any texture. With the constant at its default
+/// the same reads are plain ones, resident. On every profile that enables
+/// `shaderResourceResidency`.
+#[test]
+fn a_sparse_read_answers_which_texels_are_mapped() {
+    let Some(bc) = block_reads() else {
+        return;
+    };
+    let shape = ([8, 4, 1], 1, 1, 1);
+    // The left half of the texture is mapped; a pair astride the edge has one texel of each.
+    let mapped = |x: u32| x < 4;
+    let points = [[0, 0], [3, 1], [4, 2], [6, 3], [7, 0], [-1, 0], [2, 4]];
+    let rows: Vec<[u32; 4]> = points
+        .iter()
+        .flat_map(|&[x, y]| [0, 1].map(|second| [int(x), int(y), 0, second]))
+        .collect();
+    let mut ran = 0;
+    for (stem, p) in profiles() {
+        if !(p.fields().enabled.features).contains(&VkFeature::ShaderResourceResidency) {
+            continue;
+        }
+        let (plan, m) = module(&bc, "br_sparse", &stem, &p).expect("a sampled read");
+        for sparse in [true, false] {
+            let mut img = image(Texel::Float, shape, robust(class(&p, false), 0));
+            if sparse {
+                for (y, x) in (0..4).flat_map(|y| (0..8).map(move |x| (y, x))) {
+                    if !mapped(x) {
+                        let i = img.index(0, 0, 0, [x, y, 0]).expect("in bounds");
+                        img.unmapped.insert(i);
+                    }
+                }
+                img.unmapped_texel = [0xDEAD_BEEF; 4];
+            }
+            let mut res = resources(
+                &plan,
+                &rows,
+                rows.len() * 16,
+                shape.2,
+                &texture_ids(Texel::Float, 0),
+            );
+            if sparse {
+                res.spec.insert(SpecKey::SparseTexture(TEXTURE), 1);
+            }
+            let images = bound(&plan, &img);
+            let (bufs, _) = run_both(&m, &res, &images, rows.len() as u32, &stem);
+            for (row, got) in rows.iter().zip(bufs[1].chunks_exact(16)) {
+                let (x, y) = (row[0].wrapping_add(row[3]), row[1]);
+                let (texel, resident) = match x < 8 && y < 4 {
+                    true if sparse && !mapped(x) => ([0; 4], false),
+                    true => {
+                        let i = img.index(0, 0, 0, [x, y, 0]).expect("in bounds");
+                        (img.texels[i], true)
+                    }
+                    false => ([0; 4], true),
+                };
+                let lane = fl(if resident { 2.0 } else { 3.0 });
+                let want: Vec<u8> = [texel[0], texel[1], texel[2], lane]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                assert_eq!(got, want, "{stem}: sparse {sparse}, {row:?}");
+            }
+        }
+        ran += 1;
+    }
+    assert!(ran > 0);
 }

@@ -181,16 +181,20 @@
 //! set when the access touched a texel that is not resident, the only bit MSL reads
 //! (`sparse_color::resident()`). A word nothing observes is built as 0; its texel may be taken
 //! through `phi`, `select`, and `freeze` copies of the whole result. A word whose effects depend on
-//! bit 0 alone (`status::observed`'s demanded bits) is 0 too, resident, of a slot and a heap
-//! element alike: a texture that is not sparse is resident throughout, and the runtime makes no
-//! sparse texture. Over a texture that is not sparse, Metal's `sparse_sample`, `sparse_gather` and
-//! `sparse_read` answer resident on the M3 Max (macOS 27.0.1) and the Radeon Pro 5300M (macOS
-//! 26.7.1), and not resident on the UHD Graphics 630 (macOS 26.7.1), each with the texel's colour:
-//! both answers are Metal's, and the word is the first. Metal 4.1's `sparse_read` through a sampler
-//! answers resident on the M3 Max at each coordinate and level measured, inside the texture, past
-//! each edge and past its last level, through edge, border and repeat addressing alike, with the
-//! colour a read through that sampler reads. A word with another bit observed, or a whole
-//! `{T, i8}` value exposed, is refused.
+//! bit 0 alone (`status::observed`'s demanded bits) is lowered on a slot where the profile enables
+//! `shaderResourceResidency` ([`residency`]): under the slot's `SpecKey::SparseTexture`, which says
+//! whether the bound texture is sparse, the access takes its sparse form (`OpImageSparse*`) and the
+//! word is its residency code's (`OpImageSparseTexelsResident`); otherwise the access is the plain
+//! one and the word 0, resident, as a texture that is not sparse is throughout. Over one, Metal's
+//! `sparse_sample`, `sparse_gather` and `sparse_read` answer resident on the M3 Max (macOS 27.0.1)
+//! and the Radeon Pro 5300M (macOS 26.7.1), and not resident on the UHD Graphics 630 (macOS
+//! 26.7.1), each with the texel's colour: both answers are Metal's, and the word is the first.
+//! Metal 4.1's `sparse_read` through a sampler answers resident on the M3 Max at each coordinate and
+//! level measured, inside the texture, past each edge and past its last level, through edge, border
+//! and repeat addressing alike, with the colour a read through that sampler reads. The word is 0
+//! too for a heap element, whose texture no constant can state, a texture buffer, which
+//! is never sparse, and a bicubic sample, whose fetches have no sparse form. A word with another
+//! bit observed, or a whole `{T, i8}` value exposed, is refused.
 //!
 //! **Atomics** (`atomic`). `atomic_fetch_max` is `OpAtomic{U,S}Max` on the texel pointer of an
 //! `R32ui` / `R32i` storage image: a slot's, or a heap group's R32 class element
@@ -214,8 +218,8 @@ mod words;
 
 pub use atomic::TexAtomic;
 pub(crate) use emit::{
-    dispatch, heap_element, identity_word, live_or_zero, rgb9e5_word, slot_image, with_word,
-    NullLeaf, SRGB_DECODE_WORDS,
+    dispatch, heap_element, identity_word, live_or_zero, resident_access, rgb9e5_word, slot_image,
+    sparse_spec, with_word, NullLeaf, SRGB_DECODE_WORDS,
 };
 pub use emit::{emit, held_texel, to_image};
 pub(crate) use slot::depth_comparison;
@@ -257,7 +261,7 @@ use crate::pipeline::sym::{SlotClass, SlotRef};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, GlobalId, TypeId, Value as SValue};
-use crate::spirv::ir::{ExecMode, Type as SType};
+use crate::spirv::ir::{ConstBits, ExecMode, Type as SType};
 
 fn refuse() -> Error {
     Unsupported::not_implemented(Feature::Lowering(LowerFamily::Texture)).into()
@@ -353,6 +357,9 @@ pub struct Read {
     pub texel: TexelForm,
     /// The result is `{T, i8}`, with this lowered type.
     pub result: DemoteTy,
+    /// The status word is the sparse form's under the slot's `SpecKey::SparseTexture`
+    /// ([`residency`]); otherwise it is 0.
+    pub residency: bool,
     /// How an out-of-bounds read returns Metal's texel.
     pub check: ReadCheck,
     /// Where the shader selects the out-of-bounds texel (under [`ReadCheck::Shader`], or past a
@@ -385,6 +392,7 @@ pub struct Read {
 /// texel's raw decode.
 fn read_words(r: &Read) -> u32 {
     64 + if r.checked() { 80 } else { 0 }
+        + if r.residency { RESIDENCY_WORDS } else { 0 }
         + if r.alpha { 12 } else { 0 }
         + if r.level_views { 48 } else { 0 }
         + if r.image.heap() { 32 } else { 0 }
@@ -861,6 +869,11 @@ impl TextureStrategy {
     }
 }
 
+/// The words of an access's sparse form: the specialized branch, the second access, its two
+/// extractions, `OpImageSparseTexelsResident`, the word's select, the merge's two phis, and a
+/// read's in-bounds test and out-of-bounds select.
+pub(crate) const RESIDENCY_WORDS: u32 = 96;
+
 /// The texture family's part of the per-function plan (`select::FamilyPlans`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TexturePlan {
@@ -927,6 +940,8 @@ pub struct Declared {
     pub images: BTreeMap<u32, (GlobalId, TypeId)>,
     /// The set-1 heap array of each declared heap class.
     pub heap: BTreeMap<ImageHandleClass, GlobalId>,
+    /// The `SpecKey::SparseTexture` constant of each slot an access of which takes a sparse form.
+    pub sparse: BTreeMap<u32, SValue>,
     /// The second-plane array, where the function reads a texture held as its planes
     /// (`planes::declare`).
     pub planes: Option<GlobalId>,
@@ -953,6 +968,12 @@ pub fn declare(
     // missing alpha are its resource ID's (`emit::identity_id`).
     let mut decorated = std::collections::BTreeSet::new();
     for (index, s) in &plan.families.texture.slots {
+        if s.uses.residency {
+            let ty = mb.ty(SType::Bool)?;
+            let key = crate::pipeline::sym::SpecKey::SparseTexture(s.slot);
+            let c = mb.spec(key, ty, ConstBits(0))?;
+            d.sparse.insert(*index, mb.const_value(c)?);
+        }
         let Some(decl) = &s.decl else { continue };
         let Some(class) = slot::identity_class(decl) else {
             continue;
@@ -1224,6 +1245,27 @@ fn const_int(cx: &SelectCx<'_>, v: Value) -> Option<u64> {
     }
 }
 
+/// Whether access `at` of `image`, of shape `shape`, takes a sparse form: the function observes its
+/// residency (bit 0 of its status word), and the texture is a slot's, no texture buffer, on a
+/// profile that enables `shaderResourceResidency`. Its slot then declares
+/// `SpecKey::SparseTexture`.
+pub(crate) fn residency(
+    cx: &mut SelectCx<'_>,
+    at: InstId,
+    image: ImageRef,
+    shape: ImageShape,
+) -> bool {
+    let sparse = !image.heap()
+        && shape.dim != ImageDim::Buffer
+        && (cx.profile.fields().enabled.features)
+            .contains(&crate::device::requirements::VkFeature::ShaderResourceResidency)
+        && status_use(cx, at) == Some(StatusUse::Residency);
+    if sparse {
+        mark(cx, image, |u| u.residency = true);
+    }
+    sparse
+}
+
 /// Whether `v` is the zero constant (scalar or vector).
 fn is_zero(cx: &SelectCx<'_>, v: Value) -> bool {
     let Value::Const(c) = v else { return false };
@@ -1343,9 +1385,8 @@ pub fn select(
         .get(TexRole::Texture)
         .ok_or_else(|| cx.invariant("a texture operation without a texture"))?;
     // A status word with a bit other than residency observed, or a whole `{T, i8}` value
-    // exposed, is not established, whatever the texture. One observed for its residency alone is
-    // 0, resident (the module docs). The null texture's word is 0, as its texel is (the null arm,
-    // Q7).
+    // exposed, is not established, whatever the texture. The null texture's word is 0, as its
+    // texel is (the null arm, Q7).
     if status_use(cx, at) == Some(StatusUse::Other) {
         return Err(refuse());
     }
@@ -2095,6 +2136,7 @@ fn select_read(
     // A storage read at a level reads the slot's level views, and past the bound level count
     // selects Metal's out-of-bounds texel on every profile.
     let level_views = storage && level.is_some();
+    let residency = residency(cx, at, image, shape);
     // Metal 4.1's reads of a `read_write` texture through a sampler take no level (AIR passes the
     // constant 0), so one at a level its function computes is not built.
     if level_views && through.is_some() {
@@ -2102,9 +2144,11 @@ fn select_read(
     }
     // Metal's out-of-bounds alpha is the bound format's (1 where it has none): a read the shader
     // checks, or tests against its level views, whose alpha the function observes takes it from the
-    // slot's resource ID's word, or from a heap element's handle. A `ulong` read's lanes past the
-    // first are Metal's constants `(0, 0, 1)` in and out of bounds, never the image's.
-    let observed = (check == ReadCheck::Shader || level_views)
+    // slot's resource ID's word, or from a heap element's handle. So does one whose residency it
+    // observes: a texel that is not resident reads as zero memory in the bound format, which is the
+    // out-of-bounds texel. A `ulong` read's lanes past the first are Metal's constants `(0, 0, 1)`
+    // in and out of bounds, never the image's.
+    let observed = (check == ReadCheck::Shader || level_views || residency)
         && texel.lanes == 4
         && !matches!(texel.conv, TexelConv::U64Words)
         && alpha_read(cx, at);
@@ -2166,6 +2210,7 @@ fn select_read(
         sample,
         texel,
         result,
+        residency,
         check,
         alpha,
         through,

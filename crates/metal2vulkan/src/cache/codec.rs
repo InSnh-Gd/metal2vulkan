@@ -857,7 +857,7 @@ codec_enum! {
         ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion, SamplerMinLevel(f0),
         DeepThreadgroup,
         WorkgroupSize(f0), TexelBufferWords { stage, handles },
-        TextureRows { stage },
+        TextureRows { stage }, SparseTexture(f0),
     }
     PushField {
         DispatchRegion, BaseVertexInstance,
@@ -1371,6 +1371,7 @@ codec_enum! {
         Fp8Value,
         MultisamplePosition,
         BicubicFilterArithmetic,
+        SparseResidency,
         DeviceNanEncoding,
         RestrictedDepthRange,
         CubeGradientFootprint,

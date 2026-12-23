@@ -66,6 +66,8 @@ pub enum Degradation {
     MultisamplePosition,
     /// [`PrecisionNote::BicubicFilterArithmetic`].
     BicubicFilterArithmetic,
+    /// [`PrecisionNote::SparseResidency`].
+    SparseResidency,
     /// [`PrecisionNote::DeviceNanEncoding`].
     DeviceNanEncoding,
     /// [`PrecisionNote::RestrictedDepthRange`].
@@ -216,6 +218,7 @@ impl Degradation {
         Degradation::Fp8Value,
         Degradation::MultisamplePosition,
         Degradation::BicubicFilterArithmetic,
+        Degradation::SparseResidency,
         Degradation::DeviceNanEncoding,
         Degradation::RestrictedDepthRange,
         Degradation::CubeGradientFootprint,
@@ -315,6 +318,7 @@ impl Degradation {
             Degradation::Fp8Value => PrecisionNote::Fp8Value,
             Degradation::MultisamplePosition => PrecisionNote::MultisamplePosition,
             Degradation::BicubicFilterArithmetic => PrecisionNote::BicubicFilterArithmetic,
+            Degradation::SparseResidency => PrecisionNote::SparseResidency,
             Degradation::DeviceNanEncoding => PrecisionNote::DeviceNanEncoding,
             Degradation::RestrictedDepthRange => PrecisionNote::RestrictedDepthRange,
             Degradation::CubeGradientFootprint => PrecisionNote::CubeGradientFootprint,
@@ -400,6 +404,7 @@ impl Degradation {
             PrecisionNote::Fp8Value => Degradation::Fp8Value,
             PrecisionNote::MultisamplePosition => Degradation::MultisamplePosition,
             PrecisionNote::BicubicFilterArithmetic => Degradation::BicubicFilterArithmetic,
+            PrecisionNote::SparseResidency => Degradation::SparseResidency,
             PrecisionNote::DeviceNanEncoding => Degradation::DeviceNanEncoding,
             PrecisionNote::RestrictedDepthRange => Degradation::RestrictedDepthRange,
             PrecisionNote::CubeGradientFootprint => Degradation::CubeGradientFootprint,

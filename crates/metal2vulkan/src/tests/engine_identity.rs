@@ -49,8 +49,9 @@
 //!   pushed resource ID names and answers the texels they held, guarded by the element's size on
 //!   a device without robust image access.
 //! - A kernel's `sparse_sample`, `sparse_gather` and `sparse_read` of texture slots
-//!   (`engine/a2_sparse_status`) observe each one's residency as the constant resident word, with
-//!   no specialization constant and no sparse instruction. It passes L3.
+//!   (`engine/a2_sparse_status`) observe each one's residency as its sparse form's under
+//!   the slot's `SparseTexture` constant where the profile enables `shaderResourceResidency`, and
+//!   as the constant resident word elsewhere. It passes L3.
 //! - A kernel's plain `ulong` texture slots (`engine/unk_ulong_rw`'s `unk_ulong_access`: two
 //!   reads and a write) are `RG32` unsigned images, the sampled array's unsigned class and the
 //!   storage array's declared `Rg32ui`. It passes L3 and, on the CPU interpreter, joins each
@@ -2262,12 +2263,13 @@ fn ulong_texel(e: u32, n: u32) -> ([u32; 4], u64) {
 
 /// A kernel's `sparse_sample`, `sparse_gather` and `sparse_read` of texture slots, each storing its
 /// colour and its `resident()` (`engine/a2_sparse_status`), and one's `sparse_read` through four
-/// constexpr samplers (`engine/a2_sparse_read_through`), compile under the identity domains: every
-/// observed residency is the constant 0 word, resident (`lower::texture`'s status words), so the
-/// interface states no specialization constant but the dispatch's, and the module holds no
-/// `OpImageSparse*` instruction. Each passes L3 on each profile.
+/// constexpr samplers (`engine/a2_sparse_read_through`), compile under the identity domains. Where
+/// the profile enables `shaderResourceResidency`, the interface states one `SpecKey::SparseTexture`
+/// constant, false by default, for each slot, and the module holds each access's sparse form beside
+/// its plain one. Elsewhere every observed residency is the constant 0 word, resident, with neither.
+/// Each passes L3 on each profile.
 #[test]
-fn a_sparse_access_of_a_texture_slot_is_resident() {
+fn a_sparse_access_of_a_texture_slot_answers_its_residency() {
     use crate::spv::Op;
     let mut profiles: Vec<(String, DeviceProfile)> = PROFILES
         .iter()
@@ -2280,6 +2282,10 @@ fn a_sparse_access_of_a_texture_slot_is_resident() {
         "moltenvk-m3 without robustImageAccess2".to_string(),
         identity_without("moltenvk-m3", &[VkFeature::RobustImageAccess2]),
     ));
+    profiles.push((
+        "lavapipe without shaderResourceResidency".to_string(),
+        identity_without("lavapipe", &[VkFeature::ShaderResourceResidency]),
+    ));
     let sparse = [
         Op::ImageSparseSampleImplicitLod,
         Op::ImageSparseSampleExplicitLod,
@@ -2288,7 +2294,13 @@ fn a_sparse_access_of_a_texture_slot_is_resident() {
         Op::ImageSparseTexelsResident,
         Op::ImageSparseRead,
     ];
-    for fixture in ["a2_sparse_status", "a2_sparse_read_through"] {
+    // Each fixture with its slots and the count of each of `sparse` where the profile answers.
+    let cases = [
+        ("a2_sparse_status", vec![0, 1], [0, 1, 1, 1, 3, 0]),
+        ("a2_sparse_read_through", vec![0], [0, 0, 4, 0, 4, 0]),
+    ];
+    let mut ran = [false; 2];
+    for (fixture, slots, counts) in &cases {
         let Some(bc) = assemble(fixture) else {
             return;
         };
@@ -2296,17 +2308,32 @@ fn a_sparse_access_of_a_texture_slot_is_resident() {
             let what = format!("{stem}: {fixture}");
             let (a, _, _) = compile_kept(&bc, fixture, p).unwrap_or_else(|e| panic!("{what}: {e}"));
             link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
-            assert!(
-                (a.interface.spec.iter()).all(|c| dispatch_key(c.key)),
-                "{what}: {:?}",
-                a.interface.spec
-            );
-            for op in sparse {
-                let n = super::engine_handles::count(&a, op as u16);
-                assert_eq!(n, 0, "{what}: opcode {}", op as u32);
+            let answers =
+                (p.fields().enabled.features).contains(&VkFeature::ShaderResourceResidency);
+            ran[usize::from(answers)] = true;
+            let stated: Vec<(SpecKey, u64)> = (a.interface.spec.iter())
+                .filter(|c| !dispatch_key(c.key))
+                .map(|c| (c.key, c.default))
+                .collect();
+            let want: Vec<(SpecKey, u64)> = (slots.iter().filter(|_| answers))
+                .map(|&index| {
+                    let slot = SlotRef {
+                        stage: Stage::Kernel,
+                        class: SlotClass::Texture,
+                        index,
+                    };
+                    (SpecKey::SparseTexture(slot), 0)
+                })
+                .collect();
+            assert_eq!(stated, want, "{what}");
+            for (op, n) in sparse.iter().zip(counts) {
+                let n = if answers { *n } else { 0 };
+                let got = super::engine_handles::count(&a, *op as u16);
+                assert_eq!(got, n, "{what}: opcode {}", *op as u32);
             }
         }
     }
+    assert_eq!(ran, [true; 2], "profiles with and without the feature");
 }
 
 /// A kernel's plain `ulong` texture slots under the identity domains (the owned fixture

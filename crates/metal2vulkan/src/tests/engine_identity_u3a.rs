@@ -14,7 +14,7 @@ use crate::metal::format::ExtendedRange;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
+use crate::pipeline::sym::{PushField, SlotClass, SlotRef, SpecKey, Stage};
 use crate::pipeline::testing::{
     compile_kept, engine_dir, link_and_validate, llvm_assemble, meter, AssembleError,
 };
@@ -344,7 +344,8 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
         }
     }
 
-    // 3. Sparse texture (`a2_sparse_status`) compiles natively under residency-capable profiles.
+    // 3. Sparse texture (`a2_sparse_status`) states `SpecKey::SparseTexture` under
+    //    residency-capable profiles.
     if let Some(bc) = fixture_bc("a2_sparse_status") {
         let mut sparse_checked = 0usize;
         for (stem, p) in &profiles {
@@ -358,6 +359,10 @@ fn texture_identity_gates_unlocked_cube_extended_two_plane_swizzle_sparse() {
             let inputs = LoweringInputs::new();
             let art = compile_identity(&bc, "a2_sparse_status", p, &inputs)
                 .unwrap_or_else(|e| panic!("{stem} sparse: {e}"));
+            assert!(
+                (art.interface.spec.iter()).any(|s| matches!(s.key, SpecKey::SparseTexture(_))),
+                "{stem} sparse: expected SpecKey::SparseTexture"
+            );
             link_and_validate(&art, p).unwrap_or_else(|e| panic!("{stem} sparse L3: {e}"));
             sparse_checked += 1;
         }

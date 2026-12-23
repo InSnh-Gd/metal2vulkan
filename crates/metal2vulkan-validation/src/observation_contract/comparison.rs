@@ -206,6 +206,8 @@ impl UlpTable {
 ///   be shaded where Metal leaves it, so a coordinate the function rounds or compares can land on
 ///   another pixel, and what it reads there differs by any amount. A shader's decoder records
 ///   nothing: it is Apple's GPU decoder over Metal's own parameter data.
+/// - `SparseResidency`: unbounded: the sparse form's residency and its texels that are not resident
+///   are the device's, which no Metal reading has compared.
 /// - `BicubicFilterArithmetic`: unbounded in ulps. An emulated filter sums its taps in the
 ///   device's arithmetic under the Catmull-Rom weights computed from the fraction, where Metal sums
 ///   its fixed-point weights exactly onto the format's grid: a lane may differ by a few grid steps
@@ -397,6 +399,7 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::Fp8Value
         | N::MultisamplePosition
         | N::BicubicFilterArithmetic
+        | N::SparseResidency
         | N::PlaneSampleConversion
         | N::RestrictedDepthRange
         | N::CubeGradientFootprint

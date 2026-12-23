@@ -1976,6 +1976,16 @@ fn select_one(
     {
         cx.precision.insert(PrecisionNote::CubeGradientFootprint);
     }
+    // An observed residency, the device's of its own footprint; a bicubic sample's fetches have no
+    // sparse form, and a level query reads no texel.
+    let accesses = matches!(
+        op,
+        SampleOp::Sample { .. } | SampleOp::Gather { .. } | SampleOp::PixelFetch { .. }
+    );
+    let residency = accesses && crate::lower::texture::residency(cx, at, image, shape);
+    if residency {
+        cx.precision.insert(PrecisionNote::SparseResidency);
+    }
     let result = cx.lowered_repr(Value::Inst(at), inst.ty)?;
     let value = id(cx, Value::Inst(at))?;
     if tangled {
@@ -1992,6 +2002,7 @@ fn select_one(
         texel: form,
         depth: shape.depth,
         result,
+        residency,
         pixel,
         position,
         cube,
