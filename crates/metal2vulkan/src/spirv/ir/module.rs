@@ -337,32 +337,37 @@ pub enum Inst {
         dref: Option<Value>,
         ops: ImageOperands,
     },
-    /// `OpImageFetch`.
+    /// `OpImageFetch`, or `OpImageSparseFetch` (`sparse`).
     ImageFetch {
         image: Value,
         coord: Value,
         ops: ImageOperands,
+        sparse: bool,
     },
-    /// `OpImageGather` of component `component` (carried by constant `component_id`).
+    /// `OpImageGather` of component `component` (carried by constant `component_id`), or
+    /// `OpImageSparseGather` (`sparse`).
     ImageGather {
         sampled_image: Value,
         coord: Value,
         component: u32,
         component_id: ConstId,
         ops: ImageOperands,
+        sparse: bool,
     },
-    /// `OpImageDrefGather`.
+    /// `OpImageDrefGather`, or `OpImageSparseDrefGather` (`sparse`).
     ImageDrefGather {
         sampled_image: Value,
         coord: Value,
         dref: Value,
         ops: ImageOperands,
+        sparse: bool,
     },
-    /// `OpImageRead`.
+    /// `OpImageRead`, or `OpImageSparseRead` (`sparse`).
     ImageRead {
         image: Value,
         coord: Value,
         ops: ImageOperands,
+        sparse: bool,
         mem: TexelMemory,
     },
     /// `OpColorAttachmentReadEXT` (`SPV_EXT_shader_tile_image`).
@@ -370,6 +375,9 @@ pub enum Inst {
         attachment: Value,
         sample: Option<Value>,
     },
+    /// `OpImageSparseTexelsResident`: whether the residency code of a sparse access says every
+    /// texel it accessed was resident.
+    ImageSparseTexelsResident(Value),
     /// `OpImageWrite`.
     ImageWrite {
         image: Value,
@@ -660,6 +668,7 @@ impl Inst {
                     f(*s);
                 }
             }
+            Inst::ImageSparseTexelsResident(code) => f(*code),
             Inst::ImageGather {
                 sampled_image,
                 coord,
@@ -888,6 +897,7 @@ impl Inst {
                     f(s);
                 }
             }
+            Inst::ImageSparseTexelsResident(code) => f(code),
             Inst::ImageGather {
                 sampled_image,
                 coord,
@@ -1013,6 +1023,7 @@ impl Inst {
             | Inst::ImageSample { .. }
             | Inst::ImageFetch { .. }
             | Inst::ImageDrefGather { .. }
+            | Inst::ImageSparseTexelsResident(_)
             | Inst::ImageQuery { .. }
             | Inst::ImageQueryLod { .. }
             | Inst::Derivative { .. }

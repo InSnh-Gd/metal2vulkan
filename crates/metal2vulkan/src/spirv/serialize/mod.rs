@@ -1974,16 +1974,27 @@ impl Ser<'_> {
                 o.extend(self.image_ops(ops)?);
                 w.inst(form.to_spirv(), &o)
             }
-            Inst::ImageFetch { image, coord, ops } => {
+            Inst::ImageFetch {
+                image,
+                coord,
+                ops,
+                sparse,
+            } => {
                 let mut o = with(head()?, &[v(*image)?, v(*coord)?]);
                 o.extend(self.image_ops(ops)?);
-                w.inst(Op::ImageFetch, &o)
+                let op = if *sparse {
+                    Op::ImageSparseFetch
+                } else {
+                    Op::ImageFetch
+                };
+                w.inst(op, &o)
             }
             Inst::ImageGather {
                 sampled_image,
                 coord,
                 component_id,
                 ops,
+                sparse,
                 ..
             } => {
                 let mut o = with(
@@ -1991,27 +2002,47 @@ impl Ser<'_> {
                     &[v(*sampled_image)?, v(*coord)?, self.cid(*component_id)?],
                 );
                 o.extend(self.image_ops(ops)?);
-                w.inst(Op::ImageGather, &o)
+                let op = if *sparse {
+                    Op::ImageSparseGather
+                } else {
+                    Op::ImageGather
+                };
+                w.inst(op, &o)
             }
             Inst::ImageDrefGather {
                 sampled_image,
                 coord,
                 dref,
                 ops,
+                sparse,
             } => {
                 let mut o = with(head()?, &[v(*sampled_image)?, v(*coord)?, v(*dref)?]);
                 o.extend(self.image_ops(ops)?);
-                w.inst(Op::ImageDrefGather, &o)
+                let op = if *sparse {
+                    Op::ImageSparseDrefGather
+                } else {
+                    Op::ImageDrefGather
+                };
+                w.inst(op, &o)
             }
             Inst::ImageRead {
                 image,
                 coord,
                 ops,
+                sparse,
                 mem,
             } => {
                 let mut o = with(head()?, &[v(*image)?, v(*coord)?]);
                 o.extend(self.storage_ops(ops, *mem, false)?);
-                w.inst(Op::ImageRead, &o)
+                let op = if *sparse {
+                    Op::ImageSparseRead
+                } else {
+                    Op::ImageRead
+                };
+                w.inst(op, &o)
+            }
+            Inst::ImageSparseTexelsResident(code) => {
+                w.inst(Op::ImageSparseTexelsResident, &with(head()?, &[v(*code)?]))
             }
             Inst::ColorAttachmentRead { attachment, sample } => {
                 let mut o = with(head()?, &[v(*attachment)?]);
