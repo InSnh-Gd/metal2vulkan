@@ -77,6 +77,7 @@ pub(super) fn reaches(s: &Sampling, image: CombinedImage) -> bool {
 pub(super) fn bound(s: &Sampling) -> Bound {
     match s.source {
         Source::Combined(key) => Bound::Slot(key.texture),
+        Source::SlotHeapSampler { key, .. } => Bound::Slot(key.texture),
         Source::Heap { handle, .. }
         | Source::HeapSampler { handle, .. }
         | Source::HeapArray { handle, .. } => Bound::Handle(handle),
@@ -167,11 +168,9 @@ pub(super) fn sampler_word(
             )?)),
             SamplerRef::Constexpr(words) => Ok(Word::Known(known(cx, words)?)),
         },
-        Source::HeapSampler { sampler, .. } => Ok(Word::Read(super::emit::sampler_word(
-            cx,
-            fb,
-            Pixel::Heap(sampler),
-        )?)),
+        Source::HeapSampler { sampler, .. } | Source::SlotHeapSampler { sampler, .. } => Ok(
+            Word::Read(super::emit::sampler_word(cx, fb, Pixel::Heap(sampler))?),
+        ),
         Source::HeapArray { sampler, key, .. } => {
             let samplers = usize::try_from(key.array)
                 .ok()
@@ -445,13 +444,15 @@ pub(super) fn candidate_taps(
     at: &[SValue],
     native: Vec<SValue>,
 ) -> BResult<Vec<SValue>> {
-    let Source::Combined(key) = s.source else {
-        return Ok(native);
+    let texture = match s.source {
+        Source::Combined(key) => key.texture,
+        Source::SlotHeapSampler { key, .. } => key.texture,
+        _ => return Ok(native),
     };
     if s.lanes != 2 || s.layer.is_some() || s.cube || s.depth {
         return Ok(native);
     }
-    let Some(held) = chroma::held(cx, fb, Bound::Slot(key.texture))? else {
+    let Some(held) = chroma::held(cx, fb, Bound::Slot(texture))? else {
         return Ok(native);
     };
     chroma::chosen(cx, fb, held, native, move |fb, _, bgrg| {
