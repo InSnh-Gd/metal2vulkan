@@ -7,8 +7,7 @@ use crate::air::ir::{BinOp, Const, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::error::{
-    ArgumentBufferCause, Capability, Error, Feature, InternalError, InternalKind, LowerFamily,
-    Unsupported,
+    Capability, Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported,
 };
 use crate::lower::access::handle::HandleTarget;
 use crate::lower::select::SelectCx;
@@ -22,7 +21,7 @@ use crate::pipeline::sym::{ImageAccess, SamplerRef, SlotClass, SlotRef, Stage};
 
 use super::{
     BiasReach, BindingKey, CubeFootprint, HeapKey, HeapSamplerKey, Lod, MinLevel, Offset, Pixel,
-    PixelPosition, SampleOp, Sampling, Source,
+    PixelPosition, SampleOp, Sampling, SlotHeapSamplerKey, Source,
 };
 
 fn refuse() -> Error {
@@ -291,12 +290,45 @@ pub fn select_sampling(
     if texture == HandleTarget::One(Candidate::Absent) {
         return AbsentArgument::select(cx, at, inst);
     }
-    // A static texture sampled through an argument buffer's sampler would pair the slot's own
-    // image with the heap sampler; it is not implemented.
-    if crate::lower::access::handle::heap_sampler_target(cx, smp)?.is_some() {
-        return Err(
-            Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
-        );
+    // A static texture (or switched static texture) sampled through an argument buffer's sampler
+    // pairs the slot's own set-1 identity image with the heap sampler's element in the set-1
+    // sampler array of its use.
+    if let Some(h) = crate::lower::access::handle::heap_sampler_target(cx, smp)? {
+        if matches!(texture, HandleTarget::Null) {
+            return Ok(TextureStrategy::Switch(Box::new(Switch {
+                handles: Vec::new(),
+                arms: Vec::new(),
+                null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
+                prelude: Prelude::Nothing,
+            })));
+        }
+        if !texture.switched() {
+            let HandleTarget::One(Candidate::Texture(index)) = texture else {
+                return Err(cx.invariant("a sampling operand of the wrong class"));
+            };
+            return select_slot(cx, call, index, SamplerArg::Heap(h), None);
+        }
+        let (tex_handle, textures) = split(texture);
+        let (hoist, queries) = tangled(cx, &ops, textures.len())?;
+        let mut arms = Vec::with_capacity(textures.len());
+        for tc in &textures {
+            let one = match *tc {
+                Candidate::Texture(index) => {
+                    select_slot(cx, call, index, SamplerArg::Heap(h), Some(hoist.is_some()))?
+                }
+                Candidate::Absent => AbsentArgument::select(cx, at, inst)?,
+                _ => return Err(cx.invariant("a texture operand with a sampler candidate")),
+            };
+            let lits = tex_handle.map_or_else(Vec::new, |_| vec![tc.handle()]);
+            arms.push((lits, one));
+        }
+        let prelude = prelude(cx, (hoist, queries), &arms, &ops, &[])?;
+        return Ok(TextureStrategy::Switch(Box::new(Switch {
+            handles: tex_handle.into_iter().collect(),
+            arms,
+            null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
+            prelude,
+        })));
     }
     let sampler = crate::lower::access::handle::sampler_target(cx, smp, m)?;
     // A sampling through the absent sampler is the absent read too.
@@ -1939,10 +1971,10 @@ fn select_one(
                 key,
             }
         }
-        (ImageRef::Slot(_), SamplerArg::Heap(_)) => {
-            return Err(
-                Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
-            )
+        (ImageRef::Slot(texture), SamplerArg::Heap(sampler)) => {
+            let key = SlotHeapSamplerKey { texture, compare };
+            cx.families.sampler.slot_heap_samplers.insert(key);
+            Source::SlotHeapSampler { sampler, key }
         }
     };
     // A depth comparison, the device's, reads the texture's depth image, which Vulkan may hold

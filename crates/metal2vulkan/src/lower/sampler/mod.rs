@@ -235,6 +235,15 @@ pub struct HeapSamplerKey {
     pub compare: bool,
 }
 
+/// One use of an argument buffer's sampler on a static texture slot: texture slot `texture`
+/// sampled through a heap sampler handle, with comparison or without. Its image and sampler
+/// array use are final once the slot's shape and numeric type are ([`finish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotHeapSamplerKey {
+    pub texture: u32,
+    pub compare: bool,
+}
+
 /// One use of a constexpr sampler array: heap group `group` sampled, with comparison or without,
 /// through the element of array `array` ([`SamplerPlan::arrays`]) a sampler handle chooses. Its
 /// binding is final once the group's numeric type is ([`finish`]).
@@ -289,6 +298,12 @@ pub enum Source {
         handle: ValueId,
         sampler: ValueId,
         key: HeapSamplerKey,
+    },
+    /// Static texture slot `key.texture`, through element `sampler` (a heap sampler handle's
+    /// value) of the set-1 sampler array of `key`'s use.
+    SlotHeapSampler {
+        sampler: ValueId,
+        key: SlotHeapSamplerKey,
     },
     /// Element `handle` of the heap array of `key.group`, through element `sampler - first` (a
     /// constexpr sampler handle's value, [`ConstexprArray::first`]) of the constexpr sampler array
@@ -659,7 +674,10 @@ impl Sampling {
     /// sampler its operation too.
     pub fn name(&self) -> &'static str {
         let compares = matches!(self.op, SampleOp::Gather { dref: Some(_), .. });
-        if let Source::HeapSampler { .. } = self.source {
+        if matches!(
+            self.source,
+            Source::HeapSampler { .. } | Source::SlotHeapSampler { .. }
+        ) {
             return match &self.op {
                 SampleOp::Sample { .. } => "sampler.argument_sampler.sample",
                 SampleOp::PixelFetch { .. } => "sampler.argument_sampler.pixel_fetch",
@@ -807,7 +825,9 @@ impl Sampling {
             Source::HeapArray { pushed, .. } => {
                 32 + ARRAY_WORDS + pushed.saturating_mul(IDENTITY_ELEMENT_WORDS)
             }
-            Source::HeapSampler { .. } => 56 + 2 * ENTRY_FIELD_WORDS,
+            Source::HeapSampler { .. } | Source::SlotHeapSampler { .. } => {
+                56 + 2 * ENTRY_FIELD_WORDS
+            }
         };
         // A `half` texel's exact rounding; the bicubic routines round their `half` result
         // themselves.
@@ -922,6 +942,11 @@ pub struct SamplerPlan {
     pub heap_samplers: BTreeSet<HeapSamplerKey>,
     /// The sampler array each reads, by its use, set by [`finish`].
     pub heap_sampler_decls: BTreeMap<HeapSamplerKey, SamplerUse>,
+    /// Every use of an argument buffer's sampler on a static texture slot.
+    pub slot_heap_samplers: BTreeSet<SlotHeapSamplerKey>,
+    /// Under the identity domains, each static-texture + heap-sampler pair's image and sampler
+    /// array use, set by [`finish`].
+    pub slot_heap_identity: BTreeMap<SlotHeapSamplerKey, IdentitySampling>,
     /// The constexpr sampler arrays heap samplings choose among, by [`HeapArrayKey::array`].
     pub arrays: Vec<ConstexprArray>,
     /// Every use of a constexpr sampler array.
@@ -1139,6 +1164,85 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             SamplerUse::new(key.compare, texel != TexelClass::Float),
         );
     }
+    let mut slot_heap_identity = BTreeMap::new();
+    if !cx.families.sampler.slot_heap_samplers.is_empty() {
+        let d = &cx.profile.fields().descriptors;
+        let mut missing = Vec::new();
+        let mut need = |have: bool, f: crate::device::requirements::VkFeature| {
+            if !have {
+                missing.push(crate::error::Capability::Feature(f));
+            }
+        };
+        need(
+            d.runtime_descriptor_array,
+            crate::device::requirements::VkFeature::RuntimeDescriptorArray,
+        );
+        need(
+            d.partially_bound,
+            crate::device::requirements::VkFeature::DescriptorBindingPartiallyBound,
+        );
+        need(
+            d.non_uniform_sampled_image,
+            crate::device::requirements::VkFeature::ShaderSampledImageArrayNonUniformIndexing,
+        );
+        need(
+            d.update_after_bind_sampled_image,
+            crate::device::requirements::VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+        );
+        if !missing.is_empty() {
+            return Err(Unsupported {
+                cause: Some(crate::error::Cause::ArgumentBuffer(
+                    crate::error::ArgumentBufferCause::HeapFeatures,
+                )),
+                ..Unsupported::needs_any_of(Feature::ArgumentBufferTextures, vec![missing])
+            }
+            .into());
+        }
+    }
+    for key in &cx.families.sampler.slot_heap_samplers {
+        let s = cx
+            .families
+            .texture
+            .slots
+            .get(&key.texture)
+            .ok_or_else(|| invariant("a slot heap sampler of an unplanned texture slot"))?;
+        let shape = s
+            .shape
+            .ok_or_else(|| invariant("a sampled texture slot without a shape"))?;
+        let texel = crate::lower::texture::image_class(s);
+        use crate::air::intrinsics::ImageDim as D;
+        let dim = match shape.dim {
+            D::D1 => Dim::D1,
+            D::D2 => Dim::D2,
+            D::D3 => Dim::D3,
+            D::Cube => Dim::Cube,
+            D::Buffer => return Err(invariant("a sampled texture buffer")),
+        };
+        let image = ImageDecl {
+            dim,
+            arrayed: shape.array,
+            multisampled: false,
+            depth: shape.depth,
+            usage: ImageUsage::Sampled,
+            format: crate::spv::ImageFormat::Unknown,
+            texel,
+            cube_as_array: false,
+            class: StorageImageClass::Identity,
+            level_views: None,
+            extended: None,
+            x_channel: false,
+        };
+        let refused = || Unsupported::identity(IdentityCause::TextureState);
+        let class = crate::lower::texture::identity_class(&image).ok_or_else(refused)?;
+        slot_heap_identity.insert(
+            *key,
+            IdentitySampling {
+                image,
+                class,
+                use_: SamplerUse::new(key.compare, texel != TexelClass::Float),
+            },
+        );
+    }
     // The bound format's treatment under the bicubic filter: a push field the consumer writes from
     // the bound texture, as for any slot's push field.
     for index in &cx.families.sampler.bicubic {
@@ -1161,6 +1265,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     cx.families.sampler.identity = identity;
     cx.families.sampler.heap_identity = heap_identity;
     cx.families.sampler.heap_sampler_decls = heap_sampler_decls;
+    cx.families.sampler.slot_heap_identity = slot_heap_identity;
     cx.families.sampler.heap_array_identity = heap_array_identity;
     Ok(())
 }
@@ -1171,7 +1276,9 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 /// requirements.
 pub fn heap_layout_features(plan: &Plan) -> Vec<crate::device::requirements::VkFeature> {
     use crate::device::requirements::VkFeature;
-    if plan.families.sampler.heap_sampler_decls.is_empty() {
+    if plan.families.sampler.heap_sampler_decls.is_empty()
+        && plan.families.sampler.slot_heap_identity.is_empty()
+    {
         return Vec::new();
     }
     vec![
@@ -1219,7 +1326,11 @@ pub fn declare(
     // `texture::SlotPlan::face_sampler`), and a slot's word is its pushed resource ID's
     // (`emit::sampler_word`).
     let sampling = &plan.families.sampler;
-    let slot_uses = sampling.identity.values().map(|i| i.use_);
+    let slot_uses = sampling
+        .identity
+        .values()
+        .chain(sampling.slot_heap_identity.values())
+        .map(|i| i.use_);
     let heap_uses = (sampling.heap_identity.values()).chain(sampling.heap_array_identity.values());
     let face_uses = (plan.families.texture.slots.values()).filter_map(|s| s.face_sampler());
     for use_ in slot_uses.chain(heap_uses.copied()).chain(face_uses) {

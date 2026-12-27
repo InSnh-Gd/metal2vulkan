@@ -213,14 +213,35 @@ define void @k_slot_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) %out, i32
   ret void
 }}
 
+define void @k_slot_2d_array_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(1) %arr) {{
+  %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
+  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
+  %sv = call {{ <4 x float>, i8 }} @air.sample_texture_2d_array.v4f32(ptr addrspace(1) %arr, ptr addrspace(2) %s, <2 x float> splat (float 5.000000e-01), i32 0, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %sx = extractvalue {{ <4 x float>, i8 }} %sv, 0
+  store <4 x float> %sx, ptr addrspace(1) %out, align 16
+  ret void
+}}
+
+define void @k_slot_depth_compare_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(1) %darr) {{
+  %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
+  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
+  %sv = call {{ float, i8 }} @air.sample_compare_depth_2d_array.f32(ptr addrspace(1) %darr, ptr addrspace(2) %s, <2 x float> splat (float 5.000000e-01), i32 0, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %sf = extractvalue {{ float, i8 }} %sv, 0
+  %v = insertelement <4 x float> zeroinitializer, float %sf, i64 0
+  store <4 x float> %v, ptr addrspace(1) %out, align 16
+  ret void
+}}
+
 declare ptr addrspace(2) @air.get_read_sampler()
 declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
 declare {{ <4 x float>, i8 }} @air.read_texture_cube.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, i32)
 declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, i1, <2 x i32>, i1, float, float, i32)
+declare {{ float, i8 }} @air.sample_compare_depth_2d_array.f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, float, i1, <2 x i32>, i1, float, float, i32)
 declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
 
-!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26}}
+!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !36, !37}}
 !air.version = !{{!9}}
 !air.language_version = !{{!10}}
 !0 = !{{ptr @k_heap_write, !1, !2}}
@@ -257,6 +278,12 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 !33 = !{{i32 3, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !35, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"D", !"air.arg_name", !"d"}}
 !34 = !{{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s0"}}
 !35 = !{{i32 0, i32 16, i32 0, !"float4", !"v"}}
+!36 = !{{ptr @k_slot_2d_array_heap_sampler, !1, !38}}
+!37 = !{{ptr @k_slot_depth_compare_heap_sampler, !1, !39}}
+!38 = !{{!3, !7, !8, !40}}
+!39 = !{{!3, !7, !8, !41}}
+!40 = !{{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"arr"}}
+!41 = !{{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d_array<float, sample>", !"air.arg_name", !"darr"}}
 "#
     )
 }
@@ -311,10 +338,16 @@ fn cause_of(e: &Error) -> Option<String> {
 
 /// The causes no IR is known to reach through provenance and access, each with why it has no input.
 /// An input that reaches one belongs among the inputs below, and the cause leaves this list.
-const UNREACHED: [(ArgumentBufferCause, &str); 1] = [(
-    ArgumentBufferCause::HandleDefinition,
-    "no IR known to reach it through provenance and access",
-)];
+const UNREACHED: [(ArgumentBufferCause, &str); 2] = [
+    (
+        ArgumentBufferCause::HandleDefinition,
+        "no IR known to reach it through provenance and access",
+    ),
+    (
+        ArgumentBufferCause::HeapSamplerOnSlotTexture,
+        "supported via Source::SlotHeapSampler over set-1 identity arrays",
+    ),
+];
 
 /// Each structure's input reaches its cause, no input reaches a cause of [`UNREACHED`], and the
 /// device's lack of a heap array's features is that cause on each device that lacks one (at least
@@ -351,7 +384,6 @@ fn each_argument_buffer_refusal_names_its_cause() {
         ),
     ];
     for (cause, entry) in [
-        ("HeapSamplerOnSlotTexture", "k_slot_heap_sampler"),
         ("MemberKind", "k_member_kind"),
         ("MemberKind", "k_member_kind_data"),
         ("MixedAccess", "k_mixed_access"),
@@ -363,6 +395,9 @@ fn each_argument_buffer_refusal_names_its_cause() {
         ("HeapCube", "k_heap_cube"),
     ] {
         outcomes.push((cause, entry, compile(&text, entry, &m3).map(|_| ())));
+    }
+    if let Err(e) = compile(&text, "k_slot_heap_sampler", &m3) {
+        panic!("k_slot_heap_sampler (slot texture + argument-buffer sampler) is refused: {e}");
     }
     if let Err(e) = compile(&ubt, "ubt_cast", &m3) {
         panic!("ubt_cast, a buffer of no layout read at a constant offset, is refused: {e}");
@@ -447,4 +482,33 @@ fn a_member_phi_of_one_heap_handle_lowers_as_its_load() {
     let direct = accesses("k_member_phi_direct");
     assert!(!direct.is_empty(), "k_member_phi_direct: no image access");
     assert_eq!(accesses("k_member_phi"), direct);
+}
+
+/// Static slot textures (`texture2d`, `texture2d_array`, `depth2d_array`) sampled through an
+/// argument-buffer sampler lower cleanly through the set-1 identity arrays and pass SPIR-V
+/// validation, while refusing when the required non-uniform descriptor-indexing feature is absent.
+#[test]
+fn slot_texture_with_heap_sampler_validates_and_checks_features() {
+    let Some(text) = assemble_text("abc_slot_heap_sampler", &kernels()) else {
+        return;
+    };
+    let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
+    for entry in [
+        "k_slot_heap_sampler",
+        "k_slot_2d_array_heap_sampler",
+        "k_slot_depth_compare_heap_sampler",
+    ] {
+        let a = compile(&text, entry, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let (_, words) = link_and_validate(&a, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        assert!(!words.is_empty(), "{entry}: empty SPIR-V");
+    }
+    if let Ok(no_non_uniform) = m3_without(VkFeature::ShaderSampledImageArrayNonUniformIndexing) {
+        let err = compile(&text, "k_slot_2d_array_heap_sampler", &no_non_uniform)
+            .expect_err("must refuse when ShaderSampledImageArrayNonUniformIndexing is absent");
+        assert_eq!(
+            cause_of(&err).as_deref(),
+            Some("HeapFeatures"),
+            "unexpected error: {err}"
+        );
+    }
 }

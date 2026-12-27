@@ -50,6 +50,11 @@ pub(crate) fn texture_slot(plan: &Plan, index: u32) -> ResourceSlot {
         None => (plan.families.sampler.identity.iter())
             .find(|(key, _)| key.texture == index)
             .map(|(_, i)| i.class)
+            .or_else(|| {
+                (plan.families.sampler.slot_heap_identity.iter())
+                    .find(|(key, _)| key.texture == index)
+                    .map(|(_, i)| i.class)
+            })
             .unwrap_or_else(|| panic!("texture slot {index} is neither declared nor sampled")),
     };
     ResourceSlot {
