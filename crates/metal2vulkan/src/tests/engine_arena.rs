@@ -1732,3 +1732,95 @@ fn an_integer_threadgroup_address_outside_the_static_objects_is_refused() {
         }
     }
 }
+
+/// An arena or constant-blob pointer `phi` whose incoming arms mix runtime `getelementptr`s with
+/// constant global addresses and constant `getelementptr` expressions materializes each constant's
+/// `u32` byte offset on its incoming edge, passes L3, and reads the exact elements on the CPU
+/// interpreter across profiles.
+#[test]
+fn an_arena_or_blob_phi_with_constant_pointer_arms_materializes_their_offsets() {
+    let text = r#"@pad = internal addrspace(3) global [8 x i32] undef, align 4
+@lut = internal addrspace(3) global [96 x i8] undef, align 1
+@c_a = internal addrspace(2) constant [4 x i32] [i32 10, i32 20, i32 30, i32 40], align 4
+@c_b = internal addrspace(2) constant [4 x i32] [i32 100, i32 200, i32 300, i32 400], align 4
+
+declare void @air.wg.barrier(i32, i32)
+
+define void @phi_const_offsets(ptr addrspace(1) %out, i32 %t) {
+entry:
+  %p_pad = getelementptr inbounds [8 x i32], ptr addrspace(3) @pad, i32 0, i32 0
+  store i32 1, ptr addrspace(3) %p_pad, align 4
+  %t3 = mul i32 %t, 3
+  %b0 = trunc i32 %t3 to i8
+  %e0 = getelementptr inbounds [96 x i8], ptr addrspace(3) @lut, i32 0, i32 %t
+  store i8 %b0, ptr addrspace(3) %e0, align 1
+  %i1 = add i32 %t, 32
+  %b1 = add i8 %b0, 5
+  %e1 = getelementptr inbounds [96 x i8], ptr addrspace(3) @lut, i32 0, i32 %i1
+  store i8 %b1, ptr addrspace(3) %e1, align 1
+  %i2 = add i32 %t, 64
+  %b2 = add i8 %b0, 11
+  %e2 = getelementptr inbounds [96 x i8], ptr addrspace(3) @lut, i32 0, i32 %i2
+  store i8 %b2, ptr addrspace(3) %e2, align 1
+  tail call void @air.wg.barrier(i32 2, i32 1)
+  %dyn32 = getelementptr inbounds i8, ptr addrspace(3) @lut, i32 32
+  %cb_dyn = getelementptr inbounds [4 x i32], ptr addrspace(2) @c_b, i32 0, i32 1
+  %arm = and i32 %t, 3
+  switch i32 %arm, label %join [
+    i32 1, label %arm1
+    i32 2, label %arm2
+  ]
+arm1:
+  br label %join
+arm2:
+  br label %join
+join:
+  %tg_base = phi ptr addrspace(3) [ %dyn32, %arm1 ], [ getelementptr inbounds ([96 x i8], ptr addrspace(3) @lut, i64 0, i64 64), %arm2 ], [ @lut, %entry ]
+  %c_base = phi ptr addrspace(2) [ %cb_dyn, %arm1 ], [ getelementptr inbounds ([4 x i32], ptr addrspace(2) @c_a, i64 0, i64 2), %arm2 ], [ @c_a, %entry ]
+  %tg_p = getelementptr inbounds i8, ptr addrspace(3) %tg_base, i32 %t
+  %tg_b = load i8, ptr addrspace(3) %tg_p, align 1
+  %tg_v = zext i8 %tg_b to i32
+  %k_idx = and i32 %t, 1
+  %c_p = getelementptr inbounds i32, ptr addrspace(2) %c_base, i32 %k_idx
+  %c_v = load i32, ptr addrspace(2) %c_p, align 4
+  %sum = add i32 %tg_v, %c_v
+  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %t
+  store i32 %sum, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!9}
+!air.language_version = !{!10}
+!0 = !{ptr @phi_const_offsets, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
+!9 = !{i32 2, i32 8, i32 0}
+!10 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let Some(bc) = assemble("phi_const_offsets", text) else {
+        return;
+    };
+    let want: Vec<u32> = (0..32u32)
+        .map(|t| {
+            let b0 = ((t * 3) & 0xFF) as u8;
+            let (tg, c) = match t & 3 {
+                1 => (b0.wrapping_add(5) as u32, [200, 300][(t & 1) as usize]),
+                2 => (b0.wrapping_add(11) as u32, [30, 40][(t & 1) as usize]),
+                _ => (b0 as u32, [10, 20][(t & 1) as usize]),
+            };
+            tg + c
+        })
+        .collect();
+    for stem in PROFILES {
+        let prof = p(stem);
+        let a = compile(&bc, "phi_const_offsets", &prof).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        link_and_validate(&a, &prof).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        let (plan, m) = typed_module(&bc, "phi_const_offsets", &prof).expect("module");
+        let res = resources(&plan, 0, 32, 32, &[]);
+        let got = run_both(&m, &res).unwrap_or_else(|e| panic!("{stem}: interp: {e}"));
+        assert_eq!(got, want, "{stem}");
+    }
+}

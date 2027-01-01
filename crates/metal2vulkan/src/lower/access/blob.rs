@@ -137,7 +137,8 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, 
     if !is_blob(cx, v)? {
         return Ok(None);
     }
-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
+    let planned = matches!(v, Value::Inst(p) if cx.families.access.offset_phis.contains(&p));
+    if !planned && super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
         return Err(refuse(AccessCause::ConstantOperand));
     }
     Ok(Some(DemoteTy::ArenaOffset))

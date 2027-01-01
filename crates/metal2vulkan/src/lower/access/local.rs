@@ -1402,23 +1402,69 @@ fn arena_null(cx: &SelectCx<'_>, arena: Arena) -> bool {
     arena == Arena::Private && cx.memory.priv_arena.null_word
 }
 
+/// Plan the arena, typed-object, and constant-blob phis that take in constant pointers: a phi
+/// whose every constant incoming value resolves to a constant `u32` offset in the phi's home or
+/// blob is recorded in `AccessPlan::offset_phis`, each constant's offset in
+/// `AccessPlan::offset_constants`, and the phi's incoming edge materializes it
+/// (`pointer::phi_incoming`).
+pub fn plan_offset_phis(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+    let body = cx.body;
+    let entry = crate::budget::tree_bytes(1, std::mem::size_of::<InstId>());
+    let constant = crate::budget::tree_bytes(1, std::mem::size_of::<(ConstId, u32)>());
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let InstKind::Phi { incoming, .. } = &inst.kind else {
+            continue;
+        };
+        if !incoming.iter().any(|(v, _)| matches!(v, Value::Const(_))) {
+            continue;
+        }
+        let here = Value::Inst(id);
+        let home = home_of(cx, here);
+        let in_blob = match home {
+            Some(_) => false,
+            None => super::blob::is_blob(cx, here)?,
+        };
+        if home.is_none() && !in_blob {
+            continue;
+        }
+        let mut all = true;
+        for (v, _) in incoming.iter() {
+            m.tick(1)?;
+            let Value::Const(c) = v else { continue };
+            let ptr = match home {
+                Some(h) => local_ptr(cx, *v, h),
+                None => super::blob::blob_ptr(cx, *v),
+            };
+            match ptr {
+                Ok(LocalPtr::Offset(off)) => {
+                    if !cx.families.access.offset_constants.contains_key(c) {
+                        m.charge(constant)?;
+                    }
+                    cx.families.access.offset_constants.insert(*c, off);
+                }
+                _ => all = false,
+            }
+        }
+        if all {
+            m.charge(entry)?;
+            cx.families.access.offset_phis.insert(id);
+        }
+    }
+    Ok(())
+}
+
 /// The lowered representation of an arena or typed-object pointer `v`
 /// (`DemoteTy::ArenaOffset`), `None` for any other pointer. A phi with a constant incoming
-/// pointer is refused (its copy would need the constant materialized in the incoming block),
-/// but for the null pointer into an arena that keeps its first word for it, whose copy stores
-/// offset 0.
+/// pointer is accepted when every constant incoming value resolves to a constant `u32` offset
+/// ([`plan_offset_phis`]), materialized on the incoming edge (`pointer::phi_incoming`).
 pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
-    let Some(home) = home_of(cx, v) else {
+    if home_of(cx, v).is_none() {
         return Ok(None);
-    };
-    if let Some(i) = super::phis::incoming(cx, v)? {
-        let null_only = match home {
-            Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
-            _ => false,
-        };
-        if i.constant && !null_only {
-            return Err(refuse(AccessCause::ConstantOperand));
-        }
+    }
+    let planned = matches!(v, Value::Inst(p) if cx.families.access.offset_phis.contains(&p));
+    if !planned && super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
+        return Err(refuse(AccessCause::ConstantOperand));
     }
     Ok(Some(DemoteTy::ArenaOffset))
 }
@@ -2111,7 +2157,7 @@ fn typed_access_offset(
         true => alloca::fragment_path(cx.entry, &cx.memory.layouts, obj, count, shape, ty),
         false => None,
     };
-    let (path, fragment, part, cast_to) = match part {
+    let (path, fragment, part, cast_to, flat_ty) = match part {
         Some((path, part, matrix)) => {
             let whole = crate::lower::arith::lowered_type(cx.entry, cx.profile, matrix)?;
             let pair = fragment::fragment_form(&whole)
@@ -2126,7 +2172,7 @@ fn typed_access_offset(
             if !fits {
                 return Err(refuse(AccessCause::AccessType));
             }
-            (path, None, Some(part), None)
+            (path, None, Some(part), None, ty)
         }
         None => {
             let allow_vec = matches!(home, Home::Alloca(_));
@@ -2159,13 +2205,13 @@ fn typed_access_offset(
             } else {
                 Some(held)
             };
-            (path, fragment, None, cast_to)
+            (path, fragment, None, cast_to, leaf_ty)
         }
     };
     // A flat threadgroup object's access indexes its leaves, from the pointer's offset.
     let flat = shared_flat(cx, home);
     let path = match flat {
-        Some(f) => flat_path(path, f, shape, ty)?,
+        Some(f) => flat_path(path, f, shape, flat_ty)?,
         None => path,
     };
     // Every dynamic index stays inside its object (`TypedAccess::clamped`).

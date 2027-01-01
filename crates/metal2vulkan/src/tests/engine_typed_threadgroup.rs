@@ -417,3 +417,46 @@ define void @big(ptr addrspace(1) %out, i32 %t) {{
         assert!(local.typed.is_empty(), "{stem}");
     }
 }
+
+/// A flat typed `[64 x float]` threadgroup array written via `i32` stores at dynamic indices and
+/// read back as `float` after a workgroup barrier stays a typed `Workgroup` variable (`FlatShared`)
+/// and preserves every IEEE-754 bit pattern on the CPU interpreter.
+#[test]
+fn a_flat_float_array_written_as_i32_and_read_as_float_keeps_every_bit_pattern() {
+    let text = format!(
+        r#"@table = internal unnamed_addr addrspace(3) global [64 x float] undef, align 4
+
+define void @flat_bitcast(ptr addrspace(1) %out, i32 %t) {{
+  %m = mul i32 %t, 2654435761
+  %bits = and i32 %m, 2139095039
+  %idx = zext i32 %t to i64
+  %p = getelementptr inbounds [64 x float], ptr addrspace(3) @table, i64 0, i64 %idx
+  store i32 %bits, ptr addrspace(3) %p, align 4
+  tail call void @air.wg.barrier(i32 2, i32 1)
+  %r = sub i32 63, %t
+  %q = getelementptr inbounds [64 x float], ptr addrspace(3) @table, i32 0, i32 %r
+  %x = load float, ptr addrspace(3) %q, align 4
+  %w = bitcast float %x to i32
+  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %t
+  store i32 %w, ptr addrspace(1) %o, align 4
+  ret void
+}}
+
+{}"#,
+        KERNEL_MD.replace("NAME", "flat_bitcast")
+    );
+    let Some(bc) = assemble("flat_bitcast", &text) else {
+        return;
+    };
+    let want: Vec<u32> = (0..64u32)
+        .map(|t| ((63 - t).wrapping_mul(2_654_435_761)) & 0x7F7F_FFFF)
+        .collect();
+    for stem in PROFILES {
+        let prof = p(stem);
+        l3(&bc, "flat_bitcast", &prof, stem);
+        let (plan, m) = typed_module(&bc, "flat_bitcast", &prof).expect("module");
+        assert_eq!(plan.families.access.local.typed.len(), 1, "{stem}");
+        assert!(plan.families.access.local.tg.is_none(), "{stem}");
+        assert_eq!(run_both(&m, &resources(&plan)), want, "{stem}");
+    }
+}

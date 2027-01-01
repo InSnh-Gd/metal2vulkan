@@ -28,9 +28,11 @@
 //! data access (a load or store of a non-pointer, a memory intrinsic's bytes) overlaps a pointer
 //! slot, or a data access's bytes are not translation-time constants (a GEP into an array field
 //! reaches its array's bytes, `provenance`'s **Array fields**); unless it is a pool
-//! (below). And every alloca is open when some
+//! (below). When every access of a non-pooled alloca is at an exact offset and at least one
+//! pointer slot stays disciplined, only the broken exact slots open ([`CellFacts::open_slots`])
+//! while its clean slots keep forwarding. And every alloca is open when some
 //! access goes through a thread-space pointer that may be `Dynamic` (it may alias any alloca). A
-//! verification that opens allocas or makes pools reruns the fixpoint with them open or pooled; a
+//! verification that opens allocas or slots or makes pools reruns the fixpoint; a
 //! second one opens every alloca, so the analysis runs at most three rounds.
 //!
 //! **Pools**. An alloca reached only through the accesses above whose slots are not disciplined,
@@ -162,6 +164,9 @@ pub struct CellFacts {
     pub all_open: bool,
     /// Allocas whose pointer loads are `Dynamic`.
     pub open: BTreeSet<InstId>,
+    /// Exact slots `(alloca, offset)` whose pointer loads are `Dynamic` while the alloca's other
+    /// disciplined exact slots keep forwarding.
+    pub open_slots: BTreeSet<(InstId, i64)>,
     /// Forwarding allocas whose slots are not disciplined, each holding thread-space pointers only:
     /// a pointer loaded from one is one of the pool's pointers (module doc, **Pools**).
     pub pooled: BTreeSet<InstId>,
@@ -202,6 +207,37 @@ impl CellFacts {
         any
     }
 
+    /// Whether a pointer access at `range` through `roots` lands only in forwarding cell slots.
+    pub fn forwards_at(&self, roots: &[Root], range: OffsetRange) -> bool {
+        if !self.forwards(roots) {
+            return false;
+        }
+        if self.open_slots.is_empty() {
+            return true;
+        }
+        let slot = Slot::of(range);
+        roots.iter().all(|r| match (r, slot) {
+            (Root::Alloca(a), Slot::At(o)) => !self.open_slots.contains(&(*a, o)),
+            (Root::Alloca(a), Slot::Any) => self
+                .open_slots
+                .range((*a, i64::MIN)..=(*a, i64::MAX))
+                .next()
+                .is_none(),
+            _ => true,
+        })
+    }
+
+    /// Whether `[lo, hi)` in alloca `a` overlaps any individually opened pointer slot.
+    pub fn overlaps_open_slot(&self, a: InstId, lo: i64, hi: i64) -> bool {
+        if self.open_slots.is_empty() || lo >= hi {
+            return false;
+        }
+        let from = lo.saturating_sub(POINTER_BYTES - 1);
+        self.open_slots
+            .range((a, from)..(a, hi))
+            .any(|&(_, o)| o < hi && lo < o.saturating_add(POINTER_BYTES))
+    }
+
     /// The slot group of cell access `access` ([`CellFacts::groups`]).
     pub fn group(&self, access: InstId) -> Option<InstId> {
         self.groups.get(&access).copied()
@@ -211,6 +247,7 @@ impl CellFacts {
     pub fn retained_bytes(&self) -> usize {
         (self.open.len() + self.pooled.len() + self.accesses.len())
             * map_entry_bytes::<InstId, ()>()
+            + self.open_slots.len() * map_entry_bytes::<(InstId, i64), ()>()
             + self.groups.len() * map_entry_bytes::<InstId, InstId>()
             + self.bits.len() * map_entry_bytes::<InstId, Value>()
             + self.words.len() * map_entry_bytes::<InstId, InstId>()
@@ -405,7 +442,7 @@ impl Cx<'_> {
         m: &mut Meter,
     ) -> Result<Option<PtrFact>, Error> {
         let roots = self.sets.get(f.roots);
-        if !self.cells.facts.forwards(roots) {
+        if !self.cells.facts.forwards_at(roots, f.range) {
             return Ok(None);
         }
         let cells: Vec<InstId> = roots
@@ -465,7 +502,7 @@ impl Cx<'_> {
                 continue;
             }
             let roots = self.sets.get(pf.roots);
-            if !self.cells.facts.forwards(roots) {
+            if !self.cells.facts.forwards_at(roots, pf.range) {
                 // A thread-space pointer stored where no cell forwards it: data read back from
                 // there may carry it into a pool.
                 if !self.cells.facts.pooled.is_empty()
@@ -551,8 +588,12 @@ impl Cx<'_> {
         &mut self,
         dst: Value,
         src: Value,
+        len: u64,
         m: &mut Meter,
     ) -> Result<Option<CopyEnds>, Error> {
+        let Ok(len) = i64::try_from(len) else {
+            return Ok(None);
+        };
         let (df, sf) = (self.get(dst, m)?, self.get(src, m)?);
         if df == PtrFact::BOTTOM || sf == PtrFact::BOTTOM {
             return Ok(None);
@@ -560,14 +601,28 @@ impl Cx<'_> {
         let (Slot::At(d), Slot::At(s)) = (Slot::of(df.range), Slot::of(sf.range)) else {
             return Ok(None);
         };
+        let (Some(shi), Some(dhi)) = (s.checked_add(len), d.checked_add(len)) else {
+            return Ok(None);
+        };
         let (droots, sroots) = (self.sets.get(df.roots), self.sets.get(sf.roots));
         if !self.cells.facts.forwards(droots) || !self.cells.facts.forwards(sroots) {
             return Ok(None);
         }
+        let src_cells = allocas(sroots);
+        let dst_cells = allocas(droots);
+        if src_cells
+            .iter()
+            .any(|&a| self.cells.facts.overlaps_open_slot(a, s, shi))
+            || dst_cells
+                .iter()
+                .any(|&b| self.cells.facts.overlaps_open_slot(b, d, dhi))
+        {
+            return Ok(None);
+        }
         Ok(Some(CopyEnds {
-            src: allocas(sroots),
+            src: src_cells,
             s,
-            dst: allocas(droots),
+            dst: dst_cells,
             d,
         }))
     }
@@ -586,7 +641,7 @@ impl Cx<'_> {
                 let Some(&(dst, src, len)) = self.cells.copies.get(i) else {
                     break;
                 };
-                let Some(ends) = self.copy_endpoints(dst, src, m)? else {
+                let Some(ends) = self.copy_endpoints(dst, src, len, m)? else {
                     continue;
                 };
                 let Ok(len) = i64::try_from(len) else {
@@ -780,7 +835,12 @@ impl Cx<'_> {
                 continue;
             }
             let pf = self.get(ptr, m)?;
-            if pf != PtrFact::BOTTOM && self.cells.facts.forwards(self.sets.get(pf.roots)) {
+            if pf != PtrFact::BOTTOM
+                && self
+                    .cells
+                    .facts
+                    .forwards_at(self.sets.get(pf.roots), pf.range)
+            {
                 out.push(me);
             }
         }
@@ -793,6 +853,8 @@ impl Cx<'_> {
 struct Use {
     /// Exact pointer slots, with the pointer type accessed there.
     slots: BTreeMap<i64, TypeId>,
+    /// Exact pointer slots accessed as two pointer types or through a partly non-forwarding root.
+    conflicted: BTreeSet<i64>,
     /// The pointer type of a pointer access at an unknown offset.
     wild: Option<TypeId>,
     /// Some pointer access at an unknown offset is not proven to lie at a multiple of the
@@ -881,7 +943,7 @@ fn bit_copy_ends(cx: &mut Cx<'_>, body: &Body, m: &mut Meter) -> Result<BitCopie
         };
         m.charge(map_entry_bytes::<InstId, InstId>())?;
         stores.insert(store, load);
-        let end = cx.copy_endpoints(dst, src, m)?;
+        let end = cx.copy_endpoints(dst, src, POINTER_BYTES as u64, m)?;
         if !ends.contains_key(&load) {
             m.charge(map_entry_bytes::<InstId, Vec<CopyEnds>>())?;
             charged += map_entry_bytes::<InstId, Vec<CopyEnds>>();
@@ -927,7 +989,7 @@ fn pointer_words(cx: &mut Cx<'_>, m: &mut Meter) -> Result<BTreeMap<InstId, Inst
             continue;
         };
         let f = cx.get(addr, m)?;
-        if f != PtrFact::BOTTOM && cx.cells.facts.forwards(cx.sets.get(f.roots)) {
+        if f != PtrFact::BOTTOM && cx.cells.facts.forwards_at(cx.sets.get(f.roots), f.range) {
             m.charge(map_entry_bytes::<InstId, InstId>())?;
             out.insert(l, c);
         }
@@ -949,7 +1011,8 @@ fn pointer_bits(cx: &mut Cx<'_>, m: &mut Meter) -> Result<Bits, Error> {
             break;
         };
         let f = cx.get(addr, m)?;
-        let forwards = f != PtrFact::BOTTOM && cx.cells.facts.forwards(cx.sets.get(f.roots));
+        let forwards =
+            f != PtrFact::BOTTOM && cx.cells.facts.forwards_at(cx.sets.get(f.roots), f.range);
         m.charge(map_entry_bytes::<InstId, InstId>())?;
         by_store.insert(store, c);
         match by_cast.get_mut(&c) {
@@ -1094,6 +1157,11 @@ impl Round {
                 u.slots
                     .len()
                     .saturating_mul(map_entry_bytes::<i64, TypeId>())
+                    .saturating_add(
+                        u.conflicted
+                            .len()
+                            .saturating_mul(map_entry_bytes::<i64, ()>()),
+                    )
                     .saturating_add(u.data.len().saturating_mul(range))
                     .saturating_add(u.zero.len().saturating_mul(range))
             })
@@ -1216,7 +1284,7 @@ impl Round {
                     note_access(cx, uses, &mut aliased, *ptr, ty, m)?;
                     if cx.space_of(ty).is_some() {
                         let pf = cx.get(*ptr, m)?;
-                        if !cx.cells.facts.forwards(cx.sets.get(pf.roots)) {
+                        if !cx.cells.facts.forwards_at(cx.sets.get(pf.roots), pf.range) {
                             open_roots(cx, uses, *val, m)?;
                         }
                     }
@@ -1291,8 +1359,20 @@ impl Round {
                 grow(&mut out.pooled, 1, m)?;
                 out.pooled.push(*a);
             } else if !pool {
-                grow(&mut out.open, 1, m)?;
-                out.open.push(*a);
+                let slots = if pooled { None } else { broken_slots(u, m)? };
+                if let Some(slots) = slots {
+                    let released = slots.capacity().saturating_mul(std::mem::size_of::<i64>());
+                    for o in slots {
+                        if !cx.cells.facts.open_slots.contains(&(*a, o)) {
+                            grow(&mut out.open_slots, 1, m)?;
+                            out.open_slots.push((*a, o));
+                        }
+                    }
+                    m.release(released);
+                } else {
+                    grow(&mut out.open, 1, m)?;
+                    out.open.push(*a);
+                }
             }
         }
         Ok(out)
@@ -1304,6 +1384,8 @@ impl Round {
 pub(super) struct Verdict {
     /// The allocas it opens.
     pub(super) open: Vec<InstId>,
+    /// Exact `(alloca, offset)` slots it opens while keeping the alloca's clean slots closed.
+    pub(super) open_slots: Vec<(InstId, i64)>,
     /// The allocas that forward as pools from the next round.
     pub(super) pooled: Vec<InstId>,
 }
@@ -1311,13 +1393,17 @@ pub(super) struct Verdict {
 impl Verdict {
     /// The round's facts stand: nothing opens and no pool is new.
     pub(super) fn holds(&self) -> bool {
-        self.open.is_empty() && self.pooled.is_empty()
+        self.open.is_empty() && self.open_slots.is_empty() && self.pooled.is_empty()
     }
 
-    /// The ledger bytes the two lists hold.
+    /// The ledger bytes the lists hold.
     pub(super) fn bytes(&self) -> usize {
         (self.open.capacity() + self.pooled.capacity())
             .saturating_mul(std::mem::size_of::<InstId>())
+            + self
+                .open_slots
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(InstId, i64)>())
     }
 }
 
@@ -1620,7 +1706,9 @@ fn slot_copy(
     {
         return Ok(None);
     }
-    Ok(cx.copy_endpoints(*dst, *src, m)?.map(|ends| (ends, len)))
+    Ok(cx
+        .copy_endpoints(*dst, *src, len as u64, m)?
+        .map(|ends| (ends, len)))
 }
 
 /// Settle the slot copies. A copy moves each source pointer slot that lies wholly inside its bytes
@@ -1664,7 +1752,9 @@ fn settle_copies(
                         m.tick(1)?;
                         match u.slots.get(&t) {
                             Some(&had) if had == ty => {}
-                            Some(_) => u.open = true,
+                            Some(_) => {
+                                note_conflict(u, t, m)?;
+                            }
                             None => {
                                 m.charge(map_entry_bytes::<i64, TypeId>())?;
                                 u.slots.insert(t, ty);
@@ -1835,14 +1925,74 @@ fn copy_disciplined(
 impl Use {
     /// Some pointer is stored into or loaded from the alloca: only then does forwarding matter.
     fn pointers(&self) -> bool {
-        self.wild.is_some() || !self.slots.is_empty()
+        self.wild.is_some() || !self.slots.is_empty() || !self.conflicted.is_empty()
+    }
+}
+
+/// The broken exact slots of `u` when `u` has only exact-offset accesses and at least one clean
+/// forwarding slot survives (charged to `m` when returned); `None` when the whole alloca must open.
+fn broken_slots(u: &Use, m: &mut Meter) -> Result<Option<Vec<i64>>, Error> {
+    if u.open || u.wild.is_some() || u.data_unknown {
+        return Ok(None);
+    }
+    let mut broken = Vec::new();
+    let mut kept = 0usize;
+    let check = (|| -> Result<(), Error> {
+        for &o in u.slots.keys() {
+            m.tick(1)?;
+            let hi = o.saturating_add(POINTER_BYTES);
+            let slot_overlap = u
+                .slots
+                .range(o.saturating_sub(POINTER_BYTES - 1)..hi)
+                .any(|(&o2, _)| o2 != o);
+            let mut data_overlap = false;
+            for &(lo, dhi) in u.data.range(..(hi, i64::MAX)) {
+                m.tick(1)?;
+                if lo < hi && o < dhi {
+                    data_overlap = true;
+                    break;
+                }
+            }
+            let mut partial_zero = false;
+            for &(zlo, zhi) in u.zero.range(..(hi, i64::MAX)) {
+                m.tick(1)?;
+                if zlo < zhi && zlo < hi && o < zhi && !(zlo <= o && hi <= zhi) {
+                    partial_zero = true;
+                    break;
+                }
+            }
+            if u.conflicted.contains(&o) || slot_overlap || data_overlap || partial_zero {
+                grow(&mut broken, 1, m)?;
+                broken.push(o);
+            } else {
+                kept += 1;
+            }
+        }
+        for &o in &u.conflicted {
+            m.tick(1)?;
+            if !u.slots.contains_key(&o) {
+                grow(&mut broken, 1, m)?;
+                broken.push(o);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = check {
+        m.release(broken.capacity().saturating_mul(std::mem::size_of::<i64>()));
+        return Err(e);
+    }
+    if kept > 0 && !broken.is_empty() {
+        Ok(Some(broken))
+    } else {
+        m.release(broken.capacity().saturating_mul(std::mem::size_of::<i64>()));
+        Ok(None)
     }
 }
 
 /// Whether one alloca's accesses keep its pointer slots apart from each other and from its data:
 /// one work unit per slot and per data access it reads.
 fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
-    if u.open {
+    if u.open || !u.conflicted.is_empty() {
         return Ok(false);
     }
     if let Some(w) = u.wild {
@@ -1926,6 +2076,14 @@ fn note_range(u: &mut Use, range: (i64, i64), m: &mut Meter) -> Result<bool, Err
     Ok(u.data.insert(range))
 }
 
+fn note_conflict(u: &mut Use, o: i64, m: &mut Meter) -> Result<(), Error> {
+    if !u.conflicted.contains(&o) {
+        m.charge(map_entry_bytes::<i64, ()>())?;
+        u.conflicted.insert(o);
+    }
+    Ok(())
+}
+
 /// The store size of a pointer (the AIR datalayout's `p:64`).
 const POINTER_BYTES: i64 = 8;
 
@@ -1948,8 +2106,9 @@ fn note_access(
     }
     let pointer = cx.space_of(ty).is_some();
     let size = cx.layouts.store_size(ty);
-    // A pointer moved through an address that does not forward is lost to every cell it reaches.
-    let lost = pointer && !cx.cells.facts.forwards(&roots);
+    let slot = Slot::of(f.range);
+    // A pointer moved through an address that does not forward is lost to every cell slot it reaches.
+    let lost = pointer && !cx.cells.facts.forwards_at(&roots, f.range);
     for r in roots {
         let Root::Alloca(a) = r else { continue };
         if !uses.contains_key(&a) {
@@ -1957,19 +2116,27 @@ fn note_access(
         }
         let u = uses.entry(a).or_default();
         if lost {
-            u.open = true;
+            match slot {
+                Slot::At(o) if cx.cells.facts.open_slots.contains(&(a, o)) => {
+                    note_range(u, (o, o.saturating_add(POINTER_BYTES)), m)?;
+                }
+                Slot::At(o) if size == Some(POINTER_BYTES as u64) => {
+                    note_conflict(u, o, m)?;
+                }
+                _ => u.open = true,
+            }
         } else if pointer {
             if size != Some(POINTER_BYTES as u64) {
                 u.open = true;
                 continue;
             }
-            match Slot::of(f.range) {
+            match slot {
                 Slot::At(o) => {
                     if !u.slots.contains_key(&o) {
                         m.charge(map_entry_bytes::<i64, TypeId>())?;
                     }
                     if u.slots.insert(o, ty).is_some_and(|t| t != ty) {
-                        u.open = true;
+                        note_conflict(u, o, m)?;
                     }
                 }
                 Slot::Any => {
@@ -2224,5 +2391,32 @@ mod tests {
             !disciplined(yu, &mut m).expect("y"),
             "data met a wild access"
         );
+    }
+
+    /// When an alloca has only exact-offset accesses and a clean pointer slot survives beside an
+    /// overlapped one (including nested data intervals), only the overlapped slot opens and the
+    /// returned vector balances the byte ledger; when no clean slot survives, `broken_slots`
+    /// returns `None` with zero retained bytes.
+    #[test]
+    fn broken_slots_opens_only_overlapped_exact_slots_and_balances_the_ledger() {
+        let ty = TypeId::new(7);
+        let mut u = Use::default();
+        u.slots.insert(0, ty);
+        u.slots.insert(24, ty);
+        u.data.insert((8, 40));
+        u.data.insert((12, 16));
+        let mut m = meter();
+        let slots = broken_slots(&u, &mut m)
+            .expect("check")
+            .expect("one clean slot survives");
+        let held = slots.capacity() * std::mem::size_of::<i64>();
+        assert_eq!(slots, vec![24]);
+        assert_eq!(m.ledger(), held as u64);
+        m.release(held);
+        assert_eq!(m.ledger(), 0);
+
+        u.data.insert((0, 8));
+        assert_eq!(broken_slots(&u, &mut m).expect("check"), None);
+        assert_eq!(m.ledger(), 0);
     }
 }

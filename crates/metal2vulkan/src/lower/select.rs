@@ -1299,6 +1299,8 @@ fn select_body(
     access::index::plan_extensions(cx, m)?;
     // The handle words, before any use of one is selected.
     access::handle::plan_words(cx, m)?;
+    // The constant offsets of arena, typed-object, and blob phis, before any phi is selected.
+    access::local::plan_offset_phis(cx, m)?;
     // The spin reads, before any atomic is selected.
     access::atomic::spin::plan(cx, m)?;
     // The indirect-command object words, before any use of one is selected.

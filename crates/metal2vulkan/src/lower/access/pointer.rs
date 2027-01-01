@@ -673,11 +673,17 @@ pub fn phi_incoming(
     if let Some(x) = super::handle::phi_constant(cx, fb, phi, src)? {
         return Ok(x);
     }
-    // A null thread pointer into an arena that keeps its first word for null is offset 0
-    // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
-    // a phi with a constant incoming value (`access::local::lowered_pointer`).
-    if null_thread_source(cx, src) && phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
-        return k32(fb, 0);
+    // An arena, typed-object, or blob phi's constant `u32` offset (`local::plan_offset_phis`),
+    // including offset 0 for the null pointer of a private arena that keeps its first word for null.
+    if phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
+        if let Some(Value::Const(c)) = cx.plan.values.value(src) {
+            if let Some(&off) = cx.plan.families.access.offset_constants.get(&c) {
+                return k32(fb, off);
+            }
+        }
+        if null_thread_source(cx, src) {
+            return k32(fb, 0);
+        }
     }
     if null_source(cx, src) || null_load_source(cx, src) {
         let ty = cx

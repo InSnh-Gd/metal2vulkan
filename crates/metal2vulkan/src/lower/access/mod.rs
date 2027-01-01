@@ -780,6 +780,12 @@ pub struct AccessPlan {
     /// The handle phis whose every constant incoming value is a handle: null, or one of
     /// `handle_constants` ([`handle`]).
     pub constant_phis: BTreeSet<InstId>,
+    /// The constant arena, typed-object, and constant-blob pointer offsets ([`local`], [`blob`]):
+    /// each pointer constant an arena-offset phi takes in, with its `u32` byte offset.
+    pub offset_constants: BTreeMap<crate::air::ir::ConstId, u32>,
+    /// The arena-offset phis (`local` and `blob`) whose every constant incoming value is an offset
+    /// in `offset_constants`.
+    pub offset_phis: BTreeSet<InstId>,
     /// The encodings the loads of each pointer-cell slot group read ([`cell`]), by group: planned
     /// before any store is selected ([`cell::plan_reads`]).
     pub cell_reads: BTreeMap<InstId, cell::Reads>,

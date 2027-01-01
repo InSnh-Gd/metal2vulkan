@@ -1807,3 +1807,88 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
         );
     }
 }
+
+/// A multi-slot struct alloca holding a clean `thread` pointer to another struct of `threadgroup`
+/// pointers at offset 0 alongside a `device` pointer at offset 16 whose 64-bit guest address is
+/// also read as `i64` (to test low alignment bits before casting back with `inttoptr`) opens only
+/// offset 16: offset 0 and the `threadgroup`-pointer struct keep forwarding (`access.cell.*`),
+/// L3 passes, and the CPU interpreter computes the exact sum across profiles.
+#[test]
+fn an_open_device_pointer_slot_leaves_a_sibling_thread_pointer_slot_closed() {
+    let types = r#"%Hold = type { ptr addrspace(3), ptr addrspace(3) }
+%Mix = type { ptr, i32, i32, ptr addrspace(1) }
+@tg_a = internal addrspace(3) global [32 x i32] undef, align 4
+@tg_b = internal addrspace(3) global [32 x i32] undef, align 4
+declare void @air.wg.barrier(i32, i32)"#;
+    let body = r#"  %hold = alloca %Hold, align 8
+  %mix = alloca %Mix, align 8
+  %pa = getelementptr inbounds [32 x i32], ptr addrspace(3) @tg_a, i32 0, i32 %t
+  %pb = getelementptr inbounds [32 x i32], ptr addrspace(3) @tg_b, i32 0, i32 %t
+  %va = add i32 %t, 100
+  %vb = mul i32 %t, 3
+  store i32 %va, ptr addrspace(3) %pa, align 4
+  store i32 %vb, ptr addrspace(3) %pb, align 4
+  tail call void @air.wg.barrier(i32 2, i32 1)
+  %h0 = getelementptr inbounds %Hold, ptr %hold, i64 0, i32 0
+  %h1 = getelementptr inbounds %Hold, ptr %hold, i64 0, i32 1
+  store ptr addrspace(3) @tg_a, ptr %h0, align 8
+  store ptr addrspace(3) @tg_a, ptr %h0, align 8
+  store ptr addrspace(3) @tg_b, ptr %h1, align 8
+  store ptr addrspace(3) @tg_b, ptr %h1, align 8
+  %m_hold = getelementptr inbounds %Mix, ptr %mix, i64 0, i32 0
+  store ptr %hold, ptr %m_hold, align 8
+  store ptr %hold, ptr %m_hold, align 8
+  %m_tag = getelementptr inbounds %Mix, ptr %mix, i64 0, i32 1
+  store i32 7, ptr %m_tag, align 4
+  %dptr = getelementptr inbounds i32, ptr addrspace(1) %b0, i32 %t
+  %m_dev = getelementptr inbounds %Mix, ptr %mix, i64 0, i32 3
+  store ptr addrspace(1) %dptr, ptr %m_dev, align 8
+  store ptr addrspace(1) %dptr, ptr %m_dev, align 8
+  %raw = load i64, ptr %m_dev, align 8
+  %low = trunc i64 %raw to i32
+  %misalign = and i32 %low, 3
+  %back = inttoptr i64 %raw to ptr addrspace(1)
+  %dval = load i32, ptr addrspace(1) %back, align 4
+  %hp = load ptr, ptr %m_hold, align 8
+  %hp0 = getelementptr inbounds %Hold, ptr %hp, i64 0, i32 0
+  %hp1 = getelementptr inbounds %Hold, ptr %hp, i64 0, i32 1
+  %ta = load ptr addrspace(3), ptr %hp0, align 8
+  %tb = load ptr addrspace(3), ptr %hp1, align 8
+  %r = sub i32 31, %t
+  %qa = getelementptr inbounds i32, ptr addrspace(3) %ta, i32 %r
+  %qb = getelementptr inbounds i32, ptr addrspace(3) %tb, i32 %t
+  %xa = load i32, ptr addrspace(3) %qa, align 4
+  %xb = load i32, ptr addrspace(3) %qb, align 4
+  %s0 = add i32 %xa, %xb
+  %s1 = add i32 %s0, %dval
+  %s2 = add i32 %s1, %misalign
+  %out = getelementptr inbounds i32, ptr addrspace(1) %b1, i32 %t
+  store i32 %s2, ptr addrspace(1) %out, align 4
+  ret void
+"#;
+    let text = kernel("partial_cell", 2, types, body);
+    let Some(bc) = assemble("partial_cell", &text) else {
+        return;
+    };
+    let in_words: Vec<u32> = (0..THREADS).map(|t| 1000 + t * 5).collect();
+    let want: Vec<u32> = (0..THREADS)
+        .map(|t| (100 + (31 - t)) + (t * 3) + (1000 + t * 5))
+        .collect();
+    for stem in PROFILES {
+        let prof = p(stem);
+        let a = compile(&bc, "partial_cell", &prof).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        link_and_validate(&a, &prof).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        assert!(
+            a.strategies
+                .entries
+                .get("access.cell.load")
+                .is_some_and(|u| u.uses >= 3),
+            "{stem}: clean slots must forward: {:?}",
+            a.strategies.entries
+        );
+        let (plan, m) = typed_module(&bc, "partial_cell", &prof).expect("module");
+        let res = resources(&plan, &[in_words.clone(), vec![0; THREADS as usize]]);
+        let got = run_both(&m, &res);
+        assert_eq!(got[1], want, "{stem}");
+    }
+}

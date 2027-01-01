@@ -2604,15 +2604,34 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
             cx.cells.facts.all_open = true;
         } else {
             for &a in &verdict.open {
-                m.charge(map_entry_bytes::<InstId, ()>())?;
-                cx.cells.facts.open.insert(a);
+                if cx.cells.facts.open.insert(a) {
+                    m.charge(map_entry_bytes::<InstId, ()>())?;
+                }
                 if cx.cells.facts.pooled.remove(&a) {
                     m.release(map_entry_bytes::<InstId, ()>());
                 }
+                let slots: Vec<i64> = cx
+                    .cells
+                    .facts
+                    .open_slots
+                    .range((a, i64::MIN)..=(a, i64::MAX))
+                    .map(|&(_, o)| o)
+                    .collect();
+                for o in slots {
+                    if cx.cells.facts.open_slots.remove(&(a, o)) {
+                        m.release(map_entry_bytes::<(InstId, i64), ()>());
+                    }
+                }
+            }
+            for &(a, o) in &verdict.open_slots {
+                if !cx.cells.facts.open.contains(&a) && cx.cells.facts.open_slots.insert((a, o)) {
+                    m.charge(map_entry_bytes::<(InstId, i64), ()>())?;
+                }
             }
             for &a in &verdict.pooled {
-                m.charge(map_entry_bytes::<InstId, ()>())?;
-                cx.cells.facts.pooled.insert(a);
+                if cx.cells.facts.pooled.insert(a) {
+                    m.charge(map_entry_bytes::<InstId, ()>())?;
+                }
             }
         }
         m.release(verdict.bytes());
@@ -3202,7 +3221,7 @@ impl Walk<'_, '_> {
     ) -> Result<bool, Error> {
         let f = self.cx.get(ptr, m)?;
         let roots = self.cx.sets.get(f.roots);
-        if !self.cx.cells.facts.forwards(roots) {
+        if !self.cx.cells.facts.forwards_at(roots, f.range) {
             return Ok(false);
         }
         m.charge(map_entry_bytes::<InstId, ()>())?;
@@ -3316,7 +3335,7 @@ impl Walk<'_, '_> {
                 let Some(&(dst, src, len)) = self.cx.cells.copies.get(i) else {
                     break;
                 };
-                let Some(ends) = self.cx.copy_endpoints(dst, src, m)? else {
+                let Some(ends) = self.cx.copy_endpoints(dst, src, len, m)? else {
                     continue;
                 };
                 let Ok(len) = i64::try_from(len) else {
