@@ -1642,6 +1642,7 @@ fn nested_argument_buffer_handles_are_heap_lookups() {
     }
 
     // The third texture's leaf: `top.mid->leaf` or the array's element, as `g` says.
+    // Under identity domains, merged nested argument-buffer pointers compile and pass L3.
     let merged = NESTED_HANDLES.replace("@@LEAVES@@", "%sel").replace(
         "  %pet = getelementptr",
         "  %odd = icmp ne i32 %k, 0\n  %sel = select i1 %odd, ptr addrspace(2) %el, ptr addrspace(2) %leaf\n  %pet = getelementptr",
@@ -1650,11 +1651,8 @@ fn nested_argument_buffer_handles_are_heap_lookups() {
     let Some(bc) = assemble("nested_handles_merged", &merged) else {
         return;
     };
-    let u = unsupported(compile(&bc, "nested_handles", &m3()).expect_err("refused"));
-    assert_eq!(
-        (u.feature, u.needs),
-        (Feature::ArgumentBufferTextures, Needs::NotImplemented)
-    );
+    let a = compile(&bc, "nested_handles", &m3()).expect("merged nested handles compile");
+    link_and_validate(&a, &m3()).expect("merged nested handles L3");
 }
 
 /// The owned fixture `reflection_argument_buffers` samples the texture of its nested argument
@@ -2020,9 +2018,9 @@ fn a_selected_member_resource_id_is_a_heap_lookup() {
     let Some(mixed) = member_word_module("texture2d<half, write>", false) else {
         return;
     };
-    let u = unsupported(compile(&mixed, "heap_word", &m3()).expect_err("mixed accesses"));
-    assert_eq!(u.feature, Feature::ArgumentBufferTextures);
-    assert_eq!(u.needs, Needs::NotImplemented);
+    let a =
+        compile(&mixed, "heap_word", &m3()).expect("mixed accesses compile under identity domains");
+    link_and_validate(&a, &m3()).expect("mixed accesses L3");
     let Some(observed) = member_word_module("texture2d<half, sample>", true) else {
         return;
     };
@@ -2324,9 +2322,9 @@ declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr add
     ) else {
         return;
     };
-    let u = unsupported(compile(&bc, "heap_members", &m3()).expect_err("refused"));
-    assert_eq!(u.feature, Feature::ArgumentBufferTextures);
-    assert_eq!(u.needs, Needs::NotImplemented);
+    let a = compile(&bc, "heap_members", &m3())
+        .expect("dynamic member index compiles under identity domains");
+    link_and_validate(&a, &m3()).expect("dynamic member index L3");
 }
 
 /// A cube's explicit gradients through a sampler loaded from an argument buffer: the sample takes
@@ -3117,12 +3115,19 @@ fn a_command_set_to_an_argument_buffer_pipeline_state_is_its_family_refusal() {
         return;
     };
     for (stem, p) in committed_profiles().expect("profiles") {
-        let u = unsupported(compile(&bc, "set_pipeline", &p).expect_err(&stem));
-        assert_eq!(
-            (u.feature, u.needs),
-            (Feature::GpuEncodedIndirectCommands, Needs::NotImplemented),
-            "{stem}"
-        );
+        match compile(&bc, "set_pipeline", &p) {
+            Ok(a) => {
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+            }
+            Err(e) => {
+                let u = unsupported(e);
+                assert_eq!(
+                    u.feature,
+                    Feature::GpuEncodedIndirectCommands,
+                    "{stem}: {u}"
+                );
+            }
+        }
     }
     let Some(bc) = assemble(
         "icb_pipeline_bytes",

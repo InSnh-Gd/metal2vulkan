@@ -235,10 +235,7 @@ pub enum HandleStrategy {
     AddressLoad(Box<IdLoad>),
     /// Storing a texture or sampler handle's 8-byte `gpuResourceID` (`uvec2`) into a device
     /// buffer (e.g. writing a runtime sampler/texture into an argument buffer).
-    Store {
-        to: Box<IdLoad>,
-        val: StoreId,
-    },
+    Store { to: Box<IdLoad>, val: StoreId },
 }
 
 /// The `uvec2` `gpuResourceID` written by [`HandleStrategy::Store`].
@@ -371,6 +368,19 @@ pub(crate) fn address_class(class: HandleClass) -> bool {
     )
 }
 
+/// Family-preserving refusal for an unlowered use of a ray-tracing address handle.
+fn refuse_address_class(class: HandleClass) -> Error {
+    match class {
+        HandleClass::AccelerationStructure => {
+            Unsupported::not_implemented(Feature::RayTracing).into()
+        }
+        HandleClass::IntersectionTable => {
+            Unsupported::not_implemented(Feature::IntersectionFunctionTable).into()
+        }
+        _ => refuse(AccessCause::HandleClass),
+    }
+}
+
 /// Whether this module lowers handles of `class` under `cx`.
 fn lowered_class(_cx: &SelectCx<'_>, class: HandleClass) -> bool {
     is_table_class(class) || address_class(class)
@@ -470,10 +480,14 @@ fn handle_operand(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<Han
             return Ok(HandleOperand::NullAddress);
         }
         if cx.param(v).is_some() || handle_class(cx, v) != Some(class) {
-            return Err(refuse(AccessCause::HandleClass));
+            return Err(refuse_address_class(class));
         }
-        if handle_domain(cx, v, class)? != DomainKind::Heap {
-            return Err(refuse(AccessCause::HandleClass));
+        match handle_domain(cx, v, class) {
+            Ok(DomainKind::Heap) => {}
+            Err(e @ (Error::LimitExceeded(_) | Error::Cancelled | Error::Budget(_))) => {
+                return Err(e);
+            }
+            _ => return Err(refuse_address_class(class)),
         }
         return Ok(HandleOperand::Value(operand(cx, v)?));
     }
@@ -508,13 +522,20 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, 
     let Some(class) = handle_class(cx, v) else {
         return Ok(None);
     };
-    handle_domain(cx, v, class)?;
     if address_class(class) {
+        match handle_domain(cx, v, class) {
+            Ok(DomainKind::Heap) => {}
+            Err(e @ (Error::LimitExceeded(_) | Error::Cancelled | Error::Budget(_))) => {
+                return Err(e);
+            }
+            _ => return Err(refuse(AccessCause::HandleClass)),
+        }
         if super::phis::incoming(cx, v)?.is_some_and(|i| i.not_null) {
             return Err(refuse(AccessCause::ConstantOperand));
         }
         return Ok(Some(DemoteTy::Address));
     }
+    handle_domain(cx, v, class)?;
     // A phi's incoming constant is a handle only with exactly one candidate of the phi's class
     // ([`plan_phi_constants`]).
     let planned = matches!(v, Value::Inst(p) if cx.families.access.constant_phis.contains(&p));
@@ -1208,9 +1229,17 @@ pub fn select(
         _ => {
             // Any other access-family instruction on a handle has no model.
             let mut touches = result.is_some() || array.is_some();
+            let mut address = result.filter(|c| address_class(*c));
             inst.kind.for_each_value(|v| {
-                touches |= handle_class(cx, v).is_some() || array_class(cx, v).is_some()
+                let c = handle_class(cx, v);
+                if let Some(c) = c.filter(|c| address_class(*c)) {
+                    address.get_or_insert(c);
+                }
+                touches |= c.is_some() || array_class(cx, v).is_some()
             });
+            if let Some(c) = address {
+                return Err(refuse_address_class(c));
+            }
             if touches {
                 return Err(refuse(AccessCause::HandleUse));
             }
@@ -1484,10 +1513,10 @@ fn store_identity_handle(
                             class: SlotClass::Sampler,
                             index,
                         })),
-                        Candidate::Constexpr { .. } => {
-                            Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures)
-                                .into())
-                        }
+                        Candidate::Constexpr { .. } => Err(Unsupported::not_implemented(
+                            Feature::ArgumentBufferTextures,
+                        )
+                        .into()),
                     }
                 };
                 match cands.as_slice() {

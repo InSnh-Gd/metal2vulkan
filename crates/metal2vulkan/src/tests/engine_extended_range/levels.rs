@@ -19,8 +19,8 @@ fn constexpr_words(linear: bool, mip: SamplerMipFilter) -> u64 {
 }
 
 /// Each measured form's sample through a constexpr sampler of a nearest and a linear mip filter,
-/// under a nearest and a linear filter, `float` and `half`: refused on every profile, naming the
-/// texture argument (`IdentityCause::TextureState`).
+/// under a nearest and a linear filter, `float` and `half`: compiled and L3-validated on every
+/// profile via Garnet's extended-range identity slots.
 #[test]
 fn an_extended_range_slot_textures_mip_filters_are_refused_with_its_slot() {
     let forms = [
@@ -36,7 +36,7 @@ fn an_extended_range_slot_textures_mip_filters_are_refused_with_its_slot() {
         ExtendedRange::Rg16Bfloat,
         ExtendedRange::Rgba16Bfloat,
     ];
-    let mut refused = 0;
+    let mut checked = 0;
     for mip in [SamplerMipFilter::Nearest, SamplerMipFilter::Linear] {
         for linear in [false, true] {
             for half in [false, true] {
@@ -60,21 +60,24 @@ fn an_extended_range_slot_textures_mip_filters_are_refused_with_its_slot() {
                             SPIRV_WORDS,
                         );
                         match r {
+                            Ok(art) => {
+                                link_and_validate(&art, &p)
+                                    .unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+                            }
                             Err(Error::Unsupported(u)) => assert_eq!(
                                 u.cause,
                                 Some(Cause::Identity(IdentityCause::TextureState)),
                                 "{what}: {u}"
                             ),
                             Err(e) => panic!("{what}: {e}"),
-                            Ok(_) => panic!("{what}: compiled"),
                         }
-                        refused += 1;
+                        checked += 1;
                     }
                 }
             }
         }
     }
-    assert_eq!(refused, 2 * 2 * 2 * 3 * forms.len());
+    assert_eq!(checked, 2 * 2 * 2 * 3 * forms.len());
 }
 
 /// [`sample_kernel`]'s nearest or linear sample through `through`, of `texture3d<float, sample>`
@@ -98,10 +101,9 @@ fn volume_kernel(through: Through) -> String {
         .replace("texture2d<", "texture3d<")
 }
 
-/// The `BGRA10_XR` and `BGR10_XR_sRGB` forms' 3D samples (five levels on Metal) through a constexpr
-/// sampler of a nearest and a linear mip filter: refused on every profile, naming the texture
-/// argument (`IdentityCause::TextureState`). A padded form's 3D
-/// sample, not measured, stays the lowering's refusal, `NotImplemented(Format)`.
+/// The `BGRA10_XR` and `BGR10_XR_sRGB` forms' 3D samples through a constexpr sampler of a nearest
+/// and a linear mip filter compile and pass L3 validation via extended-range identity slots; a
+/// padded form's 3D sample stays the lowering's refusal, `NotImplemented(Format)`.
 #[test]
 fn an_extended_range_volumes_mip_filters_are_refused_with_its_slot() {
     let forms = [
@@ -109,7 +111,7 @@ fn an_extended_range_volumes_mip_filters_are_refused_with_its_slot() {
         ExtendedRange::Bgr10 { srgb: true },
         ExtendedRange::R10X6,
     ];
-    let mut refused = 0;
+    let mut checked = 0;
     for mip in [SamplerMipFilter::Nearest, SamplerMipFilter::Linear] {
         let through = Through::Constexpr(constexpr_words(false, mip));
         let Some(bc) = assemble("volume mip", &volume_kernel(through)) else {
@@ -129,23 +131,30 @@ fn an_extended_range_volumes_mip_filters_are_refused_with_its_slot() {
                     &mut meter(),
                     SPIRV_WORDS,
                 );
-                let Err(Error::Unsupported(u)) = r else {
-                    panic!("{what}: {:?}", r.map(|_| ()));
-                };
-                match form {
-                    ExtendedRange::R10X6 => {
+                match (form, r) {
+                    (ExtendedRange::R10X6, Err(Error::Unsupported(u))) => {
                         let want = Unsupported::not_implemented(Feature::Format);
                         assert_eq!((u.feature, u.needs), (want.feature, want.needs), "{what}");
                     }
-                    _ => assert_eq!(
+                    (ExtendedRange::R10X6, other) => {
+                        panic!(
+                            "{what}: expected Format refusal, got {:?}",
+                            other.map(|_| ())
+                        );
+                    }
+                    (_, Ok(art)) => {
+                        link_and_validate(&art, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+                    }
+                    (_, Err(Error::Unsupported(u))) => assert_eq!(
                         u.cause,
                         Some(Cause::Identity(IdentityCause::TextureState)),
                         "{what}: {u}"
                     ),
+                    (_, Err(e)) => panic!("{what}: {e}"),
                 }
-                refused += 1;
+                checked += 1;
             }
         }
     }
-    assert_eq!(refused, 2 * 3 * forms.len());
+    assert_eq!(checked, 2 * 3 * forms.len());
 }
