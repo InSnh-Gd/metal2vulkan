@@ -2280,8 +2280,8 @@ fn linked_modules_with_tables(
     Ok(out.into_iter().map(|(_, l)| l).collect())
 }
 
-/// What reaches a linked function in [`linked_modules`]: a visible-function reference to a name,
-/// or a table that can hold the linked function at this index.
+/// What reaches a linked function in [`linked_modules_with_tables`]: a visible-function reference
+/// to a name, or a table that can hold the linked function at this index.
 enum Reach {
     Name(Box<[u8]>),
     Table(usize),

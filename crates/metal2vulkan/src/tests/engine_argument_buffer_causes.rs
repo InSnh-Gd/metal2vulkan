@@ -197,6 +197,22 @@ define void @k_not_argument_buffer(ptr addrspace(2) %r, ptr addrspace(1) %out, i
 {read}}}
 
 define void @k_heap_cube(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
+  %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
+  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
+  %pc = getelementptr inbounds i8, ptr addrspace(2) %r, i64 24
+  %c = load ptr addrspace(1), ptr addrspace(2) %pc, align 8
+  %sv = call {{ <4 x float>, i8 }} @air.sample_texture_cube.v4f32(ptr addrspace(1) %c, ptr addrspace(2) %s, <3 x float> <float 1.000000e+00, float 0.000000e+00, float 0.000000e+00>, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %rs = call ptr addrspace(2) @air.get_read_sampler()
+  %co = insertelement <2 x i32> zeroinitializer, i32 %gid, i64 0
+  %rv = call {{ <4 x float>, i8 }} @air.read_texture_cube.v4f32(ptr addrspace(1) %c, ptr addrspace(2) %rs, <2 x i32> %co, i32 0, i32 0, i32 1)
+  %sx = extractvalue {{ <4 x float>, i8 }} %sv, 0
+  %rx = extractvalue {{ <4 x float>, i8 }} %rv, 0
+  %sum = fadd <4 x float> %sx, %rx
+  store <4 x float> %sum, ptr addrspace(1) %out, align 16
+  ret void
+}}
+
+define void @k_heap_cube_face_read(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
   %pc = getelementptr inbounds i8, ptr addrspace(2) %r, i64 24
   %c = load ptr addrspace(1), ptr addrspace(2) %pc, align 8
   %rs = call ptr addrspace(2) @air.get_read_sampler()
@@ -249,20 +265,21 @@ define void @k_switched_slot_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) 
 declare ptr addrspace(2) @air.get_read_sampler()
 declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
 declare {{ <4 x float>, i8 }} @air.read_texture_cube.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, i32)
+declare {{ <4 x float>, i8 }} @air.sample_texture_cube.v4f32(ptr addrspace(1), ptr addrspace(2), <3 x float>, i1, float, float, i32)
 declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
 declare {{ <4 x float>, i8 }} @air.sample_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, i1, <2 x i32>, i1, float, float, i32)
 declare {{ float, i8 }} @air.sample_compare_depth_2d_array.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, i32, float, i1, <2 x i32>, i1, float, float, i32)
 declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
 
-!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !36, !37, !42}}
+!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !36, !37, !42, !45}}
 !air.version = !{{!9}}
 !air.language_version = !{{!10}}
 !0 = !{{ptr @k_heap_write, !1, !2}}
 !1 = !{{}}
 !2 = !{{!3, !7, !8}}
 !3 = !{{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"R", !"air.arg_name", !"r"}}
-!4 = !{{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !5, i32 8, i32 8, i32 0, !"texture2d<float, write>", !"w", !"air.indirect_argument", !6, i32 16, i32 8, i32 0, !"sampler", !"s", !"air.indirect_argument", !21, i32 24, i32 8, i32 0, !"texturecube<float, read>", !"c", !"air.indirect_argument", !22}}
+!4 = !{{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !5, i32 8, i32 8, i32 0, !"texture2d<float, write>", !"w", !"air.indirect_argument", !6, i32 16, i32 8, i32 0, !"sampler", !"s", !"air.indirect_argument", !21, i32 24, i32 8, i32 0, !"texturecube<float, sample>", !"c", !"air.indirect_argument", !22}}
 !5 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
 !6 = !{{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"w"}}
 !7 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
@@ -280,7 +297,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 !19 = !{{ptr @k_heap_cube, !1, !2}}
 !20 = !{{ptr @k_slot_heap_sampler, !1, !23}}
 !21 = !{{i32 2, !"air.sampler", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}}
-!22 = !{{i32 3, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.read", !"air.arg_type_name", !"texturecube<float, read>", !"air.arg_name", !"c"}}
+!22 = !{{i32 3, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube<float, sample>", !"air.arg_name", !"c"}}
 !23 = !{{!3, !7, !8, !24}}
 !24 = !{{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"plain"}}
 !25 = !{{ptr @k_member_kind_data, !1, !31}}
@@ -301,6 +318,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 !42 = !{{ptr @k_switched_slot_heap_sampler, !1, !43}}
 !43 = !{{!3, !7, !8, !24, !44}}
 !44 = !{{i32 4, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t1"}}
+!45 = !{{ptr @k_heap_cube_face_read, !1, !2}}
 "#
     )
 }
@@ -332,6 +350,34 @@ declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr a
     )
 }
 
+/// A texture handle loaded from a buffer argument that binds no argument buffer and passed to a
+/// pre-AIR-2.0 texture read declaration without a trailing access-qualifier immediate.
+fn unstated_access() -> String {
+    r#"define void @k_not_argument_buffer_unstated(ptr addrspace(1) %buf, ptr addrspace(1) %out, i32 %gid) {
+  %t = load ptr addrspace(1), ptr addrspace(1) %buf, align 8
+  %co = insertelement <2 x i32> zeroinitializer, i32 %gid, i64 0
+  %v = call <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1) %t, <2 x i32> %co, i32 0)
+  store <4 x float> %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32)
+
+!air.kernel = !{!0}
+!air.version = !{!6}
+!air.language_version = !{!7}
+!0 = !{ptr @k_not_argument_buffer_unstated, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+!6 = !{i32 1, i32 6, i32 0}
+!7 = !{!"Metal", i32 1, i32 2, i32 0}
+"#
+    .into()
+}
+
 /// moltenvk-m3's device without `feature`, or its refusal where that device is below the floor.
 fn m3_without(feature: VkFeature) -> Result<DeviceProfile, Error> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -355,7 +401,7 @@ fn cause_of(e: &Error) -> Option<String> {
 
 /// The causes no IR is known to reach through provenance and access, each with why it has no input.
 /// An input that reaches one belongs among the inputs below, and the cause leaves this list.
-const UNREACHED: [(ArgumentBufferCause, &str); 2] = [
+const UNREACHED: [(ArgumentBufferCause, &str); 6] = [
     (
         ArgumentBufferCause::HandleDefinition,
         "no IR known to reach it through provenance and access",
@@ -364,6 +410,22 @@ const UNREACHED: [(ArgumentBufferCause, &str); 2] = [
         ArgumentBufferCause::HeapSamplerOnSlotTexture,
         "supported via Source::SlotHeapSampler over set-1 identity arrays",
     ),
+    (
+        ArgumentBufferCause::NoLayout,
+        "supported via set-1 identity resource-ID loads with access inferred from uses",
+    ),
+    (
+        ArgumentBufferCause::MemberOffset,
+        "supported via set-1 identity resource-ID loads with access inferred from uses",
+    ),
+    (
+        ArgumentBufferCause::PointerRoots,
+        "supported via set-1 identity resource-ID loads with access inferred from uses",
+    ),
+    (
+        ArgumentBufferCause::NestedAddress,
+        "supported via set-1 identity resource-ID loads with access inferred from uses",
+    ),
 ];
 
 /// Each structure's input reaches its cause, no input reaches a cause of [`UNREACHED`], and the
@@ -371,9 +433,10 @@ const UNREACHED: [(ArgumentBufferCause, &str); 2] = [
 /// one does).
 #[test]
 fn each_argument_buffer_refusal_names_its_cause() {
-    let (Some(text), Some(no_layout), Some(gmm), Some(ubt)) = (
+    let (Some(text), Some(no_layout), Some(unstated), Some(gmm), Some(ubt)) = (
         assemble_text("abc_causes", &kernels()),
         assemble_text("abc_no_layout", &no_layout()),
+        assemble_text("abc_unstated", &unstated_access()),
         assemble_fixture("gmm_gated_members_merged"),
         assemble_fixture("ubt_untyped_buffer_texture"),
     ) else {
@@ -395,9 +458,9 @@ fn each_argument_buffer_refusal_names_its_cause() {
     let mut outcomes: Vec<(&str, &str, Result<(), Error>)> = vec![
         ("StaticAndHeap", "gmm_textures", gmm_textures),
         (
-            "NoLayout",
-            "k_no_layout",
-            compile(&no_layout, "k_no_layout", &m3).map(|_| ()),
+            "NotArgumentBuffer",
+            "k_not_argument_buffer_unstated",
+            compile(&unstated, "k_not_argument_buffer_unstated", &m3).map(|_| ()),
         ),
     ];
     for (cause, entry) in [
@@ -405,16 +468,24 @@ fn each_argument_buffer_refusal_names_its_cause() {
         ("MemberKind", "k_member_kind_data"),
         ("MixedAccess", "k_mixed_access"),
         ("MemoryLoadForm", "k_memory_load_form"),
-        ("MemberOffset", "k_member_offset"),
-        ("PointerRoots", "k_pointer_roots"),
-        ("NotArgumentBuffer", "k_not_argument_buffer"),
-        ("NestedAddress", "k_nested_address"),
         ("HeapCube", "k_heap_cube"),
     ] {
         outcomes.push((cause, entry, compile(&text, entry, &m3).map(|_| ())));
     }
-    if let Err(e) = compile(&text, "k_slot_heap_sampler", &m3) {
-        panic!("k_slot_heap_sampler (slot texture + argument-buffer sampler) is refused: {e}");
+    if let Err(e) = compile(&no_layout, "k_no_layout", &m3) {
+        panic!("k_no_layout (layoutless indirect argument buffer) is refused: {e}");
+    }
+    for entry in [
+        "k_member_offset",
+        "k_pointer_roots",
+        "k_nested_address",
+        "k_not_argument_buffer",
+        "k_heap_cube_face_read",
+        "k_slot_heap_sampler",
+    ] {
+        if let Err(e) = compile(&text, entry, &m3) {
+            panic!("{entry} is refused: {e}");
+        }
     }
     if let Err(e) = compile(&ubt, "ubt_cast", &m3) {
         panic!("ubt_cast, a buffer of no layout read at a constant offset, is refused: {e}");

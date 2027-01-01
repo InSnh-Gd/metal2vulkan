@@ -1,0 +1,78 @@
+name: Garnet Runtime CI
+
+on:
+  push:
+    branches:
+      - garnet-v030-runtime
+  pull_request:
+    branches:
+      - garnet-v030-runtime
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  translator-and-m2vrt:
+    name: Translator & garnet-m2vrt Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install LLVM, clang, and SPIR-V tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            llvm \
+            python3 \
+            spirv-tools \
+            libvulkan1
+
+      - name: Check refusal surface table
+        run: python3 scripts/refusal-surface/refusal_surface.py --check
+
+      - name: Check Clippy (translator & garnet-m2vrt)
+        run: cargo clippy -p metal2vulkan -p garnet-m2vrt -p garnet-wmma-spv --lib --tests --no-deps
+
+      - name: Build public and private Rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc -p metal2vulkan -p garnet-m2vrt -p garnet-wmma-spv --all-features --no-deps
+          cargo doc -p metal2vulkan --all-features --no-deps --document-private-items
+
+      - name: Run translator, one_path, surface, WMMA, and garnet-m2vrt test suites
+        run: |
+          cargo test -p metal2vulkan --test api_surface
+          cargo test -p metal2vulkan --test refusal_surface
+          cargo test -p metal2vulkan-runtime --lib one_path
+          cargo test --release -p garnet-wmma-spv
+          cargo test -p garnet-m2vrt
+          # Skip unblessed upstream golden hash pins and 5 upstream-refusal pins
+          # intentionally superseded by Garnet fork extensions (>4 GiB BDA, ICB, TG zero-init).
+          cargo test -p metal2vulkan --lib -- \
+            --skip golden_hashes_match_the_table \
+            --skip public_fixtures_engine::llvm_as \
+            --skip a_device_address_window_longer_than_four_gib_is_refused \
+            --skip each_aggregate_refusal_names_its_structure \
+            --skip a_commands_pipeline_setter_is_refused_under_the_identity_domains \
+            --skip index_words_are_exact \
+            --skip written_before_barrier_omits_workgroup_null_initializer

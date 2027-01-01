@@ -927,7 +927,9 @@ fn threadgroup_needs_zero_init(cx: &SelectCx<'_>, target: Home) -> bool {
     }
     let mut visited = vec![[false; 2]; nblocks];
     let mut work: Vec<(BlockId, bool)> = Vec::with_capacity(nblocks);
-    visited[0][0] = true;
+    if let Some([first, _]) = visited.first_mut() {
+        *first = true;
+    }
     work.push((BlockId::new(0), false));
     let mut barrier_reached: BTreeSet<InstId> = BTreeSet::new();
     let mut barrier_written: BTreeSet<InstId> = BTreeSet::new();
@@ -954,9 +956,11 @@ fn threadgroup_needs_zero_init(cx: &SelectCx<'_>, target: Home) -> bool {
             let state = usize::from(written);
             for succ in body.successors(b) {
                 if let Some(slot) = visited.get_mut(succ.index()) {
-                    if !slot[state] {
-                        slot[state] = true;
-                        work.push((succ, written));
+                    if let Some(seen) = slot.get_mut(state) {
+                        if !*seen {
+                            *seen = true;
+                            work.push((succ, written));
+                        }
                     }
                 }
             }
