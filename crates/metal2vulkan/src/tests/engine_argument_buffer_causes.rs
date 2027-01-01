@@ -32,11 +32,14 @@ use crate::device::profile::DeviceProfile;
 use crate::device::{Device, DeviceDescription, VkFeature};
 use crate::error::{ArgumentBufferCause, Error, Feature, Needs};
 use crate::library::{FunctionConstantValue, FunctionConstantValues};
+use crate::lower::sampler::SlotHeapSamplerKey;
 use crate::metal::DataType;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
 use crate::pipeline::lower_inputs::LoweringInputs;
+use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, meter, profile, AssembleError,
+    compile, engine_dir, link_and_validate, llvm_assemble, meter, profile, typed_module,
+    AssembleError,
 };
 
 use super::engine_layoutless_handles::image_accesses;
@@ -225,10 +228,21 @@ define void @k_slot_2d_array_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) 
 define void @k_slot_depth_compare_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(1) %darr) {{
   %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
   %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
-  %sv = call {{ float, i8 }} @air.sample_compare_depth_2d_array.f32(ptr addrspace(1) %darr, ptr addrspace(2) %s, <2 x float> splat (float 5.000000e-01), i32 0, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %sv = call {{ float, i8 }} @air.sample_compare_depth_2d_array.f32(ptr addrspace(1) %darr, ptr addrspace(2) %s, i32 1, <2 x float> splat (float 5.000000e-01), i32 0, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
   %sf = extractvalue {{ float, i8 }} %sv, 0
   %v = insertelement <4 x float> zeroinitializer, float %sf, i64 0
   store <4 x float> %v, ptr addrspace(1) %out, align 16
+  ret void
+}}
+
+define void @k_switched_slot_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(1) %t0, ptr addrspace(1) %t1) {{
+  %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
+  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
+  %odd = trunc i32 %gid to i1
+  %tex = select i1 %odd, ptr addrspace(1) %t0, ptr addrspace(1) %t1
+  %sv = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> splat (float 5.000000e-01), i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %sx = extractvalue {{ <4 x float>, i8 }} %sv, 0
+  store <4 x float> %sx, ptr addrspace(1) %out, align 16
   ret void
 }}
 
@@ -237,11 +251,11 @@ declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr a
 declare {{ <4 x float>, i8 }} @air.read_texture_cube.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, i32)
 declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
 declare {{ <4 x float>, i8 }} @air.sample_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, i1, <2 x i32>, i1, float, float, i32)
-declare {{ float, i8 }} @air.sample_compare_depth_2d_array.f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, float, i1, <2 x i32>, i1, float, float, i32)
+declare {{ float, i8 }} @air.sample_compare_depth_2d_array.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, i32, float, i1, <2 x i32>, i1, float, float, i32)
 declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
 
-!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !36, !37}}
+!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !36, !37, !42}}
 !air.version = !{{!9}}
 !air.language_version = !{{!10}}
 !0 = !{{ptr @k_heap_write, !1, !2}}
@@ -284,6 +298,9 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 !39 = !{{!3, !7, !8, !41}}
 !40 = !{{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"arr"}}
 !41 = !{{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d_array<float, sample>", !"air.arg_name", !"darr"}}
+!42 = !{{ptr @k_switched_slot_heap_sampler, !1, !43}}
+!43 = !{{!3, !7, !8, !24, !44}}
+!44 = !{{i32 4, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t1"}}
 "#
     )
 }
@@ -484,9 +501,11 @@ fn a_member_phi_of_one_heap_handle_lowers_as_its_load() {
     assert_eq!(accesses("k_member_phi"), direct);
 }
 
-/// Static slot textures (`texture2d`, `texture2d_array`, `depth2d_array`) sampled through an
-/// argument-buffer sampler lower cleanly through the set-1 identity arrays and pass SPIR-V
-/// validation, while refusing when the required non-uniform descriptor-indexing feature is absent.
+/// Static slot textures (`texture2d`, `texture2d_array`, `depth2d_array`, and switched static
+/// slot textures) sampled through an argument-buffer sampler lower through the set-1 identity
+/// arrays, push each slot's `SlotGuestBase`, index the set-1 sampler array `NonUniform`, pass
+/// SPIR-V validation, and refuse with `HeapFeatures` when a required descriptor-indexing feature
+/// is absent.
 #[test]
 fn slot_texture_with_heap_sampler_validates_and_checks_features() {
     let Some(text) = assemble_text("abc_slot_heap_sampler", &kernels()) else {
@@ -497,18 +516,72 @@ fn slot_texture_with_heap_sampler_validates_and_checks_features() {
         "k_slot_heap_sampler",
         "k_slot_2d_array_heap_sampler",
         "k_slot_depth_compare_heap_sampler",
+        "k_switched_slot_heap_sampler",
     ] {
         let a = compile(&text, entry, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
         let (_, words) = link_and_validate(&a, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
         assert!(!words.is_empty(), "{entry}: empty SPIR-V");
     }
-    if let Ok(no_non_uniform) = m3_without(VkFeature::ShaderSampledImageArrayNonUniformIndexing) {
-        let err = compile(&text, "k_slot_2d_array_heap_sampler", &no_non_uniform)
-            .expect_err("must refuse when ShaderSampledImageArrayNonUniformIndexing is absent");
+    let (plan, module) =
+        typed_module(&text, "k_switched_slot_heap_sampler", &m3).expect("switched module");
+    for index in [0u32, 1u32] {
+        assert!(
+            plan.families
+                .sampler
+                .slot_heap_identity
+                .contains_key(&SlotHeapSamplerKey {
+                    texture: index,
+                    compare: false,
+                }),
+            "missing slot_heap_identity for texture slot {index}"
+        );
+        let slot = SlotRef {
+            stage: Stage::Kernel,
+            class: SlotClass::Texture,
+            index,
+        };
+        assert!(
+            plan.push
+                .fields
+                .iter()
+                .any(|f| f.field == PushField::SlotGuestBase(slot)),
+            "missing SlotGuestBase push field for texture slot {index}"
+        );
+    }
+    let non_uniform_chains = module
+        .blocks()
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|n| {
+            matches!(
+                n.inst,
+                crate::spirv::ir::Inst::AccessChain {
+                    non_uniform: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        non_uniform_chains >= 2,
+        "expected NonUniform sampler access chains on both switch arms, saw {non_uniform_chains}"
+    );
+
+    for feature in [
+        VkFeature::ShaderSampledImageArrayNonUniformIndexing,
+        VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+        VkFeature::DescriptorBindingPartiallyBound,
+        VkFeature::RuntimeDescriptorArray,
+    ] {
+        let stripped = m3_without(feature)
+            .unwrap_or_else(|e| panic!("m3_without({feature:?}) must construct a profile: {e}"));
+        let Err(err) = compile(&text, "k_slot_2d_array_heap_sampler", &stripped) else {
+            panic!("must refuse when {feature:?} is absent");
+        };
         assert_eq!(
             cause_of(&err).as_deref(),
             Some("HeapFeatures"),
-            "unexpected error: {err}"
+            "{feature:?}: unexpected error: {err}"
         );
     }
 }

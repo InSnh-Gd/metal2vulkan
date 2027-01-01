@@ -1229,9 +1229,9 @@ pub enum ArgumentBufferCause {
     /// A cube texture loaded from an argument buffer that is read, written or updated atomically
     /// (by face), or held as a storage texture.
     HeapCube,
-    /// The device lacks what the heap array of a texture loaded from an argument buffer needs: a
-    /// descriptor-indexing feature (a runtime array, partially bound, indexed non-uniformly,
-    /// updated after bind) or a storage class's access without a format.
+    /// The device lacks what the set-1 array of a texture or sampler loaded from an argument
+    /// buffer needs: a descriptor-indexing feature (a runtime array, partially bound, indexed
+    /// non-uniformly, updated after bind) or a storage class's access without a format.
     HeapFeatures,
 }
 

@@ -30,8 +30,11 @@
 //! in the set-1 sampler array of the use, both `NonUniform`, the sampler's resource ID its handle
 //! (`access::handle::emit_identity_sampler`); the sampling reads the sampler's word
 //! (`metal::sampler::SamplerWord`) where it tests its pixel coordinates ([`Pixel::Heap`]). A static
-//! texture sampled through a heap sampler is not implemented (`ArgumentBufferTextures`, its cause
-//! `HeapSamplerOnSlotTexture`).
+//! texture slot (or a switch over static texture slots) sampled through a heap sampler pairs the
+//! slot's element in its class's set-1 array (`PushField::SlotGuestBase`) with the sampler's
+//! element in the set-1 sampler array of the use (`NonUniform`, [`Source::SlotHeapSampler`]); an
+//! explicit extended-range slot variant (`select::select_extended`) refuses a heap sampler
+//! (`NotImplemented(Format)`).
 //!
 //! **The read sampler** (`air.get_read_sampler`) is what Metal's front end passes as the sampler
 //! operand of a texture `read`, which ignores it: it denotes no sampler state and carries no
