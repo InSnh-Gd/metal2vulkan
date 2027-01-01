@@ -36,8 +36,19 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install LLVM, clang, and SPIR-V tools
+      - name: Install LLVM, clang, and Vulkan 1.4 SPIR-V tools
         run: |
+          set -euo pipefail
+          codename=$(. /etc/os-release && echo "${VERSION_CODENAME:-noble}")
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+            | sudo gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
+          if ! wget -qO- "https://packages.lunarg.com/vulkan/lunarg-vulkan-${codename}.list" \
+            | sed 's|^deb |deb [signed-by=/usr/share/keyrings/lunarg.gpg] |' \
+            | sudo tee /etc/apt/sources.list.d/lunarg-vulkan.list >/dev/null; then
+            wget -qO- "https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list" \
+              | sed 's|^deb |deb [signed-by=/usr/share/keyrings/lunarg.gpg] |' \
+              | sudo tee /etc/apt/sources.list.d/lunarg-vulkan.list >/dev/null
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
@@ -45,6 +56,8 @@ jobs:
             python3 \
             spirv-tools \
             libvulkan1
+          spirv-val --version
+          llvm-as --version
 
       - name: Check refusal surface table
         run: python3 scripts/refusal-surface/refusal_surface.py --check
