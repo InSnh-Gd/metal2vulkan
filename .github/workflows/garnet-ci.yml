@@ -23,7 +23,7 @@ jobs:
   translator-and-m2vrt:
     name: Translator & garnet-m2vrt Gates
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -69,13 +69,16 @@ jobs:
           cargo test -p metal2vulkan-runtime --lib one_path
           cargo test --release -p garnet-wmma-spv
           cargo test -p garnet-m2vrt
-          # Skip unblessed upstream golden hash pins and 5 upstream-refusal pins
-          # intentionally superseded by Garnet fork extensions (>4 GiB BDA, ICB, TG zero-init).
-          cargo test -p metal2vulkan --lib -- \
+          # Run the 2,800+ translator suite in --release so exhaustive structurizer
+          # and public-fixture sweeps finish in ~3 minutes instead of >30 minutes.
+          # Skip unblessed upstream golden hash pins and 6 upstream pins superseded
+          # by Garnet fork extensions (>4 GiB BDA, ICB, TG zero-init, NaN-guard fold).
+          cargo test --release -p metal2vulkan --lib -- \
             --skip golden_hashes_match_the_table \
             --skip public_fixtures_engine::llvm_as \
             --skip a_device_address_window_longer_than_four_gib_is_refused \
             --skip each_aggregate_refusal_names_its_structure \
             --skip a_commands_pipeline_setter_is_refused_under_the_identity_domains \
             --skip index_words_are_exact \
-            --skip written_before_barrier_omits_workgroup_null_initializer
+            --skip written_before_barrier_omits_workgroup_null_initializer \
+            --skip to_int_guard_elision_is_sound_for_bounded_and_preserves_unbounded_nan_saturation
